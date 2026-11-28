@@ -280,6 +280,14 @@ export interface TotpCode {
   period: number;
 }
 
+/** Counts from a browser CSV import; no row content ever crosses IPC. */
+export interface BrowserImportReport {
+  format: "chromium" | "firefox" | "safari";
+  entries: number;
+  skipped_duplicates: number;
+  skipped_empty: number;
+}
+
 export interface ImportReport {
   entries: number;
   folders_new: number;

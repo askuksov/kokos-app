@@ -22,6 +22,7 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 psl = "2"
 keepass = "0.8.7"
+csv = "1"
 
 [dev-dependencies]
 rpassword = "7"
