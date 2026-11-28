@@ -401,7 +401,7 @@ fn import_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_field(
+pub(crate) fn insert_field(
     tx: &Connection,
     entry_id: &str,
     template_id: Option<&str>,
@@ -429,7 +429,7 @@ fn insert_field(
     Ok(())
 }
 
-fn totp_uri(title: &str, raw: &str) -> Option<String> {
+pub(crate) fn totp_uri(title: &str, raw: &str) -> Option<String> {
     let candidate = if raw.trim_start().starts_with("otpauth://") {
         raw.trim().to_string()
     } else {
