@@ -29,6 +29,8 @@ import {
   importJson,
   pickKdbxFile,
   importKdbx,
+  pickBrowserCsv,
+  importBrowserCsv,
   syncStatus,
   syncSetFolder,
   syncDisable,
@@ -61,7 +63,7 @@ import {
   type NmhStatus,
   type NmhGrantDto,
 } from "../ipc/commands";
-import { MAX_HINT_BYTES, type AuditEntry, type ImportReport, type SyncStatusInfo, type AiStatus, type AiIndexStatus, type GenModelStatus } from "../ipc/types";
+import { MAX_HINT_BYTES, type AuditEntry, type BrowserImportReport, type ImportReport, type SyncStatusInfo, type AiStatus, type AiIndexStatus, type GenModelStatus } from "../ipc/types";
 import { PasswordField } from "./PasswordField";
 import { useModalFocus } from "../hooks/useModalFocus";
 import { KeyfileField } from "./KeyfileField";
@@ -906,6 +908,40 @@ export function Settings() {
   };
   function mapKdbxError(raw: unknown): string {
     return t(KDBX_ERROR_KEYS[String(raw)] ?? "settings.kdbxErrGeneric");
+  }
+
+  const BROWSER_CSV_ERROR_KEYS: Record<string, string> = {
+    browser_csv_unknown_format: "settings.browserCsvErrUnknown",
+    browser_csv_invalid: "settings.browserCsvErrInvalid",
+    browser_csv_too_large: "settings.browserCsvErrTooLarge",
+  };
+  const [browserCsvBusy, setBrowserCsvBusy] = useState(false);
+
+  async function doImportBrowserCsv() {
+    const path = await pickBrowserCsv();
+    if (!path) return;
+    setBrowserCsvBusy(true);
+    let report: BrowserImportReport;
+    try {
+      report = await importBrowserCsv(path, vaultId);
+      await refreshSettings();
+    } catch (err) {
+      setDataMsg(t(BROWSER_CSV_ERROR_KEYS[String(err)] ?? "settings.browserCsvErrGeneric"));
+      return;
+    } finally {
+      setBrowserCsvBusy(false);
+    }
+    setDataMsg(
+      `${t("settings.browserCsvDone", {
+        entries: report.entries,
+        duplicates: report.skipped_duplicates,
+        empty: report.skipped_empty,
+      })} ${t("settings.browserCsvDeleteHint")}`
+    );
+    setAuditReload((n) => n + 1);
+    void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
+      console.error("post-browser-csv-import refresh failed:", e)
+    );
   }
 
   async function doImportKdbx() {
@@ -2546,6 +2582,21 @@ export function Settings() {
             </div>
             <button type="button" className="kv-btn is-ghost" onClick={() => void doImportKdbx()}>
               {t("settings.importKdbxBtn")}
+            </button>
+          </div>
+
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.importBrowserCsvLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importBrowserCsvHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={browserCsvBusy}
+              onClick={() => void doImportBrowserCsv()}
+            >
+              {t("settings.importBrowserCsvBtn")}
             </button>
           </div>
 

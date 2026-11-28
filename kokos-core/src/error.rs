@@ -138,6 +138,13 @@ pub enum VaultError {
     KdbxCorrupt,
     #[error("kdbx_wrong_password")]
     KdbxWrongPassword,
+
+    #[error("browser_csv_unknown_format")]
+    BrowserCsvUnknownFormat,
+    #[error("browser_csv_too_large")]
+    BrowserCsvTooLarge,
+    #[error("browser_csv_invalid")]
+    BrowserCsvInvalid,
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;
