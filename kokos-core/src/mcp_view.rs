@@ -4,7 +4,7 @@
 //! secret filter lives in exactly one place. A field value is dropped when it
 //! is protected, a `secret`/`otp` field, or belongs to a card entry (the app
 //! itself stores the card number as plain text). Logins and emails are
-//! replaced by stable pseudonyms; URLs lose their query and fragment.
+//! replaced by stable pseudonyms; URLs are reduced to their host.
 
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension};
@@ -40,11 +40,15 @@ pub fn read_flags(conn: &Connection) -> Result<VaultFlags> {
     })
 }
 
+/// All three switches or none: a failed write must not leave, say, access
+/// enabled with a stale sharing switch.
 pub fn write_flags(conn: &Connection, flags: VaultFlags) -> Result<()> {
     let v = |b: bool| if b { "1" } else { "0" };
-    crate::db::set_meta(conn, META_ENABLED, v(flags.enabled))?;
-    crate::db::set_meta(conn, META_SHARE_NOTES, v(flags.share_notes))?;
-    crate::db::set_meta(conn, META_SHARE_LOGINS, v(flags.share_logins))?;
+    let tx = conn.unchecked_transaction()?;
+    crate::db::set_meta(&tx, META_ENABLED, v(flags.enabled))?;
+    crate::db::set_meta(&tx, META_SHARE_NOTES, v(flags.share_notes))?;
+    crate::db::set_meta(&tx, META_SHARE_LOGINS, v(flags.share_logins))?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -108,42 +112,12 @@ fn normalize(v: &str) -> String {
     v.trim().to_lowercase()
 }
 
-/// Scheme (if any) + host + port + path. Userinfo, query and fragment are
-/// dropped (reset links carry tokens there). Anything `host_of` cannot read
-/// becomes an empty string -- never the raw value.
+/// The host alone: scheme, userinfo, port, path, query and fragment are all
+/// dropped (paths carry invite codes and sign-in tokens as often as queries
+/// do). Anything `host_of` cannot read becomes an empty string -- never the
+/// raw value.
 pub fn strip_url(raw: &str) -> String {
-    let s = raw.trim();
-    let Some(host) = host_of(s).filter(|h| plausible_host(h)) else {
-        return String::new();
-    };
-    let (scheme, rest) = match s.split_once("://") {
-        Some((sc, r)) => (Some(sc.to_ascii_lowercase()), r),
-        None => (None, s),
-    };
-    let auth_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-    let port = if host_port.starts_with('[') {
-        host_port.find(']').and_then(|e| host_port[e + 1..].strip_prefix(':'))
-    } else {
-        host_port.split_once(':').map(|(_, p)| p)
-    }
-    .filter(|p| !p.is_empty());
-    let tail = &rest[auth_end..];
-    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-    let path = tail[..path_end].replace('\\', "/");
-    let mut out = String::new();
-    if let Some(sc) = scheme {
-        out.push_str(&sc);
-        out.push_str("://");
-    }
-    out.push_str(&host);
-    if let Some(p) = port {
-        out.push(':');
-        out.push_str(p);
-    }
-    out.push_str(&path);
-    out
+    host_of(raw.trim()).filter(|h| plausible_host(h)).unwrap_or_default()
 }
 
 /// A host worth sending: a dotted name, `localhost`, or an IP literal, made
@@ -186,12 +160,14 @@ pub struct McpEntry {
     pub notes: Option<String>,
     pub fields: Vec<McpField>,
     pub has_attachments: bool,
-    /// A note or field value was longer than `MAX_TEXT_CHARS` and was cut.
+    /// A note, login, URL or field value was longer than `MAX_TEXT_CHARS`
+    /// and was cut.
     pub truncated: bool,
 }
 
-/// Longest note or field value sent per entry; longer text is cut and the
-/// entry flagged `truncated`, so one huge note cannot break paging.
+/// Longest note, login, URL or field value sent per entry; longer text is
+/// cut and the entry flagged `truncated`, so one huge note cannot break
+/// paging. Search matches only this visible prefix.
 pub const MAX_TEXT_CHARS: usize = 4000;
 
 fn cap(v: String, truncated: &mut bool) -> String {
@@ -253,6 +229,7 @@ pub fn field_value(entry_type: &str, f: &Field, flags: VaultFlags, p: &Pseudonym
 
 pub fn to_mcp_entry(e: &Entry, has_attachments: bool, flags: VaultFlags, p: &Pseudonymizer) -> McpEntry {
     let et = e.entry_type.as_str();
+    let mut truncated = false;
     // The entry's username field first, else an email field -- both through
     // the same filter as every other value (a custom email field therefore
     // counts only when sharing is on).
@@ -261,14 +238,15 @@ pub fn to_mcp_entry(e: &Entry, has_attachments: bool, flags: VaultFlags, p: &Pse
         .iter()
         .filter(|f| f.template_id.as_deref() == Some(TPL_USERNAME))
         .chain(e.fields.iter().filter(|f| f.field_type == "email"))
-        .find_map(|f| field_value(et, f, flags, p));
+        .find_map(|f| field_value(et, f, flags, p))
+        .map(|v| cap(v, &mut truncated));
     let urls = e
         .fields
         .iter()
         .filter(|f| f.field_type == "url" || f.template_id.as_deref() == Some(TPL_URL))
         .filter_map(|f| field_value(et, f, flags, p))
+        .map(|v| cap(v, &mut truncated))
         .collect();
-    let mut truncated = false;
     // Card entries send no free text at all: a PIN in a card's notes is
     // card data, whatever the sharing switch says.
     let notes = if flags.share_notes && et != "card" { e.notes.clone().filter(|n| !n.trim().is_empty()) } else { None }
@@ -316,7 +294,8 @@ fn live_entries(conn: &Connection) -> Result<Vec<Entry>> {
 
 /// Search for AI clients. Matches only text the AI could already see:
 /// title and URL host always; with `share_notes`, also notes and the
-/// (already filtered and pseudonymized) field values. Raw logins, secrets and
+/// (already filtered and pseudonymized) field values, each cut to the
+/// `MAX_TEXT_CHARS` prefix the entry view shows. Raw logins, secrets and
 /// card data are never searched, so a query cannot probe for them.
 pub fn search(conn: &Connection, query: &str, flags: VaultFlags) -> Result<Vec<String>> {
     let q = query.trim().to_lowercase();
@@ -326,31 +305,35 @@ pub fn search(conn: &Connection, query: &str, flags: VaultFlags) -> Result<Vec<S
     // Pseudonyms are not searchable by raw value; a throwaway key is enough
     // to run the same transform `to_mcp_entry` applies.
     let p = Pseudonymizer::new([0u8; 32]);
+    // Same cut as `to_mcp_entry`, so a match can never come from text past
+    // what the entry view shows.
+    let visible = |v: String| cap(v, &mut false).to_lowercase();
     let mut out = Vec::new();
     for e in live_entries(conn)? {
         let et = e.entry_type.as_str();
         let mut hay: Vec<String> = vec![e.title.to_lowercase()];
         for f in &e.fields {
             if f.field_type == "url" || f.template_id.as_deref() == Some(TPL_URL) {
-                if let Some(h) = field_value(et, f, flags, &p).and_then(|u| host_of(&u)) {
-                    hay.push(h);
+                // `field_value` already reduced it to the host.
+                if let Some(h) = field_value(et, f, flags, &p) {
+                    hay.push(visible(h));
                 }
             } else if f.field_type == "email" || f.template_id.as_deref() == Some(TPL_USERNAME) {
                 // Logins are searchable only when the user shows them as is.
                 if flags.share_logins {
                     if let Some(v) = field_value(et, f, flags, &p) {
-                        hay.push(v.to_lowercase());
+                        hay.push(visible(v));
                     }
                 }
             } else if flags.share_notes {
                 if let Some(v) = field_value(et, f, flags, &p) {
-                    hay.push(v.to_lowercase());
+                    hay.push(visible(v));
                 }
             }
         }
         if flags.share_notes && et != "card" {
             if let Some(n) = &e.notes {
-                hay.push(n.to_lowercase());
+                hay.push(visible(n.clone()));
             }
         }
         if hay.iter().any(|h| h.contains(&q)) {
@@ -370,7 +353,8 @@ pub struct DuplicateGroup {
 }
 
 /// Groups of two or more live login entries with the same URL host and the
-/// same (normalized) username.
+/// same (normalized) username. An entry without a visible username is never
+/// grouped: two unknown identities are not evidence of a duplicate.
 pub fn find_duplicates(conn: &Connection) -> Result<Vec<DuplicateGroup>> {
     use std::collections::BTreeMap;
     struct Member {
@@ -388,16 +372,17 @@ pub fn find_duplicates(conn: &Connection) -> Result<Vec<DuplicateGroup>> {
         let host = e
             .fields
             .iter()
-            .filter(|f| f.template_id.as_deref() == Some(TPL_URL) && !f.is_protected)
-            .find_map(|f| f.value.as_deref().map(strip_url).as_deref().and_then(host_of));
+            .filter(|f| f.template_id.as_deref() == Some(TPL_URL) && allowed_value(&e.entry_type, f, false))
+            .find_map(|f| f.value.as_deref().map(strip_url).filter(|h| !h.is_empty()));
         let Some(host) = host else { continue };
         let login = e
             .fields
             .iter()
-            .find(|f| f.template_id.as_deref() == Some(TPL_USERNAME) && !f.is_protected)
+            .find(|f| f.template_id.as_deref() == Some(TPL_USERNAME) && allowed_value(&e.entry_type, f, false))
             .and_then(|f| f.value.as_deref())
             .map(normalize)
-            .unwrap_or_default();
+            .filter(|l| !l.is_empty());
+        let Some(login) = login else { continue };
         // `entries::get` masks protected values, so read the raw secret here;
         // it is only compared, never returned.
         let password: Option<String> = conn
@@ -497,6 +482,19 @@ mod tests {
     }
 
     #[test]
+    fn write_flags_is_all_or_nothing() {
+        let conn = db::create_fresh().unwrap();
+        write_flags(&conn, VaultFlags { enabled: false, share_notes: false, share_logins: false }).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER boom BEFORE UPDATE ON metadata WHEN NEW.key = 'mcp_share_logins'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        assert!(write_flags(&conn, VaultFlags { enabled: true, share_notes: true, share_logins: true }).is_err());
+        assert_eq!(read_flags(&conn).unwrap(), VaultFlags::default(), "no switch may change on a failed write");
+    }
+
+    #[test]
     fn pseudonym_stable_same_key() {
         assert_eq!(key(1).login("alice"), key(1).login("alice"));
         assert!(key(1).login("alice").starts_with("acct-"));
@@ -537,10 +535,11 @@ mod tests {
     }
 
     #[test]
-    fn strip_url_drops_query_and_fragment() {
-        assert_eq!(strip_url("https://a.com/reset?t=abc#x"), "https://a.com/reset");
-        assert_eq!(strip_url("HTTPS://User:pw@Shop.Example.com:8443/a/b?q=1"), "https://shop.example.com:8443/a/b");
-        assert_eq!(strip_url("example.org/login"), "example.org/login");
+    fn strip_url_keeps_only_the_host() {
+        assert_eq!(strip_url("https://a.com/reset?t=abc#x"), "a.com");
+        assert_eq!(strip_url("HTTPS://User:pw@Shop.Example.com:8443/a/b?q=1"), "shop.example.com");
+        assert_eq!(strip_url("example.org/login"), "example.org");
+        assert_eq!(strip_url("https://chat.example.com/invite/AbC123xyz"), "chat.example.com");
     }
 
     #[test]
@@ -557,7 +556,9 @@ mod tests {
         let off = serde_json::to_string(&to_mcp_entry(&e, false, NO_SHARE, &key(1))).unwrap();
         assert!(!off.contains("hooks.example.com"), "{off}");
         let on = to_mcp_entry(&e, false, SHARE, &key(1));
-        assert_eq!(on.urls, vec!["https://hooks.example.com/services/T1/B2/SECRET".to_string()]);
+        assert_eq!(on.urls, vec!["hooks.example.com".to_string()]);
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(!json.contains("SECRET"), "{json}");
     }
 
     #[test]
@@ -565,10 +566,10 @@ mod tests {
         assert_eq!(strip_url("ghp_abc123def456"), "");
         assert_eq!(strip_url("ABCD-EFGH-1234"), "");
         assert_eq!(strip_url("https://u:12/ss@h/"), "", "userinfo-looking junk must not pass through");
-        assert_eq!(strip_url("http://localhost:3000/x"), "http://localhost:3000/x");
-        assert_eq!(strip_url("http://192.168.1.1/admin?x=1"), "http://192.168.1.1/admin");
-        assert_eq!(strip_url("https://[::1]:8080/a"), "https://[::1]:8080/a");
-        assert_eq!(strip_url("https://пример.рф/вход"), "https://пример.рф/вход");
+        assert_eq!(strip_url("http://localhost:3000/x"), "localhost");
+        assert_eq!(strip_url("http://192.168.1.1/admin?x=1"), "192.168.1.1");
+        assert_eq!(strip_url("https://[::1]:8080/a"), "[::1]");
+        assert_eq!(strip_url("https://пример.рф/вход"), "пример.рф");
     }
 
     #[test]
@@ -753,10 +754,11 @@ mod tests {
         let e = login(&conn, "Mail", "Me@Example.org", "pw-xyz-1", "https://mail.example.org/inbox?session=s3cr3t");
         let dto = to_mcp_entry(&e, true, NO_SHARE, &key(1));
         assert_eq!(dto.login.as_deref(), Some(key(1).email("me@example.org").as_str()));
-        assert_eq!(dto.urls, vec!["https://mail.example.org/inbox".to_string()]);
+        assert_eq!(dto.urls, vec!["mail.example.org".to_string()]);
         assert!(dto.has_attachments);
         let json = serde_json::to_string(&dto).unwrap();
         assert!(!json.contains("s3cr3t") && !json.contains("Me@Example.org"), "{json}");
+        assert!(!json.contains("inbox"), "the path must not be sent either: {json}");
     }
 
     #[test]
@@ -800,6 +802,40 @@ mod tests {
         assert_eq!(search(&conn, "work", NO_SHARE).unwrap(), vec![a.id.clone()]);
         assert_eq!(search(&conn, "EXAMPLE.NET", NO_SHARE).unwrap(), vec![b.id.clone()]);
         assert!(search(&conn, "   ", NO_SHARE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_does_not_match_url_paths() {
+        let conn = db::create_fresh().unwrap();
+        let e = login(&conn, "Chat", "u", "p", "https://chat.example.com/invite/zq81Kx?ref=abc");
+        assert!(search(&conn, "zq81kx", SHARE).unwrap().is_empty());
+        assert!(search(&conn, "invite", SHARE).unwrap().is_empty());
+        assert_eq!(search(&conn, "chat.example", SHARE).unwrap(), vec![e.id]);
+    }
+
+    #[test]
+    fn search_matches_only_the_visible_prefix() {
+        let conn = db::create_fresh().unwrap();
+        let tail = format!("{}hidden-marker", "x".repeat(MAX_TEXT_CHARS));
+        let head = format!("seen-marker{}", "x".repeat(MAX_TEXT_CHARS));
+        mk(&conn, "secure_note", "A", Some(&tail), vec![]);
+        mk(&conn, "secure_note", "B", None, vec![nf(None, "Body", &tail, false, "text")]);
+        let c = mk(&conn, "secure_note", "C", Some(&head), vec![]);
+        assert!(search(&conn, "hidden-marker", SHARE).unwrap().is_empty());
+        assert_eq!(search(&conn, "seen-marker", SHARE).unwrap(), vec![c.id]);
+    }
+
+    #[test]
+    fn long_login_and_url_are_capped_too() {
+        let conn = db::create_fresh().unwrap();
+        let user = "u".repeat(MAX_TEXT_CHARS + 10);
+        let host = format!("{}.example.com", "h".repeat(MAX_TEXT_CHARS));
+        let e = login(&conn, "Long", &user, "p", &format!("https://{host}/"));
+        let show = VaultFlags { enabled: true, share_notes: false, share_logins: true };
+        let dto = to_mcp_entry(&e, false, show, &key(1));
+        assert!(dto.truncated);
+        assert_eq!(dto.login.as_ref().unwrap().chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(dto.urls[0].chars().count(), MAX_TEXT_CHARS);
     }
 
     #[test]
@@ -850,6 +886,35 @@ mod tests {
         assert_eq!(ids, want);
         assert_eq!(groups[0].host, "github.com");
         assert!(!groups[0].same_password);
+    }
+
+    #[test]
+    fn duplicates_need_a_visible_username() {
+        let conn = db::create_fresh().unwrap();
+        mk(&conn, "login", "No user", None, vec![nf(Some("tpl_url"), "URL", "https://x.com", false, "url")]);
+        login(&conn, "Hidden user", "someone", "p", "https://x.com");
+        conn.execute("UPDATE entry_fields SET is_protected = 1 WHERE template_id = 'tpl_username'", []).unwrap();
+        login(&conn, "Empty 1", "", "p", "https://x.com");
+        login(&conn, "Empty 2", "  ", "p", "https://x.com");
+        assert!(find_duplicates(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicates_ignore_a_secret_typed_website_field() {
+        let conn = db::create_fresh().unwrap();
+        for t in ["A", "B"] {
+            mk(
+                &conn,
+                "login",
+                t,
+                None,
+                vec![
+                    nf(Some("tpl_username"), "Username", "u", false, "text"),
+                    nf(Some("tpl_url"), "URL", "https://hidden-host.example", false, "secret"),
+                ],
+            );
+        }
+        assert!(find_duplicates(&conn).unwrap().is_empty());
     }
 
     #[test]
