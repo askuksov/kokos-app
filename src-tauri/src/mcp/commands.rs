@@ -83,7 +83,11 @@ async fn with_borrowed<T: Send + 'static>(
         (v, out)
     })
     .await
-    .map_err(internal)?;
+    .map_err(|e| {
+        // The vault went down with the closure; callers release their claim on `Err`.
+        crate::commands::abort_borrow(state, vault_id);
+        internal(e)
+    })?;
     let mut reg = state.sessions.lock().map_err(internal)?;
     match reg.get_mut(vault_id) {
         Some(s) => s.end_borrow(v),

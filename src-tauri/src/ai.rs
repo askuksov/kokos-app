@@ -79,7 +79,10 @@ pub(crate) async fn audit_active_vault(state: &AppState, events: Vec<(&'static s
     .await
     {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => {
+            crate::commands::abort_borrow(state, &id);
+            return;
+        }
     };
     if let Ok(mut reg) = state.sessions.lock() {
         if let Some(s) = reg.get_mut(&id) {
@@ -142,7 +145,7 @@ pub async fn run_backfill_for_active(app: &AppHandle, state: &AppState) -> CmdRe
         (v, outcome)
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(crate::commands::borrow_lost(state, &id))?;
 
     {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
