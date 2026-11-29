@@ -411,14 +411,15 @@ An external AI client (Claude Desktop, Claude Code, Cursor, ...) spawns the
 `kokos-core` nor tauri and cannot open a vault. It reaches the app over its
 own local endpoint (`mcp.sock` / `\\.\pipe\dev.kuksov.kokos.mcp`), separate
 from the extension channel, with the same Layer A (peer uid / pipe client)
-and Layer B (0600 token file, rotated per start) checks.
+and Layer B (token file, rotated per start; mode `0600` on unix, on Windows
+it inherits the ACL of the user profile directory) checks.
 
 - **Off by default, twice.** The listener is bound only while Settings →
   "AI assistant (MCP)" is on, and each vault must additionally be marked
   "Available to AI" (stored in the vault's `metadata` table; absent = off).
   A vault that is not opted in answers exactly like a vault that does not
   exist.
-- **No secrets leave the app.** Every response is built in
+- **Protected and secret fields never leave the app.** Every response is built in
   `kokos_core::mcp_view`: a field value is dropped when it is protected, a
   `secret`/`otp` field, or belongs to a card entry (card notes are never
   sent either); of a Wi-Fi entry only the SSID and security mode go out
@@ -426,10 +427,13 @@ and Layer B (0600 token file, rotated per start) checks.
   HMAC-SHA256 pseudonyms keyed per sidecar process (`acct-<10 hex>`, email
   domain kept) unless the per-vault "Show logins as they are" switch is on
   (off by default; logins then become searchable too); vaults are named to the AI by an opaque per-sidecar id
-  (`vault-<10 hex>`) and their file name, never their path; URLs lose userinfo, query and fragment, and a value whose
-  host is not a plausible hostname is dropped. Notes and custom field values
-  (custom URL fields included) are sent only when the per-vault "Share
-  notes" switch is on, capped at 4000 characters each. Search
+  (`vault-<10 hex>`) and their file name, never their path; of a URL only the host goes out (no scheme, userinfo, port,
+  path, query or fragment), and a value whose host is not a plausible
+  hostname is dropped. Notes and custom field values (custom URL fields
+  included) are sent only when the per-vault "Share notes" switch is on,
+  capped at 4000 characters each. The secret-field filter does not inspect
+  free text: a note a user filled with a password or recovery code is sent
+  as written when sharing is on. Search
   matches only what the AI could already see. Duplicate detection compares
   passwords inside the app and returns only entry ids and a boolean.
 - **No change without a click.** The AI can only add operations to a draft:
@@ -442,7 +446,7 @@ and Layer B (0600 token file, rotated per start) checks.
   is a process-unique unlock id, so a re-unlock never matches an old one).
   The dry-run validation is rolled back without marking the vault edited.
 - **Auto-lock is not defeated.** MCP calls do not count as user activity.
-- **Residual risks (accepted).** Titles, website addresses, folder and tag
+- **Residual risks (accepted).** Titles, website hosts, folder and tag
   names, pseudonymized logins (and notes, if shared) go to the AI provider.
   Text a user stored in their own entries can steer the AI (prompt
   injection); the review dialog is the control. Any process running as the
