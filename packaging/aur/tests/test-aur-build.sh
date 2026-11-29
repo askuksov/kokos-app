@@ -118,6 +118,7 @@ pacman -U --noconfirm /home/builder/kokos-bin-*.pkg.tar.zst
 fail=0
 command -v kokos >/dev/null || { echo "FAIL: no kokos command on PATH"; fail=1; }
 [ -x /usr/bin/kokos-nmh ] || { echo "FAIL: /usr/bin/kokos-nmh missing or not executable"; fail=1; }
+[ -x /usr/bin/kokos-mcp ] || { echo "FAIL: /usr/bin/kokos-mcp missing or not executable"; fail=1; }
 
 desktop=$(find /usr/share/applications -iname "*kokos*" | head -1)
 if [ -n "$desktop" ]; then

@@ -32,6 +32,7 @@ src-tauri/.gdrive_client_secret
 
 # kokos-nmh sidecar build artifacts (see src-tauri/binaries/README.md)
 src-tauri/binaries/kokos-nmh-*
+src-tauri/binaries/kokos-mcp-*
 # ONNX Runtime DLL staged for the Windows bundle (fetched at build time,
 # not vendored).
 src-tauri/binaries/onnxruntime.dll

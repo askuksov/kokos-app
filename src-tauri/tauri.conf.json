@@ -69,7 +69,8 @@
     },
     "targets": "all",
     "externalBin": [
-      "binaries/kokos-nmh"
+      "binaries/kokos-nmh",
+      "binaries/kokos-mcp"
     ],
     "icon": [
       "icons/32x32.png",

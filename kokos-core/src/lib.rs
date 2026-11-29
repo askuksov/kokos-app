@@ -3,6 +3,7 @@
 pub mod attachments;
 pub mod audit;
 pub mod browser_csv;
+pub mod changeset;
 pub mod crypto;
 pub mod db;
 pub mod entries;
@@ -17,6 +18,7 @@ pub mod kdbx;
 pub mod portable;
 pub mod keyfile;
 pub mod logins;
+pub mod mcp_view;
 pub mod nmh_grants;
 pub mod relations;
 pub mod search;

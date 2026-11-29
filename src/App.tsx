@@ -12,6 +12,8 @@ import { TabLock } from "./screens/TabLock";
 import { VaultScreen } from "./screens/Vault";
 import { NmhConfirm } from "./components/NmhConfirm";
 import { NmhUnlock } from "./components/NmhUnlock";
+import { McpReview } from "./components/McpReview";
+import { McpIndicator } from "./components/McpIndicator";
 import { TrayIntro } from "./components/TrayIntro";
 import { Topbar } from "./components/Topbar";
 import { lockAll } from "./ipc/commands";
@@ -96,6 +98,8 @@ export default function App() {
             <LockOnBlur />
             <NmhConfirm />
             <NmhUnlock />
+            <McpReview />
+            <McpIndicator />
             <TrayIntro />
             <SettingsSaveError />
           </TabsProvider>

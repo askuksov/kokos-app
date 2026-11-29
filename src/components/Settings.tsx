@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useVault } from "../state/VaultContext";
+import { McpSettings } from "./McpSettings";
 import { useSettings } from "../state/SettingsContext";
 import { useT } from "../state/LangContext";
 import { errorMessage } from "../lib/errors";
@@ -2127,6 +2128,8 @@ export function Settings() {
                 {genErr && <p className="kv-settings-warn" role="alert">{genErr}</p>}
               </section>
             )}
+
+            {settingsTab === "ai" && <McpSettings />}
 
             {settingsTab === "browser" && (
               <section className="kv-settings-section" aria-busy={nmhBusy}>

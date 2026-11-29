@@ -71,7 +71,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
-use super::HOST_NAME;
+use super::{Endpoint, HOST_NAME, NMH};
 
 /// In/out kernel buffer hint per pipe instance. Not a limit on frame size —
 /// the 1 MiB `framing::MAX_FRAME` cap is enforced in `framing`, and anything
@@ -94,7 +94,13 @@ const CONNECT_WAIT_MS: u32 = 250;
 /// `\\.\pipe\` (not `\\<server>\pipe\`) is the local-machine namespace; the
 /// server additionally refuses remote clients outright, see `create_instance`.
 pub fn pipe_name() -> String {
-    format!(r"\\.\pipe\{HOST_NAME}")
+    pipe_name_for(&NMH)
+}
+
+/// `pipe_name` for any endpoint: the bundle identifier plus the endpoint's
+/// suffix (empty for the extension channel, so its name is unchanged).
+pub fn pipe_name_for(ep: &Endpoint) -> String {
+    format!(r"\\.\pipe\{HOST_NAME}{}", ep.pipe_suffix)
 }
 
 /// The host's end of the channel. Mirrors the `UnixStream` surface the rest of
@@ -278,6 +284,11 @@ unsafe fn await_overlapped(
 /// which is the case `main.rs` turns into `app_not_running`.
 pub fn connect() -> io::Result<Conn> {
     connect_at(&pipe_name())
+}
+
+/// `connect` for any endpoint.
+pub fn connect_to(ep: &Endpoint) -> io::Result<Conn> {
+    connect_at(&pipe_name_for(ep))
 }
 
 /// `connect` against an arbitrary pipe name. Private: the real channel's name
@@ -531,6 +542,11 @@ impl PipeListener {
     /// that case must never fall back to joining the existing pipe.
     pub fn bind() -> io::Result<PipeListener> {
         bind_at(&pipe_name())
+    }
+
+    /// `bind` for any endpoint.
+    pub fn bind_for(ep: &Endpoint) -> io::Result<PipeListener> {
+        bind_at(&pipe_name_for(ep))
     }
 
     /// Blocks until a client connects, then returns its stream. Same contract

@@ -1,0 +1,16 @@
+[package]
+name = "kokos-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Kokos MCP server: a thin stdio<->socket proxy for AI assistants. No crypto, no vault access."
+
+[[bin]]
+name = "kokos-mcp"
+path = "src/main.rs"
+
+[dependencies]
+kokos-nmh = { path = "../kokos-nmh" }
+serde_json = { workspace = true }
+rand = "0.8"

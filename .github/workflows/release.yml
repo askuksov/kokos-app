@@ -70,11 +70,12 @@ jobs:
         run: |
           npm ci
           cargo fetch --locked
-      - name: Stage the native-messaging host
+      - name: Stage the native-messaging host and the MCP server
         run: |
-          cargo build --release --locked -p kokos-nmh
+          cargo build --release --locked -p kokos-nmh -p kokos-mcp
           triple=$(rustc -vV | sed -n 's/^host: //p')
           cp target/release/kokos-nmh "src-tauri/binaries/kokos-nmh-$triple"
+          cp target/release/kokos-mcp "src-tauri/binaries/kokos-mcp-$triple"
       # Signed ad hoc: the identity in tauri.conf.json exists only on the
       # maintainer's machine.
       - name: Build the DMG
@@ -115,11 +116,12 @@ jobs:
       - name: Stage ONNX Runtime
         shell: pwsh
         run: ./packaging/windows/fetch-onnxruntime.ps1
-      - name: Stage the native-messaging host
+      - name: Stage the native-messaging host and the MCP server
         run: |
-          cargo build --release --locked -p kokos-nmh
+          cargo build --release --locked -p kokos-nmh -p kokos-mcp
           triple=$(rustc -vV | sed -n 's/^host: //p')
           cp target/release/kokos-nmh.exe "src-tauri/binaries/kokos-nmh-$triple.exe"
+          cp target/release/kokos-mcp.exe "src-tauri/binaries/kokos-mcp-$triple.exe"
       # NSIS only: it bundles just the declared resources. The installer is
       # not code-signed yet.
       - name: Build the installer
@@ -167,11 +169,12 @@ jobs:
         run: |
           npm ci
           cargo fetch --locked
-      - name: Stage the native-messaging host
+      - name: Stage the native-messaging host and the MCP server
         run: |
-          cargo build --release --locked -p kokos-nmh
+          cargo build --release --locked -p kokos-nmh -p kokos-mcp
           triple=$(rustc -vV | sed -n 's/^host: //p')
           cp target/release/kokos-nmh "src-tauri/binaries/kokos-nmh-$triple"
+          cp target/release/kokos-mcp "src-tauri/binaries/kokos-mcp-$triple"
       - name: Build the packages
         env:
           # linuxdeploy is itself an AppImage; the runner has no FUSE.

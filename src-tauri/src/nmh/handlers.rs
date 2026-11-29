@@ -241,7 +241,7 @@ pub fn request_unlock(app: &tauri::AppHandle, req: &Request) -> Response {
             // The integration may have been turned off after this request
             // passed the connection's checks; `enabled` is written before
             // `cancel_unlock_request` runs, so one of the two catches it.
-            let enabled = st.nmh.enabled.lock().map(|e| *e).unwrap_or(false);
+            let enabled = st.nmh.core.enabled.lock().map(|e| *e).unwrap_or(false);
             if !enabled {
                 close_unshown(app, &slot);
                 return Response::err(&req.id, codes::DENIED, "browser integration is off");

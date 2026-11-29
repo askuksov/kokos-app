@@ -133,6 +133,25 @@ pub fn set_sync_revision(conn: &rusqlite::Connection, rev: u64) -> crate::error:
     Ok(())
 }
 
+/// One `metadata` value by key; `None` when the key is absent.
+pub fn get_meta(conn: &rusqlite::Connection, key: &str) -> crate::error::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+/// Upserts one `metadata` value. No schema change: `metadata` is a plain
+/// key/value table every vault already has.
+pub fn set_meta(conn: &rusqlite::Connection, key: &str, value: &str) -> crate::error::Result<()> {
+    conn.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
