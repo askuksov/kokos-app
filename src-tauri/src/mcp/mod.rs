@@ -199,14 +199,9 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
     // A disable (or a disable and re-enable while a read was parked) ends
     // this stream; the sidecar re-dials and does a fresh handshake.
     let live = || crate::ipc_listener::is_enabled::<Mcp>(&app) && generation(&app) == Some(my_generation);
-    loop {
-        if !live() {
-            break;
-        }
-        let bytes = match read_frame(stream) {
-            Ok(Some(b)) => b,
-            Ok(None) | Err(_) => break,
-        };
+    // No liveness check before the read: a request the sidecar already wrote
+    // must get the explicit stale answer below, not a bare close.
+    while let Ok(Some(bytes)) = read_frame(stream) {
         let parsed = kokos_nmh::protocol::parse_request(&bytes);
         if !live() {
             // Say so instead of just closing: a bare EOF after a delivered

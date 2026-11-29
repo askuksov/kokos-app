@@ -59,6 +59,9 @@ pub struct Changeset {
     /// the set alone (no second apply/undo, reject, expiry or trim) until
     /// the write records its outcome or gives the claim back.
     busy: bool,
+    /// Access was revoked while the set was claimed: if the claim is given
+    /// back without a write, the set expires instead of returning to pending.
+    expire_on_release: bool,
 }
 
 impl Changeset {
@@ -140,6 +143,7 @@ impl ChangesetStore {
                 undone: false,
                 seq,
                 busy: false,
+                expire_on_release: false,
             },
         );
         Ok(id)
@@ -184,11 +188,17 @@ impl ChangesetStore {
         }
     }
 
-    /// The user revoked AI access to a vault: its pending set is dropped.
+    /// The user revoked AI access to a vault: its pending set is dropped. A
+    /// set claimed by a running apply is left to it; if that apply writes
+    /// nothing, `release` expires the set.
     pub fn expire_vault(&mut self, vault_id: &str) {
         for c in self.by_id.values_mut() {
-            if c.vault_id == vault_id && c.status == Status::Pending && !c.busy {
-                c.status = Status::Expired;
+            if c.vault_id == vault_id && c.status == Status::Pending {
+                if c.busy {
+                    c.expire_on_release = true;
+                } else {
+                    c.status = Status::Expired;
+                }
             }
         }
     }
@@ -221,6 +231,9 @@ impl ChangesetStore {
     pub fn release(&mut self, id: &str) {
         if let Some(c) = self.by_id.get_mut(id) {
             c.busy = false;
+            if std::mem::take(&mut c.expire_on_release) && c.status == Status::Pending {
+                c.status = Status::Expired;
+            }
         }
     }
 
@@ -247,6 +260,7 @@ impl ChangesetStore {
         let Some(c) = self.by_id.get_mut(id) else { return };
         c.status = if report.skipped.is_empty() { Status::Applied } else { Status::PartiallyApplied };
         c.report = Some(report);
+        c.expire_on_release = false;
         c.busy = false;
         let vault = c.vault_id.clone();
         let old: Vec<String> =
@@ -512,7 +526,6 @@ mod tests {
         assert_eq!(st.reject(&id).err(), Some("not_pending"));
         assert!(st.pending_ids().is_empty(), "a claimed set is not offered for review");
         st.expire_stale(|_| None);
-        st.expire_vault("v1");
         assert_eq!(st.get(&id).unwrap().status, Status::Pending, "expiry leaves a claimed set alone");
         assert_eq!(status(&st, A, &id).unwrap()["status"], "pending");
         // The write failed before touching the vault: the claim goes back.
@@ -522,6 +535,21 @@ mod tests {
         assert_eq!(st.get(&id).unwrap().status, Status::Expired);
         assert_eq!(st.claim_apply(&id).err(), Some("expired"));
         assert_eq!(st.claim_apply("nope").err(), Some("not_found"));
+    }
+
+    #[test]
+    fn access_revoked_during_a_failed_apply_expires_the_set() {
+        let (c, mut cl, e) = setup();
+        let mut st = ChangesetStore::default();
+        propose(&mut cl, A, "v1", &c, &rename(&e, "x")).unwrap();
+        let id = submit(&mut st, &mut cl, A, "v1", "s", U, 1).unwrap();
+        assert!(st.claim_apply(&id).is_ok());
+        st.expire_vault("v1");
+        assert_eq!(st.get(&id).unwrap().status, Status::Pending, "the running apply still owns the set");
+        st.release(&id);
+        assert_eq!(st.get(&id).unwrap().status, Status::Expired, "nothing was written: the revoke wins");
+        assert!(st.pending_ids().is_empty());
+        assert_eq!(st.claim_apply(&id).err(), Some("expired"));
     }
 
     #[test]
