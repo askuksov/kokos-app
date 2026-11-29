@@ -67,9 +67,13 @@ pub(crate) enum InvOp {
     SetTitle { entry_id: String, expect: String, to: String },
     SetFolder { entry_id: String, expect: Option<String>, to: Option<String> },
     Tag { entry_id: String, tag_id: String, add: bool },
-    Restore { entry_id: String },
-    DeleteFolderIfEmpty { folder_id: String },
-    DeleteTagIfUnused { tag_id: String },
+    /// `deleted_at` is the stamp the batch's own trash wrote; a later trash
+    /// by the user has another one and is left alone.
+    Restore { entry_id: String, deleted_at: i64 },
+    /// Name and parent / colour as the batch created them: an object the
+    /// user renamed or moved since is kept even when unused.
+    DeleteFolderIfEmpty { folder_id: String, name: String, parent_id: Option<String> },
+    DeleteTagIfUnused { tag_id: String, name: String, color: Option<String> },
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -131,9 +135,54 @@ fn run(conn: &Connection, ops: &[PublicOp], selected: &[usize], now: i64) -> Res
             Err((code, message)) => rep.skipped.push(OpError { index: i, code, message }),
         }
     }
+    let mut inv = coalesce(inv);
     inv.reverse();
     rep.inverse = Inverse(inv);
     Ok(rep)
+}
+
+/// Folds repeated inverse steps on the same entry property into one, so
+/// undo compares against the batch's FINAL value and restores the value from
+/// BEFORE the batch. Without this, renaming A -> B -> C and a later user
+/// rename to B would be undone to A by the step that expects B.
+///
+/// The folded step takes the position of the LAST op on that property: in
+/// the reversed list it then runs before deleting any folder the batch
+/// created earlier, so the entry leaves that folder first. A tag added and
+/// removed again (or the reverse) within the batch nets to nothing and both
+/// steps are dropped.
+fn coalesce(inv: Vec<InvOp>) -> Vec<InvOp> {
+    let mut out: Vec<Option<InvOp>> = Vec::with_capacity(inv.len());
+    for op in inv {
+        let prev = out.iter().rposition(|o| match (o, &op) {
+            (Some(InvOp::SetTitle { entry_id: a, .. }), InvOp::SetTitle { entry_id: b, .. }) => a == b,
+            (Some(InvOp::SetFolder { entry_id: a, .. }), InvOp::SetFolder { entry_id: b, .. }) => a == b,
+            (Some(InvOp::Tag { entry_id: a, tag_id: ta, .. }), InvOp::Tag { entry_id: b, tag_id: tb, .. }) => {
+                a == b && ta == tb
+            }
+            _ => false,
+        });
+        let Some(j) = prev else {
+            out.push(Some(op));
+            continue;
+        };
+        match (out[j].take(), op) {
+            (Some(InvOp::SetTitle { to, .. }), InvOp::SetTitle { entry_id, expect, .. }) => {
+                if expect != to {
+                    out.push(Some(InvOp::SetTitle { entry_id, expect, to }));
+                }
+            }
+            (Some(InvOp::SetFolder { to, .. }), InvOp::SetFolder { entry_id, expect, .. }) => {
+                if expect != to {
+                    out.push(Some(InvOp::SetFolder { entry_id, expect, to }));
+                }
+            }
+            // Tag steps on one pair always alternate (add only when absent,
+            // remove only when present), so two of them cancel out.
+            _ => {}
+        }
+    }
+    out.into_iter().flatten().collect()
 }
 
 fn valid_name(name: &str) -> std::result::Result<(), Skip> {
@@ -259,7 +308,7 @@ fn step(
             let f = crate::folders::create(conn, name.trim(), Some(&parent_id), now)?;
             temps.insert(temp_id.clone(), (Kind::Folder, f.id.clone()));
             rep.created_folders.push((temp_id.clone(), f.id.clone()));
-            inv.push(InvOp::DeleteFolderIfEmpty { folder_id: f.id });
+            inv.push(InvOp::DeleteFolderIfEmpty { folder_id: f.id, name: f.name, parent_id: f.parent_id });
         }
         PublicOp::CreateTag { temp_id, name, color } => {
             if let Err(s) = new_temp(temp_id) {
@@ -282,7 +331,7 @@ fn step(
             let t = crate::tags::create(conn, n, color.as_deref())?;
             temps.insert(temp_id.clone(), (Kind::Tag, t.id.clone()));
             rep.created_tags.push((temp_id.clone(), t.id.clone()));
-            inv.push(InvOp::DeleteTagIfUnused { tag_id: t.id });
+            inv.push(InvOp::DeleteTagIfUnused { tag_id: t.id, name: t.name, color: t.color });
         }
         PublicOp::RenameEntry { entry_id, title } => {
             tri!(live_entry(conn, entry_id));
@@ -326,7 +375,7 @@ fn step(
         PublicOp::TrashEntry { entry_id } => {
             tri!(live_entry(conn, entry_id));
             crate::entries::soft_delete(conn, entry_id, now)?;
-            inv.push(InvOp::Restore { entry_id: entry_id.clone() });
+            inv.push(InvOp::Restore { entry_id: entry_id.clone(), deleted_at: now });
         }
     }
     Ok(Ok(()))
@@ -371,6 +420,13 @@ fn undo_step(conn: &Connection, op: &InvOp, now: i64) -> Result<std::result::Res
             if cur.as_ref() != Some(expect) {
                 return Ok(Err(changed()));
             }
+            // The original folder may have been deleted since; writing its id
+            // would fail the foreign key and abort the whole undo.
+            if let Some(f) = to {
+                if conn.query_row("SELECT 1 FROM folders WHERE id = ?1", [f], |_| Ok(())).optional()?.is_none() {
+                    return Ok(Err(skip("folder_not_found", "the original folder no longer exists")));
+                }
+            }
             set_folder(conn, entry_id, to.as_deref(), now)?;
         }
         InvOp::Tag { entry_id, tag_id, add } => {
@@ -381,12 +437,26 @@ fn undo_step(conn: &Connection, op: &InvOp, now: i64) -> Result<std::result::Res
             }
             set_tag(conn, entry_id, tag_id, *add, now)?;
         }
-        InvOp::Restore { entry_id } => {
-            if !crate::trash::restore(conn, entry_id, now)? {
+        InvOp::Restore { entry_id, deleted_at } => {
+            let cur: Option<Option<i64>> = conn
+                .query_row("SELECT deleted_at FROM entries WHERE id = ?1 AND is_deleted = 1", [entry_id], |r| r.get(0))
+                .optional()?;
+            if cur != Some(Some(*deleted_at)) || !crate::trash::restore(conn, entry_id, now)? {
                 return Ok(Err(changed()));
             }
         }
-        InvOp::DeleteFolderIfEmpty { folder_id } => {
+        InvOp::DeleteFolderIfEmpty { folder_id, name, parent_id } => {
+            let same = conn
+                .query_row(
+                    "SELECT 1 FROM folders WHERE id = ?1 AND name = ?2 AND parent_id IS ?3",
+                    rusqlite::params![folder_id, name, parent_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !same {
+                return Ok(Err(changed()));
+            }
             let used: i64 = conn.query_row(
                 "SELECT (SELECT COUNT(*) FROM entries WHERE folder_id = ?1)
                       + (SELECT COUNT(*) FROM folders WHERE parent_id = ?1)",
@@ -398,7 +468,18 @@ fn undo_step(conn: &Connection, op: &InvOp, now: i64) -> Result<std::result::Res
             }
             conn.execute("DELETE FROM folders WHERE id = ?1", [folder_id])?;
         }
-        InvOp::DeleteTagIfUnused { tag_id } => {
+        InvOp::DeleteTagIfUnused { tag_id, name, color } => {
+            let same = conn
+                .query_row(
+                    "SELECT 1 FROM tags WHERE id = ?1 AND name = ?2 AND color IS ?3",
+                    rusqlite::params![tag_id, name, color],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !same {
+                return Ok(Err(changed()));
+            }
             let used: i64 = conn.query_row("SELECT COUNT(*) FROM entry_tags WHERE tag_id = ?1", [tag_id], |r| r.get(0))?;
             if used > 0 {
                 return Ok(Err(skip("not_empty", "the tag is in use again")));
@@ -706,6 +787,135 @@ mod tests {
         let still: i64 = c.query_row("SELECT COUNT(*) FROM folders WHERE id = ?1", [&fid], |r| r.get(0)).unwrap();
         assert_eq!(still, 1);
         assert_ne!(folder_of(&c, &a).as_deref(), Some(fid.as_str()), "a moved back");
+    }
+
+    #[test]
+    fn undo_compares_against_the_final_batch_value() {
+        let c = conn();
+        let a = entry(&c, "A");
+        let f1 = crate::folders::create(&c, "F1", None, db::now_unix()).unwrap().id;
+        let f2 = crate::folders::create(&c, "F2", None, db::now_unix()).unwrap().id;
+        let orig = folder_of(&c, &a);
+        let o = ops(&format!(
+            r#"[{{"op":"rename_entry","entry_id":"{a}","title":"B"}},
+                {{"op":"move_entry","entry_id":"{a}","folder":{{"id":"{f1}"}}}},
+                {{"op":"rename_entry","entry_id":"{a}","title":"C"}},
+                {{"op":"move_entry","entry_id":"{a}","folder":{{"id":"{f2}"}}}}]"#
+        ));
+        let r = apply(&c, &o, &all(&o), db::now_unix()).unwrap();
+        // The user picks the intermediate values by hand afterwards.
+        c.execute("UPDATE entries SET title = 'B', folder_id = ?1 WHERE id = ?2", [&f1, &a]).unwrap();
+        let u = undo(&c, &r.inverse, db::now_unix()).unwrap();
+        assert!(u.applied.is_empty(), "{u:?}");
+        assert_eq!(title(&c, &a), "B");
+        assert_eq!(folder_of(&c, &a).as_deref(), Some(f1.as_str()));
+        // Untouched, the same batch undoes to the original values.
+        let b = entry(&c, "A");
+        let o = ops(&format!(
+            r#"[{{"op":"rename_entry","entry_id":"{b}","title":"B"}},
+                {{"op":"rename_entry","entry_id":"{b}","title":"C"}},
+                {{"op":"move_entry","entry_id":"{b}","folder":{{"id":"{f1}"}}}},
+                {{"op":"move_entry","entry_id":"{b}","folder":{{"id":"{f2}"}}}}]"#
+        ));
+        let r = apply(&c, &o, &all(&o), db::now_unix()).unwrap();
+        let u = undo(&c, &r.inverse, db::now_unix()).unwrap();
+        assert!(u.skipped.is_empty(), "{:?}", u.skipped);
+        assert_eq!(title(&c, &b), "A");
+        assert_eq!(folder_of(&c, &b), orig);
+    }
+
+    #[test]
+    fn undo_of_repeated_moves_still_removes_created_folders() {
+        let c = conn();
+        let a = entry(&c, "a");
+        let before = snapshot(&c);
+        let o = ops(&format!(
+            r#"[{{"op":"create_folder","temp_id":"f1","name":"One","parent":null}},
+                {{"op":"move_entry","entry_id":"{a}","folder":{{"temp":"f1"}}}},
+                {{"op":"create_folder","temp_id":"f2","name":"Two","parent":null}},
+                {{"op":"move_entry","entry_id":"{a}","folder":{{"temp":"f2"}}}},
+                {{"op":"create_tag","temp_id":"t","name":"tmp","color":null}},
+                {{"op":"add_tag","entry_id":"{a}","tag":{{"temp":"t"}}}}]"#
+        ));
+        let r = apply(&c, &o, &all(&o), db::now_unix()).unwrap();
+        assert_eq!(r.applied.len(), 6);
+        let u = undo(&c, &r.inverse, db::now_unix()).unwrap();
+        assert!(u.skipped.is_empty(), "{:?}", u.skipped);
+        assert_eq!(snapshot(&c), before);
+    }
+
+    #[test]
+    fn tag_added_and_removed_in_one_batch_leaves_no_undo_step() {
+        let c = conn();
+        let a = entry(&c, "a");
+        let t = crate::tags::create(&c, "keep", None).unwrap().id;
+        let o = ops(&format!(
+            r#"[{{"op":"add_tag","entry_id":"{a}","tag":{{"id":"{t}"}}}},
+                {{"op":"remove_tag","entry_id":"{a}","tag_id":"{t}"}}]"#
+        ));
+        let r = apply(&c, &o, &all(&o), db::now_unix()).unwrap();
+        assert_eq!(r.applied, vec![0, 1]);
+        assert!(r.inverse.is_empty(), "{:?}", r.inverse);
+        // A tag the user adds afterwards survives undo.
+        crate::tags::set_entry_tag(&c, &a, &t, true, db::now_unix()).unwrap();
+        undo(&c, &r.inverse, db::now_unix()).unwrap();
+        assert_eq!(tag_names(&c, &a), vec!["keep".to_string()]);
+    }
+
+    #[test]
+    fn undo_does_not_restore_a_later_user_trash() {
+        let c = conn();
+        let a = entry(&c, "a");
+        let t0 = db::now_unix();
+        let o = ops(&format!(r#"[{{"op":"trash_entry","entry_id":"{a}"}}]"#));
+        let r = apply(&c, &o, &all(&o), t0).unwrap();
+        crate::trash::restore(&c, &a, t0 + 1).unwrap();
+        entries::soft_delete(&c, &a, t0 + 2).unwrap();
+        let u = undo(&c, &r.inverse, t0 + 3).unwrap();
+        assert_eq!(u.skipped[0].code, "changed_since");
+        assert!(is_deleted(&c, &a), "the user's own trash stays");
+    }
+
+    #[test]
+    fn undo_skips_move_back_to_a_deleted_folder() {
+        let c = conn();
+        let a = entry(&c, "a");
+        let b = entry(&c, "b");
+        let old = crate::folders::create(&c, "Old", None, db::now_unix()).unwrap().id;
+        let new = crate::folders::create(&c, "New", None, db::now_unix()).unwrap().id;
+        c.execute("UPDATE entries SET folder_id = ?1 WHERE id = ?2", [&old, &a]).unwrap();
+        let o = ops(&format!(
+            r#"[{{"op":"move_entry","entry_id":"{a}","folder":{{"id":"{new}"}}}},
+                {{"op":"rename_entry","entry_id":"{b}","title":"B2"}}]"#
+        ));
+        let r = apply(&c, &o, &all(&o), db::now_unix()).unwrap();
+        crate::folders::delete(&c, &old, db::now_unix()).unwrap();
+        let u = undo(&c, &r.inverse, db::now_unix()).unwrap();
+        assert_eq!(u.skipped.len(), 1, "{:?}", u.skipped);
+        assert_eq!(u.skipped[0].code, "folder_not_found");
+        assert_eq!(folder_of(&c, &a).as_deref(), Some(new.as_str()));
+        assert_eq!(title(&c, &b), "b", "the other steps still undo");
+    }
+
+    #[test]
+    fn undo_keeps_created_folder_and_tag_the_user_renamed() {
+        let c = conn();
+        let o = ops(
+            r#"[{"op":"create_folder","temp_id":"f","name":"W","parent":null},
+                {"op":"create_tag","temp_id":"t","name":"x","color":null},
+                {"op":"create_folder","temp_id":"g","name":"Untouched","parent":null}]"#,
+        );
+        let r = apply(&c, &o, &all(&o), db::now_unix()).unwrap();
+        let (fid, tid, gid) = (&r.created_folders[0].1, &r.created_tags[0].1, &r.created_folders[1].1);
+        c.execute("UPDATE folders SET name = 'Mine' WHERE id = ?1", [fid]).unwrap();
+        c.execute("UPDATE tags SET name = 'mine' WHERE id = ?1", [tid]).unwrap();
+        let u = undo(&c, &r.inverse, db::now_unix()).unwrap();
+        assert_eq!(u.skipped.len(), 2, "{:?}", u.skipped);
+        assert!(u.skipped.iter().all(|s| s.code == "changed_since"));
+        let count = |sql: &str, id: &str| -> i64 { c.query_row(sql, [id], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM folders WHERE id = ?1", fid), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM tags WHERE id = ?1", tid), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM folders WHERE id = ?1", gid), 0, "an untouched one still goes");
     }
 
     #[test]
