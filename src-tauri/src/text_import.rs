@@ -4,8 +4,8 @@
 //! that renders the returned `ImportProposal` lives in the frontend.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -595,24 +595,69 @@ impl Drop for ActivityHeartbeat {
     }
 }
 
-/// Holds `AppState.gen_import_active` for one analysis run; released on drop,
+/// One text-import analysis in flight: the caller-chosen run id and the flag
+/// its analyze loop polls.
+pub struct ImportRun {
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+/// `AppState.gen_import_run`: the analysis in flight, if any.
+pub type ImportRunSlot = Arc<Mutex<Option<ImportRun>>>;
+
+/// Holds `AppState.gen_import_run` for one analysis run; released on drop,
 /// i.e. when the blocking analysis ends, even if the awaiting command is gone.
-struct AnalyzeGuard(Arc<std::sync::atomic::AtomicBool>);
+struct AnalyzeGuard {
+    slot: ImportRunSlot,
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
 
 impl AnalyzeGuard {
-    /// `None` when another analysis already holds the flag.
-    fn claim(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| Self(flag.clone()))
+    /// `None` when another analysis already holds the slot. Each run gets a
+    /// fresh cancel flag, so a cancel aimed at an earlier run cannot leak in.
+    fn claim(slot: &ImportRunSlot, run_id: &str) -> Option<Self> {
+        let mut cur = slot.lock().ok()?;
+        if cur.is_some() {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *cur = Some(ImportRun { id: run_id.to_string(), cancel: cancel.clone() });
+        Some(Self { slot: slot.clone(), id: run_id.to_string(), cancel })
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
     }
 }
 
 impl Drop for AnalyzeGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if let Ok(mut cur) = self.slot.lock() {
+            if cur.as_ref().is_some_and(|r| r.id == self.id) {
+                *cur = None;
+            }
+        }
     }
 }
+
+/// Ask the analysis `run_id` to stop. A finished run or another run's id is a
+/// no-op, so one vault's lock or Cancel never stops another vault's analysis.
+/// Returns whether a run was signalled.
+fn cancel_run(slot: &ImportRunSlot, run_id: &str) -> bool {
+    let Ok(cur) = slot.lock() else { return false };
+    match cur.as_ref() {
+        Some(r) if r.id == run_id => {
+            r.cancel.store(true, Ordering::SeqCst);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Error token of an analysis stopped by `ai_text_import_cancel`: never an
+/// empty `Ok`, which the review would show as "nothing found".
+const IMPORT_CANCELLED: &str = "import_cancelled";
 
 /// Shared per-file analyze loop (runs inside `spawn_blocking`). Reads each
 /// ALREADY-VALIDATED path, size-caps, analyzes, zeroizes the plaintext, merges.
@@ -712,6 +757,7 @@ pub async fn ai_text_import_analyze(
     app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
+    run_id: String,
 ) -> Result<ImportProposal, String> {
     let ai_enabled = state.settings.lock().map_err(|e| e.to_string())?.ai_enabled;
     if !ai_enabled {
@@ -726,18 +772,16 @@ pub async fn ai_text_import_analyze(
         }
     }
 
-    // Claimed before the cancel flag is reset: a second run must neither
-    // un-cancel nor race the first one.
-    let guard = AnalyzeGuard::claim(&state.gen_import_active).ok_or("import_in_progress")?;
-    state.gen_import_cancel.store(false, Ordering::SeqCst);
-    let cancel = state.gen_import_cancel.clone();
+    let guard = AnalyzeGuard::claim(&state.gen_import_run, &run_id).ok_or("import_in_progress")?;
+    let cancel = guard.cancel_flag();
+    let cancel_in = cancel.clone();
     let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let files_total = files.len() as u32;
     let app2 = app.clone();
 
     let (proposal, files_ok, entries_dropped) = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        analyze_paths(&app2, engine.as_ref(), &cancel, files, files_total)
+        analyze_paths(&app2, engine.as_ref(), &cancel_in, files, files_total)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -748,6 +792,9 @@ pub async fn ai_text_import_analyze(
     )
     .await;
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(IMPORT_CANCELLED.into());
+    }
     Ok(proposal)
 }
 
@@ -761,6 +808,7 @@ pub async fn ai_text_import_analyze_folder(
     app: AppHandle,
     state: State<'_, AppState>,
     dir: String,
+    run_id: String,
 ) -> Result<ImportProposal, String> {
     let ai_enabled = state.settings.lock().map_err(|e| e.to_string())?.ai_enabled;
     if !ai_enabled {
@@ -773,9 +821,9 @@ pub async fn ai_text_import_analyze_folder(
         return Err(kokos_core::error::VaultError::PathNotAllowed.to_string());
     }
 
-    let guard = AnalyzeGuard::claim(&state.gen_import_active).ok_or("import_in_progress")?;
-    state.gen_import_cancel.store(false, Ordering::SeqCst);
-    let cancel = state.gen_import_cancel.clone();
+    let guard = AnalyzeGuard::claim(&state.gen_import_run, &run_id).ok_or("import_in_progress")?;
+    let cancel = guard.cancel_flag();
+    let cancel_in = cancel.clone();
 
     let dir_for_walk = dir.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -792,7 +840,7 @@ pub async fn ai_text_import_analyze_folder(
 
     let (proposal, files_ok, entries_dropped) = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        analyze_paths(&app2, engine.as_ref(), &cancel, files, files_total)
+        analyze_paths(&app2, engine.as_ref(), &cancel_in, files, files_total)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -803,13 +851,17 @@ pub async fn ai_text_import_analyze_folder(
     )
     .await;
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(IMPORT_CANCELLED.into());
+    }
     Ok(proposal)
 }
 
-/// Cancel an in-flight analyze (polled between files).
+/// Cancel the in-flight analyze `run_id` (polled between files and chunks);
+/// it then fails with `import_cancelled`. Another run is left alone.
 #[tauri::command]
-pub fn ai_text_import_cancel(state: State<'_, AppState>) {
-    state.gen_import_cancel.store(true, Ordering::SeqCst);
+pub fn ai_text_import_cancel(state: State<'_, AppState>, run_id: String) {
+    cancel_run(&state.gen_import_run, &run_id);
 }
 
 const PENDING_IMPORT_LABEL: &[u8] = b"kokos:text-import:pending:v1";
@@ -954,11 +1006,33 @@ mod tests {
 
     #[test]
     fn a_second_analysis_is_refused_until_the_first_ends() {
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let first = AnalyzeGuard::claim(&flag).expect("first run claims the flag");
-        assert!(AnalyzeGuard::claim(&flag).is_none(), "a parallel run is refused");
+        let slot: ImportRunSlot = Arc::new(Mutex::new(None));
+        let first = AnalyzeGuard::claim(&slot, "run-a").expect("first run claims the slot");
+        assert!(AnalyzeGuard::claim(&slot, "run-b").is_none(), "a parallel run is refused");
         drop(first);
-        assert!(AnalyzeGuard::claim(&flag).is_some(), "free again after the first run ends");
+        assert!(AnalyzeGuard::claim(&slot, "run-b").is_some(), "free again after the first run ends");
+    }
+
+    #[test]
+    fn cancel_stops_only_the_named_run() {
+        let slot: ImportRunSlot = Arc::new(Mutex::new(None));
+        let run = AnalyzeGuard::claim(&slot, "run-a").expect("claim");
+        assert!(!cancel_run(&slot, "run-b"), "another run's id is a no-op");
+        assert!(!run.cancel_flag().load(Ordering::SeqCst));
+        assert!(cancel_run(&slot, "run-a"));
+        assert!(run.cancel_flag().load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_new_run_starts_uncancelled_and_ignores_a_stale_cancel() {
+        let slot: ImportRunSlot = Arc::new(Mutex::new(None));
+        let first = AnalyzeGuard::claim(&slot, "run-a").expect("claim");
+        assert!(cancel_run(&slot, "run-a"));
+        drop(first);
+        let second = AnalyzeGuard::claim(&slot, "run-b").expect("claim");
+        assert!(!second.cancel_flag().load(Ordering::SeqCst), "fresh flag per run");
+        assert!(!cancel_run(&slot, "run-a"), "the finished run's cancel does not reach the new one");
+        assert!(!second.cancel_flag().load(Ordering::SeqCst));
     }
 
     #[test]

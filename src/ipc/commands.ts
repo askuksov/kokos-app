@@ -84,11 +84,12 @@ export const aiGenModelStatus = () => invoke<GenModelStatus>("ai_gen_model_statu
 export const aiGenModelDownload = () => invoke<void>("ai_gen_model_download");
 export const aiGenModelDownloadCancel = () => invoke<void>("ai_gen_model_download_cancel");
 export const aiGenModelDownloadStatus = () => invoke<GenDownloadStatus>("ai_gen_model_download_status");
-export const aiTextImportAnalyze = (paths: string[]) =>
-  invoke<ImportProposal>("ai_text_import_analyze", { paths });
-export const aiTextImportAnalyzeFolder = (dir: string) =>
-  invoke<ImportProposal>("ai_text_import_analyze_folder", { dir });
-export const aiTextImportCancel = () => invoke<void>("ai_text_import_cancel");
+export const aiTextImportAnalyze = (paths: string[], runId: string) =>
+  invoke<ImportProposal>("ai_text_import_analyze", { paths, runId });
+export const aiTextImportAnalyzeFolder = (dir: string, runId: string) =>
+  invoke<ImportProposal>("ai_text_import_analyze_folder", { dir, runId });
+/** Stops only the analysis started with `runId`; it then fails with `import_cancelled`. */
+export const aiTextImportCancel = (runId: string) => invoke<void>("ai_text_import_cancel", { runId });
 export const aiTextImportStash = (payload: string, vaultId?: string) =>
   invoke<void>("ai_text_import_stash", { payload, vaultId });
 export const aiTextImportHasStash = (vaultId: string) => invoke<boolean>("ai_text_import_has_stash", { vaultId });

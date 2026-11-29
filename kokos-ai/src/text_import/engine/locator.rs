@@ -23,7 +23,9 @@ const LLM_CONFIDENCE: f32 = 0.7;
 
 /// Confidence of a field bound only by the sentence-final-dot fallback. Kept
 /// below the review UI's low-confidence threshold (0.5), so the review flags
-/// it: the dot may still belong to the value (`password - Qwerty123.`).
+/// it: the dot may still belong to the value (`password - Qwerty123.`). A
+/// pre-parser hint with exactly the bound span (a URL or e-mail, whose pattern
+/// excludes the final dot) confirms the boundary and keeps `LLM_CONFIDENCE`.
 const FALLBACK_CONFIDENCE: f32 = 0.4;
 
 pub(crate) fn overlaps(a: Span, b: Span) -> bool {
@@ -97,8 +99,9 @@ fn scan(
 /// Only when no such occurrence exists, a fallback pass accepts one followed by
 /// a sentence-final dot, provided no pre-parser hint reads that text with a
 /// different extent. `region` is char-aligned (a block or the chunk window), so
-/// the returned span is char-aligned. Returns the span and whether only the
-/// fallback found it; `None` for an empty needle or no free occurrence.
+/// the returned span is char-aligned. Returns the span and whether it rests on
+/// the fallback alone (a hint with exactly that span confirms the boundary, so
+/// such a binding is not one); `None` for an empty needle or no free occurrence.
 fn find_in(
     source: &str,
     needle: &str,
@@ -116,7 +119,7 @@ fn find_in(
     scan(source, needle, region, max_start, consumed, |c| {
         is_whole_before_final_dot(source, c) && !conflicts_with_hint(hints, c)
     })
-    .map(|sp| (sp, true))
+    .map(|sp| (sp, !hints.contains(&sp)))
 }
 
 /// The index of the entry's anchor field: prefer a URL, else the first field.
@@ -464,6 +467,26 @@ user: alice";
             let f = &entries[0].fields[0];
             assert_eq!(&src[f.span.start..f.span.end], "Qwerty123", "{src:?}");
             assert!(f.confidence < 0.5, "{src:?}: confidence {}", f.confidence);
+        }
+    }
+
+    /// A URL or e-mail that ends a sentence: the hint has exactly the bound
+    /// span, so the dot is not part of the value and no warning is due.
+    #[test]
+    fn url_or_email_before_a_full_stop_keeps_the_model_confidence() {
+        for (src, value, ft) in [
+            ("Sign in at https://a.example.com/login.", "https://a.example.com/login", FieldType::Url),
+            ("Write to jane@example.com.", "jane@example.com", FieldType::Email),
+        ] {
+            let blocks = split_blocks(src);
+            let hints = hint_spans(src);
+            let ctx = LocateCtx { source: src, window: whole(src), blocks: &blocks, hints: &hints };
+            let d = draft(EntryKind::Login, &[(ft, value)]);
+            let entries = locate(&ctx, &[d]);
+            assert_eq!(entries.len(), 1, "{src:?}: got {entries:?}");
+            let f = &entries[0].fields[0];
+            assert_eq!(&src[f.span.start..f.span.end], value, "{src:?}");
+            assert_eq!(f.confidence, LLM_CONFIDENCE, "{src:?}");
         }
     }
 

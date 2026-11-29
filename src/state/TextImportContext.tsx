@@ -51,13 +51,25 @@ interface TextImportCtx {
   /** The commit in flight for the current import, if any (a remounted review
    *  opens in the committing phase instead of offering Import again). */
   pendingCommit: () => Promise<TextImportReport> | null;
+  /** The last commit of the current import failed (cleared by the next commit
+   *  attempt): a review remounted after the failure shows it again. */
+  commitFailed: () => boolean;
 }
 
 /** Failures a later attempt can get past (another run finishing, the model
- *  still loading): the cached run is dropped so a retry starts afresh. */
+ *  still loading, the run stopped from outside the review): the cached run is
+ *  dropped so a retry starts afresh. */
 function isTransientAnalyzeError(e: unknown): boolean {
   const s = String(e);
-  return s.includes("import_in_progress") || s.includes("gen_model_not_ready");
+  return s.includes("import_in_progress") || s.includes("gen_model_not_ready") || s.includes("import_cancelled");
+}
+
+let runSeq = 0;
+/** A fresh analysis run id, unique within this webview session (every vault
+ *  tab's provider shares it), so a cancel reaches only its own run. */
+function newRunId(): string {
+  runSeq += 1;
+  return `ti-${Date.now().toString(36)}-${runSeq}`;
 }
 
 const Ctx = createContext<TextImportCtx | null>(null);
@@ -73,18 +85,29 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
   // The review panel unmounts whenever another tab or the welcome screen takes
   // over, and on minimize. The run and the edited review live here, so the
   // remounted panel neither re-fires the analysis nor loses the user's edits.
-  const runRef = useRef<{ source: ImportSource; promise: Promise<ImportProposal> } | null>(null);
+  const runRef = useRef<{ source: ImportSource; promise: Promise<ImportProposal>; runId: string } | null>(null);
   const keptRef = useRef<ImportSnapshot | null>(null);
   const commitRef = useRef<Promise<TextImportReport> | null>(null);
+  const commitFailedRef = useRef(false);
+  /** Stop this provider's analysis, if one is in flight; a finished run makes
+   *  it a no-op, and another vault's run is never touched. */
+  const cancelRun = useCallback(() => {
+    const runId = runRef.current?.runId;
+    if (runId) void aiTextImportCancel(runId).catch(() => {});
+  }, []);
   const resetRun = useCallback(() => {
+    cancelRun();
     runRef.current = null;
     keptRef.current = null;
     commitRef.current = null;
-  }, []);
+    commitFailedRef.current = false;
+  }, [cancelRun]);
   const analyze = useCallback((src: ImportSource) => {
     if (runRef.current?.source === src) return runRef.current.promise;
-    const promise = src.kind === "folder" ? aiTextImportAnalyzeFolder(src.dir) : aiTextImportAnalyze([src.path]);
-    runRef.current = { source: src, promise };
+    const runId = newRunId();
+    const promise =
+      src.kind === "folder" ? aiTextImportAnalyzeFolder(src.dir, runId) : aiTextImportAnalyze([src.path], runId);
+    runRef.current = { source: src, promise, runId };
     // Each caller handles the rejection on its own; here only a transient
     // failure un-caches the run, so a retry or remount analyzes again.
     promise.catch((e) => {
@@ -107,7 +130,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
       if (!sourceRef.current) return;
       const id = e.payload?.vault_id ?? null;
       if (id !== null && id !== vaultId) return;
-      void aiTextImportCancel();
+      cancelRun();
       if (!vaultId) return;
       // Review in progress → its sealed snapshot survives; analysis still
       // running → nothing to keep.
@@ -118,7 +141,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
     return () => {
       void un.then((f) => f());
     };
-  }, [vaultId]);
+  }, [vaultId, cancelRun]);
 
   // Mounted = this vault is unlocked: pick up a snapshot sealed before a lock.
   useEffect(() => {
@@ -177,6 +200,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
   const commit = useCallback(
     (proposal: CommitProposal) => {
       if (commitRef.current) return commitRef.current;
+      commitFailedRef.current = false;
       // Finishing here, not in the review: the panel may be unmounted (another
       // tab) when the commit lands, and must not be able to commit twice.
       const promise = aiTextImportCommit(proposal, vaultId).then(async (report) => {
@@ -185,14 +209,19 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
         return report;
       });
       commitRef.current = promise;
+      // Recorded here, not in the review: the panel may be unmounted when the
+      // commit fails, and its remount must still show the failure.
       promise.catch(() => {
-        if (commitRef.current === promise) commitRef.current = null;
+        if (commitRef.current !== promise) return;
+        commitRef.current = null;
+        commitFailedRef.current = true;
       });
       return promise;
     },
     [vaultId, refreshSettings, finish],
   );
   const pendingCommit = useCallback(() => commitRef.current, []);
+  const commitFailed = useCallback(() => commitFailedRef.current, []);
 
   const value = useMemo(
     () => ({
@@ -211,6 +240,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
       keptReview,
       commit,
       pendingCommit,
+      commitFailed,
     }),
     [
       source,
@@ -228,6 +258,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
       keptReview,
       commit,
       pendingCommit,
+      commitFailed,
     ],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
