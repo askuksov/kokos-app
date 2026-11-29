@@ -113,7 +113,7 @@ pub fn is_running<C: Channel>(app: &tauri::AppHandle) -> bool {
 /// should still clear `running` on its own exit — i.e. no later `start()`
 /// call has bumped `NmhState.generation` since. Kept as a pure function,
 /// separate from the mutex plumbing around it, so the comparison itself is
-/// directly testable without a real listener thread. Only ever called from `clear_running_if_current` — the tail every
+/// directly testable without a real listener thread. Only ever called from `clear_running_if_current_in` — the tail every
 /// platform's accept loop ends with — plus this file's own tests, so it is
 /// cfg-gated the same way `is_hello_frame` and `truncate_id` further down this
 /// file are.
@@ -266,7 +266,7 @@ pub(crate) fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<u32> {
 /// both platforms Layer B still applies — but this is one notch weaker than
 /// unix, not equal to it, and it is written down here rather than papered over.
 #[cfg(windows)]
-fn peer_is_identifiable(stream: &kokos_nmh::transport::Conn) -> bool {
+pub(crate) fn peer_is_identifiable(stream: &kokos_nmh::transport::Conn) -> bool {
     stream.client_process_id().is_ok()
 }
 
@@ -359,17 +359,30 @@ fn publish_start_state<C: Channel>(app: &tauri::AppHandle, token: String) -> Opt
 /// late must not clobber a newer listener's `running = true`. `stop()` already
 /// writes `running = false` directly for the prompt-feedback case; this arm
 /// only matters for a loop's own natural exit.
+///
+/// The `generation` guard is held across the `running` write on purpose:
+/// released in between, a `start()` could bump the counter and publish
+/// `running = true` after this loop's check passed, and the stale `false`
+/// would then land on top of it. `publish_start_state` takes the two locks
+/// one after the other, never nested, so this nesting cannot deadlock.
 #[cfg(any(unix, windows))]
 fn clear_running_if_current<C: Channel>(app: &tauri::AppHandle, my_generation: u64) {
-    let is_current = match C::core(app).generation.lock() {
-        Ok(g) => is_current_generation(*g, my_generation),
-        Err(_) => false,
+    clear_running_if_current_in(C::core(app), my_generation);
+}
+
+/// The lock work of `clear_running_if_current`, on a bare `ListenerCore` so
+/// it is testable without a live `AppHandle`.
+#[cfg(any(unix, windows, test))]
+fn clear_running_if_current_in(core: &ListenerCore, my_generation: u64) {
+    let Ok(generation) = core.generation.lock() else {
+        return;
     };
-    if is_current {
-        if let Ok(mut running) = C::core(app).running.lock() {
+    if is_current_generation(*generation, my_generation) {
+        if let Ok(mut running) = core.running.lock() {
             *running = false;
         }
     }
+    drop(generation);
 }
 
 
@@ -451,7 +464,7 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
     };
 
     let handle = app.clone();
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().spawn(move || {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
@@ -459,14 +472,34 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
                         drop(stream);
                         break;
                     }
-                    let app = handle.clone();
-                    std::thread::spawn(move || serve::<C>(app, stream));
+                    spawn_worker::<C>(&handle, stream);
                 }
                 Err(_) => break,
             }
         }
         clear_running_if_current::<C>(&handle, my_generation);
     });
+    if spawned.is_err() {
+        // The closure, and the listener it owned, are already dropped.
+        // Undo the publication so nothing reports a listener that never ran.
+        stop::<C>(&app);
+    }
+}
+
+/// Serves one accepted stream on its own thread. A thread the OS refuses to
+/// create drops the stream (the peer sees EOF) instead of panicking, which
+/// would unwind the accept loop past its `clear_running_if_current` tail and
+/// leave the listener reported as running with nothing accepting.
+#[cfg(unix)]
+fn spawn_worker<C: Channel>(app: &tauri::AppHandle, stream: UnixStream) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new().spawn(move || serve::<C>(app, stream));
+}
+
+#[cfg(windows)]
+fn spawn_worker<C: Channel>(app: &tauri::AppHandle, stream: kokos_nmh::transport::Conn) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new().spawn(move || serve::<C>(app, stream));
 }
 
 /// Windows twin of `start` above: the same state machine over a named pipe.
@@ -578,7 +611,8 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
 
     let handle = app.clone();
     let accepting = std::sync::Arc::clone(&listener);
-    std::thread::spawn(move || {
+    drop(listener);
+    let spawned = std::thread::Builder::new().spawn(move || {
         loop {
             match accepting.accept() {
                 Ok(stream) => {
@@ -586,14 +620,18 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
                         drop(stream);
                         break;
                     }
-                    let app = handle.clone();
-                    std::thread::spawn(move || serve::<C>(app, stream));
+                    spawn_worker::<C>(&handle, stream);
                 }
                 Err(_) => break,
             }
         }
         clear_running_if_current::<C>(&handle, my_generation);
     });
+    if spawned.is_err() {
+        // Same rollback as the unix arm; `stop` also takes the listener out
+        // of the slot, which is now its last reference.
+        stop::<C>(&app);
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -747,5 +785,17 @@ mod tests {
         }
         assert!(is_current_generation(*mcp.generation.lock().unwrap(), mcp_loop_gen));
         assert!(!is_current_generation(*nmh.generation.lock().unwrap(), 1));
+    }
+
+    #[test]
+    fn only_the_current_loop_clears_running() {
+        let core = ListenerCore::default();
+        *core.generation.lock().unwrap() = 2;
+        *core.running.lock().unwrap() = true;
+        clear_running_if_current_in(&core, 1);
+        assert!(*core.running.lock().unwrap(), "a stale loop must not clear a newer listener");
+        clear_running_if_current_in(&core, 2);
+        assert!(!*core.running.lock().unwrap());
+        assert!(core.generation.try_lock().is_ok(), "the generation guard is released");
     }
 }
