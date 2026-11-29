@@ -806,6 +806,7 @@ export const uk: Record<string, string> = {
   "textImport.unit.h": "год",
   "textImport.modelNotReady": "Модель імпорту ще завантажується — спробуйте за мить",
   "textImport.busy": "Попередній імпорт ще завершується — спробуйте за мить",
+  "textImport.analysisCancelled": "Аналіз зупинено до завершення — нічого не імпортовано",
   "textImport.retry": "Спробувати ще раз",
   "textImport.ft.text": "Текст",
   "textImport.ft.secret": "Секрет",
