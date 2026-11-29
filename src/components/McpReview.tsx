@@ -60,6 +60,9 @@ export function McpReview() {
   const [result, setResult] = useState<McpApplyResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  // Id of the changeset on screen, so a late apply response can tell it is stale.
+  const shownIdRef = useRef<string | null>(null);
+  shownIdRef.current = cs?.id ?? null;
 
   const enqueue = useCallback((ids: string[]) => {
     setQueue((q) => [...q, ...ids.filter((id) => !q.includes(id))]);
@@ -86,9 +89,11 @@ export function McpReview() {
   // Load the head of the queue.
   useEffect(() => {
     if (cs || queue.length === 0) return;
+    let ignore = false;
     const id = queue[0];
     mcpChangesetGet(id)
       .then((c) => {
+        if (ignore) return;
         if (c.status !== "pending") {
           setQueue((q) => q.slice(1));
           return;
@@ -97,8 +102,14 @@ export function McpReview() {
         setChecked(new Set(c.ops.map((o) => o.index)));
         setResult(null);
         setError(null);
+        setBusy(false);
       })
-      .catch(() => setQueue((q) => q.slice(1)));
+      .catch(() => {
+        if (!ignore) setQueue((q) => q.slice(1));
+      });
+    return () => {
+      ignore = true;
+    };
   }, [queue, cs]);
 
   const groups = useMemo(() => {
@@ -117,8 +128,14 @@ export function McpReview() {
       if (o.op.op === "create_folder" || o.op.op === "create_tag") created.set(o.op.temp_id, o.index);
     }
     const out = new Set<number>();
+    // A skipped create also skips what depends on it, directly or through another create.
+    // Ops are ordered so a temp is created before it is used: one pass is enough.
     for (const o of cs?.ops ?? []) {
-      if (tempsUsed(o.op).some((tmp) => !checked.has(created.get(tmp) ?? -1))) out.add(o.index);
+      const blocked = tempsUsed(o.op).some((tmp) => {
+        const idx = created.get(tmp) ?? -1;
+        return !checked.has(idx) || out.has(idx);
+      });
+      if (blocked) out.add(o.index);
     }
     return out;
   }, [cs, checked]);
@@ -155,14 +172,18 @@ export function McpReview() {
   }
 
   async function apply() {
+    const id = cs!.id;
+    // Ignore a completion once another changeset (or none) is on screen.
+    const stillShown = () => shownIdRef.current === id;
     setBusy(true);
     setError(null);
     try {
-      setResult(await mcpChangesetApply(cs!.id, [...checked].sort((a, b) => a - b)));
+      const r = await mcpChangesetApply(id, [...checked].sort((a, b) => a - b));
+      if (stillShown()) setResult(r);
     } catch (e) {
-      setError(mcpErrText(t, "mcp.review.err", e));
+      if (stillShown()) setError(mcpErrText(t, "mcp.review.err", e));
     } finally {
-      setBusy(false);
+      if (stillShown()) setBusy(false);
     }
   }
 

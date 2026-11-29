@@ -100,8 +100,12 @@ export function McpSettings() {
     } catch (e) {
       console.error("mcp_vault_flags_set failed:", e);
     } finally {
-      setBusy(false);
-      void refresh();
+      // Keep the switches disabled until the stored flags are shown again.
+      try {
+        await refresh();
+      } finally {
+        setBusy(false);
+      }
     }
   }
 
@@ -142,7 +146,36 @@ export function McpSettings() {
     }
   }
 
+  // Applied changes stay undoable even while the server is switched off.
+  function renderHistory(vaultId: string) {
+    const items = history[vaultId] ?? [];
+    if (items.length === 0) return null;
+    return (
+      <ul className="kv-mcp-history" aria-label={t("mcp.settings.history")}>
+        {items.map((h) => (
+          <li key={h.id} className="kv-mcp-history-item">
+            <div className="kv-mcp-history-text">
+              <span className="kv-mcp-history-summary">{h.summary || t("mcp.settings.noSummary")}</span>
+              <span className="kv-settings-row-hint">
+                {t("mcp.settings.historyMeta", {
+                  client: h.client_name,
+                  date: formatDateTimeSec(h.created_at),
+                  applied: h.applied,
+                  skipped: h.skipped,
+                })}
+              </span>
+            </div>
+            <button type="button" className="kv-btn is-ghost" disabled={busy || !h.can_undo} onClick={() => void undo(h.id)}>
+              {h.undone ? t("mcp.settings.undoneBadge") : t("mcp.settings.undo")}
+            </button>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
   const enabled = status?.enabled ?? false;
+  const offRowsWithHistory = enabled ? [] : rows.filter((r) => (history[r.vaultId] ?? []).length > 0);
 
   return (
     <section className="kv-settings-section" aria-busy={busy}>
@@ -183,7 +216,7 @@ export function McpSettings() {
             </div>
           </div>
           {notice && <p className="kv-settings-row-hint" role="status">{notice}</p>}
-          {snippet && <textarea className="kv-input kv-mcp-snippet" readOnly value={snippet} rows={6} onFocus={(e) => e.currentTarget.select()} />}
+          {snippet && <textarea className="kv-input kv-mcp-snippet" aria-label={t("mcp.settings.snippetLabel")} readOnly value={snippet} rows={6} onFocus={(e) => e.currentTarget.select()} />}
 
           {rows.length === 0 && <p className="kv-settings-row-hint">{t("mcp.settings.noVaults")}</p>}
           {rows.map((row) => (
@@ -230,28 +263,19 @@ export function McpSettings() {
                   onChange={(v) => void setFlags(row.vaultId, { enabled: true, share_notes: row.flags?.share_notes ?? false, share_logins: v })}
                 />
               </div>
-              {(history[row.vaultId] ?? []).length > 0 && (
-                <ul className="kv-mcp-history" aria-label={t("mcp.settings.history")}>
-                  {(history[row.vaultId] ?? []).map((h) => (
-                    <li key={h.id} className="kv-mcp-history-item">
-                      <div className="kv-mcp-history-text">
-                        <span className="kv-mcp-history-summary">{h.summary || t("mcp.settings.noSummary")}</span>
-                        <span className="kv-settings-row-hint">
-                          {t("mcp.settings.historyMeta", {
-                            client: h.client_name,
-                            date: formatDateTimeSec(h.created_at),
-                            applied: h.applied,
-                            skipped: h.skipped,
-                          })}
-                        </span>
-                      </div>
-                      <button type="button" className="kv-btn is-ghost" disabled={busy || !h.can_undo} onClick={() => void undo(h.id)}>
-                        {h.undone ? t("mcp.settings.undoneBadge") : t("mcp.settings.undo")}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              {renderHistory(row.vaultId)}
+            </div>
+          ))}
+          <p className="kv-settings-row-hint">{t("mcp.settings.undoNote")}</p>
+        </>
+      )}
+
+      {offRowsWithHistory.length > 0 && (
+        <>
+          {offRowsWithHistory.map((row) => (
+            <div key={row.vaultId} className="kv-mcp-vault">
+              <span className="kv-settings-row-label">{row.name}</span>
+              {renderHistory(row.vaultId)}
             </div>
           ))}
           <p className="kv-settings-row-hint">{t("mcp.settings.undoNote")}</p>

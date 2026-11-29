@@ -140,6 +140,13 @@ const AUDIT_EVENTS = new Set([
   "extension_grant_revoked",
   "extension_secret_granted",
   "extension_totp_granted",
+  "mcp_connected",
+  "mcp_disconnected",
+  "mcp_handshake_denied",
+  "mcp_changeset_applied",
+  "mcp_changeset_rejected",
+  "mcp_changeset_undone",
+  "mcp_access_changed",
 ]);
 
 const NMH_CONFIRM_MODES: readonly { value: string; labelKey: string }[] = [

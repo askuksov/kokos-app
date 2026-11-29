@@ -9,9 +9,30 @@ export function McpIndicator() {
   const t = useT();
   const [clients, setClients] = useState<string[]>([]);
   useEffect(() => {
-    void mcpStatus().then((s) => setClients(s.clients)).catch(() => {});
-    const un = listen<{ clients: string[] }>(MCP_CLIENTS_CHANGED, (e) => setClients(e.payload.clients ?? []));
-    return () => void un.then((f) => f());
+    let alive = true;
+    // Set once an event has delivered a newer list than any snapshot in flight.
+    let superseded = false;
+    let off: (() => void) | null = null;
+    // Register the listener first so no change slips between snapshot and listen.
+    listen<{ clients: string[] }>(MCP_CLIENTS_CHANGED, (e) => {
+      superseded = true;
+      setClients(e.payload.clients ?? []);
+    })
+      .then((f) => {
+        if (!alive) {
+          f();
+          return;
+        }
+        off = f;
+        return mcpStatus().then((s) => {
+          if (alive && !superseded) setClients(s.clients);
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      off?.();
+    };
   }, []);
   if (clients.length === 0) return null;
   return (
