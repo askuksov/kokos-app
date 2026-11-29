@@ -5,6 +5,7 @@ import { useSettings } from "../state/SettingsContext";
 import { useT } from "../state/LangContext";
 import { monogram } from "../lib/monogram";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import {
   addEntryTag,
   addRelation,
@@ -28,6 +29,7 @@ import {
 } from "../ipc/commands";
 import type { AttachmentMeta, Entry, Field, FolderNode, FolderSuggestion, HistoryEntry, RelationView, TagSuggestion } from "../ipc/types";
 import { formatBytes, formatDateSec } from "../lib/format";
+import { VAULT_CHANGED } from "../lib/events";
 import { tagColor } from "../lib/tagColors";
 import { entryTypeMeta } from "../lib/entryTypes";
 import type { StrengthScore } from "../lib/strength";
@@ -731,7 +733,7 @@ export function EntryDetail({
 }) {
   const t = useT();
   const { selectedId, select, setSaveError, refreshEntries, refreshFolders, refreshTags, folders,
-    nav, search, visibleEntries, entriesLoaded } = useVault();
+    nav, search, visibleEntries, entriesLoaded, vaultId } = useVault();
   const { settings } = useSettings();
   const [entry, setEntry] = useState<Entry | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -761,6 +763,25 @@ export function EntryDetail({
   const concealTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   // fieldId -> time (ms) the field was revealed, for rescheduling on timeout change.
   const concealStartsRef = useRef<Map<string, number>>(new Map());
+  // Bumped when the vault changes outside this view (AI-applied changes, a
+  // save from the browser extension, a sync), so the open entry is re-read
+  // instead of showing the title, folder or tags it had before.
+  const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ vault_id: string }>(VAULT_CHANGED, (ev) => {
+      if (ev.payload.vault_id === vaultId) setReloadTick((n) => n + 1);
+    }).then((u) => {
+      if (cancelled) u();
+      else unlisten = u;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [vaultId]);
 
   useEffect(() => {
     selectionTokenRef.current += 1;
@@ -797,7 +818,7 @@ export function EntryDetail({
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, reloadTick]);
 
   useEffect(() => {
     setAttachments([]);

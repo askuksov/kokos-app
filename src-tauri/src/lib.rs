@@ -7,7 +7,9 @@ mod commands;
 mod device;
 pub mod gdrive;
 mod icloud_macos;
+mod ipc_listener;
 mod keyring_store;
+mod mcp;
 pub mod nmh;
 mod paths;
 mod settings;
@@ -147,6 +149,18 @@ pub fn run() {
             commands::nmh_unlock_reply,
             commands::nmh_status,
             commands::nmh_set_enabled,
+            mcp::commands::mcp_status,
+            mcp::commands::mcp_set_enabled,
+            mcp::commands::mcp_pending,
+            mcp::commands::mcp_changeset_get,
+            mcp::commands::mcp_changeset_apply,
+            mcp::commands::mcp_changeset_reject,
+            mcp::commands::mcp_changeset_undo,
+            mcp::commands::mcp_history,
+            mcp::commands::mcp_vault_flags_get,
+            mcp::commands::mcp_vault_flags_set,
+            mcp::commands::mcp_install_claude_desktop,
+            mcp::commands::mcp_config_snippet,
             commands::hibp_set_enabled,
             commands::nmh_install,
             commands::nmh_uninstall,
@@ -336,6 +350,16 @@ pub fn run() {
                 .unwrap_or(false);
             if nmh_on {
                 nmh::start(app.handle().clone());
+            }
+
+            let mcp_on = app
+                .state::<state::AppState>()
+                .settings
+                .lock()
+                .map(|s| s.mcp_enabled)
+                .unwrap_or(false);
+            if mcp_on {
+                mcp::start(app.handle().clone());
             }
 
             tray::sync(app.handle());

@@ -4973,7 +4973,7 @@ pub struct NmhStatusDto {
 ///                                `io::Error` that is not `Unsupported`
 ///
 /// Read-only snapshot for the Settings UI. `running` is read from
-/// `state.nmh.running` (the flag the accept loop and `stop()` maintain),
+/// `state.nmh.core.running` (the flag the accept loop and `stop()` maintain),
 /// deliberately NEVER from `settings.nmh_enabled` -- the two fields live
 /// separately in this DTO precisely because they can legitimately disagree
 /// (enabled but failed to bind, or a non-unix build where `start()` is a
@@ -4988,7 +4988,7 @@ pub struct NmhStatusDto {
 #[tauri::command]
 pub fn nmh_status(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<NmhStatusDto> {
     let settings = state.settings.lock().map_err(|_| "internal".to_string())?.clone();
-    let running = *state.nmh.running.lock().map_err(|_| "internal".to_string())?;
+    let running = *state.nmh.core.running.lock().map_err(|_| "internal".to_string())?;
     let (chrome_registered, firefox_registered) = match nmh_home() {
         Some(home) => (
             crate::nmh::manifest::is_installed(kokos_nmh::origin::Browser::Chrome, &home),
@@ -5043,7 +5043,7 @@ pub fn nmh_set_enabled(
         *guard = new_settings;
     }
     if enabled {
-        let running = *state.nmh.running.lock().map_err(|_| "internal".to_string())?;
+        let running = *state.nmh.core.running.lock().map_err(|_| "internal".to_string())?;
         if !running {
             crate::nmh::start(app.clone());
         }
@@ -5188,7 +5188,7 @@ pub fn nmh_install(
         crate::nmh::handlers::audit_event(&app, "extension_grant_revoked", Some(browser.as_str()));
     }
 
-    let running = *state.nmh.running.lock().map_err(|_| "internal".to_string())?;
+    let running = *state.nmh.core.running.lock().map_err(|_| "internal".to_string())?;
     if nmh_enabled && !running {
         crate::nmh::start(app.clone());
     }

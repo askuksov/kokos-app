@@ -1,6 +1,8 @@
 # Sidecar binaries
 
-`kokos-nmh` (the native-messaging host) ships beside the app binary.
+`kokos-nmh` (the native-messaging host) and `kokos-mcp` (the MCP server for AI
+assistants) ship beside the app binary. Stage both the same way; the commands
+below show `kokos-nmh`, repeat them with `kokos-mcp`.
 Tauri resolves `externalBin: ["binaries/kokos-nmh"]` to
 `binaries/kokos-nmh-<target-triple>`, so before building run:
 

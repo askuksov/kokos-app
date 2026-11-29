@@ -40,6 +40,10 @@ interface. It runs on macOS, Linux and Windows.
   [Chrome Web Store](https://chromewebstore.google.com/detail/kokos/bomiboipfgkkpdpdgpnanimjkilabddb)
   or [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/kokos-password-manager/);
   source in [kokos-extension](https://github.com/askuksov/kokos-extension).
+- **AI assistant (opt-in, MCP).** Let Claude Desktop, Claude Code or another
+  MCP client help sort entries into folders and tags. It never sees passwords,
+  one-time codes or card data, and every change waits for your approval in the
+  app. See [docs/ai-assistant.md](docs/ai-assistant.md).
 - **Auto-lock and clipboard auto-clear.** Optional Touch ID or keychain unlock
   on macOS.
 

@@ -33,6 +33,14 @@ enum CloseKind {
     Close,
 }
 
+/// Source of `Session::lock_generation` values: process-wide, so a Session
+/// built by a later unlock can never reuse an id an earlier unlock had.
+static NEXT_UNLOCK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_unlock_id() -> u64 {
+    NEXT_UNLOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Session {
     pub vault: Option<OpenVault>,
     /// Kept while locked so the UI can offer to unlock the same file.
@@ -48,6 +56,12 @@ pub struct Session {
     /// `borrowed`), so `vault_status` can report `open` during the window.
     borrowed_path: Option<PathBuf>,
     borrowed_header: Option<Header>,
+    /// Identifies the current unlock: a fresh process-wide id on creation
+    /// and every time the open vault leaves this session (lock or close,
+    /// immediate or deferred past a borrow). Unlock paths replace the whole
+    /// Session, so the id must never repeat -- a queued AI change set made
+    /// before a lock must not match after it.
+    lock_generation: u64,
 }
 
 impl Session {
@@ -60,7 +74,13 @@ impl Session {
             close_requested: None,
             borrowed_path: None,
             borrowed_header: None,
+            lock_generation: next_unlock_id(),
         }
+    }
+
+    /// See the `lock_generation` field.
+    pub fn lock_generation(&self) -> u64 {
+        self.lock_generation
     }
 
     /// True once a vault is open, or is temporarily on loan to a
@@ -93,6 +113,7 @@ impl Session {
             return;
         }
         if let Some(v) = self.vault.take() {
+            self.lock_generation = next_unlock_id();
             self.last_path = Some(v.path.clone());
             self.last_header = Some(v.header.clone());
             drop(v);
@@ -107,6 +128,7 @@ impl Session {
             self.close_requested = Some(CloseKind::Close);
             return;
         }
+        self.lock_generation = next_unlock_id();
         self.vault = None;
         self.last_path = None;
         self.last_header = None;
@@ -157,6 +179,9 @@ impl Session {
         self.borrowed = false;
         self.borrowed_path = None;
         self.borrowed_header = None;
+        if self.close_requested.is_some() {
+            self.lock_generation = next_unlock_id();
+        }
         match self.close_requested.take() {
             Some(CloseKind::Lock) => {
                 self.last_path = Some(v.path.clone());
@@ -211,6 +236,51 @@ mod tests {
         let path = dir.path().join("test.vault");
         let v = crate::vault::create(&path, b"password", "hint", FAST, None).unwrap();
         (dir, v)
+    }
+
+    #[test]
+    fn a_new_session_never_reuses_an_earlier_unlock_id() {
+        // Unlock paths replace the Session (`Session::new()` + registry
+        // insert); a change set made before a lock must not match after.
+        let (_dir, v) = open_test_vault();
+        let mut s = Session::new();
+        s.vault = Some(v);
+        let before = s.lock_generation();
+        s.lock();
+        let (_dir2, v2) = open_test_vault();
+        let mut again = Session::new();
+        again.vault = Some(v2);
+        assert_ne!(again.lock_generation(), before);
+        assert_ne!(again.lock_generation(), s.lock_generation());
+    }
+
+    #[test]
+    fn lock_generation_bumps_on_every_lock_but_not_on_a_plain_borrow() {
+        let (_dir, v) = open_test_vault();
+        let mut s = Session::new();
+        s.vault = Some(v);
+        let g0 = s.lock_generation();
+        let v = s.begin_borrow().unwrap();
+        s.end_borrow(v);
+        assert_eq!(s.lock_generation(), g0, "a borrow round-trip is the same unlock");
+        s.lock();
+        let g1 = s.lock_generation();
+        assert_ne!(g1, g0);
+        s.lock();
+        assert_eq!(s.lock_generation(), g1, "locking an already locked session changes nothing");
+    }
+
+    #[test]
+    fn lock_generation_bumps_on_a_lock_deferred_past_a_borrow() {
+        let (_dir, v) = open_test_vault();
+        let mut s = Session::new();
+        s.vault = Some(v);
+        let g0 = s.lock_generation();
+        let v = s.begin_borrow().unwrap();
+        s.lock();
+        assert_eq!(s.lock_generation(), g0, "deferred: the vault has not left yet");
+        s.end_borrow(v);
+        assert_ne!(s.lock_generation(), g0);
     }
 
     #[test]
