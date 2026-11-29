@@ -4,7 +4,7 @@ import { useT } from "../state/LangContext";
 import { useVault } from "../state/VaultContext";
 import { EntryTypeSelect } from "./EntryTypeSelect";
 import { PasswordField } from "./PasswordField";
-import { aiTextImportCancel, aiTextImportStash } from "../ipc/commands";
+import { aiTextImportStash } from "../ipc/commands";
 import {
   seedDrafts,
   draftsToCommit,
@@ -47,7 +47,7 @@ export function TextImportReview({
 }) {
   const t = useT();
   const { folders } = useVault();
-  const { analyze, keepReview, keptReview, commit, pendingCommit } = useTextImport();
+  const { analyze, keepReview, keptReview, commit, pendingCommit, commitFailed } = useTextImport();
   // A remount (tab switch, minimize) resumes the review this import already
   // has: the edited state kept in the provider wins over a restored snapshot.
   // A commit still in flight keeps the panel in the committing phase, so the
@@ -68,7 +68,10 @@ export function TextImportReview({
   const [entries, setEntries] = useState<DraftEntry[]>(() => withDraftIds((initial?.entries as DraftEntry[] | undefined) ?? []));
   const [unparsed, setUnparsed] = useState<UnparsedBlock[]>((initial?.unparsed as UnparsedBlock[] | undefined) ?? []);
   const [dropped, setDropped] = useState<number>(initial?.entriesDropped ?? 0);
-  const [error, setError] = useState<string | null>(null);
+  // A commit that failed while this panel was unmounted is shown on remount.
+  const [error, setError] = useState<string | null>(() =>
+    !pendingCommit() && commitFailed() ? t("textImport.commitFailed") : null,
+  );
   const firedRef = useRef(initial !== null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [confirmingClose, setConfirmingClose] = useState(false);
@@ -87,8 +90,19 @@ export function TextImportReview({
         const s = String(e);
         const busy = s.includes("import_in_progress");
         const notReady = s.includes("gen_model_not_ready");
-        setError(notReady ? t("textImport.modelNotReady") : busy ? t("textImport.busy") : t("textImport.analyzeFailed"));
-        setRetryable(busy || notReady);
+        // This panel's own Cancel closes it, so a cancelled run seen here was
+        // stopped from elsewhere: say so and offer to run it again.
+        const cancelled = s.includes("import_cancelled");
+        setError(
+          notReady
+            ? t("textImport.modelNotReady")
+            : busy
+              ? t("textImport.busy")
+              : cancelled
+                ? t("textImport.analysisCancelled")
+                : t("textImport.analyzeFailed"),
+        );
+        setRetryable(busy || notReady || cancelled);
         setPhase("review");
       });
   }
@@ -219,7 +233,7 @@ export function TextImportReview({
 
   function doClose() {
     if (phase === "committing") return;
-    if (phase === "analyzing") void aiTextImportCancel();
+    // Closing resets the import in the provider, which also stops the analysis.
     setConfirmingClose(false);
     onClose();
   }
