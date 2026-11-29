@@ -1,0 +1,44 @@
+.kv-ctx-menu {
+  position: fixed;
+  z-index: 65;
+  min-width: 180px;
+  padding: 6px;
+  background: var(--bg-panel);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-pop);
+  animation: kv-ctx-menu-in 0.12s var(--ease);
+}
+@keyframes kv-ctx-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.kv-ctx-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.kv-ctx-menu-item:hover,
+.kv-ctx-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+.kv-ctx-menu-item:disabled {
+  cursor: default;
+  opacity: 0.5;
+}

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AttachmentBytes, AttachmentMeta, AuditEntry, BitwardenImportReport, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, GenOpts, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
+import type { AttachmentBytes, AttachmentMeta, AuditEntry, BitwardenImportReport, CopyResult, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, GenOpts, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
 
 export const vaultStatus = (vaultId?: string) => invoke<StatusInfo>("vault_status", { vaultId });
 export const pickVaultPath = (mode: "open" | "save") =>
@@ -240,6 +240,12 @@ export const importBitwarden = (path: string, vaultId?: string) =>
 export const bulkDeleteEntries = (ids: string[], vaultId?: string) => invoke<number>("bulk_delete_entries", { ids, vaultId });
 export const bulkMoveEntries = (ids: string[], folderId: string, vaultId?: string) => invoke<void>("bulk_move_entries", { ids, folderId, vaultId });
 export const bulkSetTag = (ids: string[], tagId: string, add: boolean, vaultId?: string) => invoke<void>("bulk_set_tag", { ids, tagId, add, vaultId });
+export const copyEntriesToVault = (
+  sourceVaultId: string,
+  ids: string[],
+  targetVaultId: string,
+  targetFolderId: string | null,
+) => invoke<CopyResult>("copy_entries_to_vault", { sourceVaultId, ids, targetVaultId, targetFolderId });
 
 export type Settings = {
   lang: string; auto_lock_minutes: number; lock_on_blur: boolean; lock_on_sleep: boolean;

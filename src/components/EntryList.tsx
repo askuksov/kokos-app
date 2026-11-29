@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { bulkDeleteEntries, bulkMoveEntries, bulkSetTag, exportJson, pickSavePath, revealField } from "../ipc/commands";
 import { useVault } from "../state/VaultContext";
 import type { Nav } from "../state/VaultContext";
@@ -11,6 +12,9 @@ import { entryTypeMeta } from "../lib/entryTypes";
 import { monogram } from "../lib/monogram";
 import { subtreeCount } from "../lib/folderCounts";
 import { useClipboard } from "../state/ClipboardContext";
+import { useTabs } from "../state/TabsContext";
+import { CopyToVaultDialog, copyTargets } from "./CopyToVaultDialog";
+import { EntryContextMenu } from "./EntryContextMenu";
 import "./EntryList.css";
 
 function Monogram({ title }: { title: string }) {
@@ -204,6 +208,39 @@ export function EntryList({ onNewEntry }: { onNewEntry: () => void }) {
   };
   const ids = () => [...selected];
 
+  // Copy to another open vault: from the bulk bar (the selection) or the row
+  // menu. `fromSelection` ends select mode once the copy succeeds.
+  const { tabs } = useTabs();
+  const canCopy = !!vaultId && copyTargets(tabs, vaultId).length > 0;
+  const [copyJob, setCopyJob] = useState<{ ids: string[]; fromSelection: boolean } | null>(null);
+  const closeCopy = useCallback(() => setCopyJob(null), []);
+  const [menu, setMenu] = useState<{ x: number; y: number; ids: string[]; fromSelection: boolean; row: HTMLElement } | null>(
+    null,
+  );
+
+  // Right-click on a row inside the selection acts on the whole selection;
+  // on any other row, on that row only (the selection is left as it is).
+  function openRowMenu(row: HTMLElement, entryId: string, x: number, y: number) {
+    const fromSelection = selectMode && selected.has(entryId);
+    setMenu({ x, y, ids: fromSelection ? [...selected] : [entryId], fromSelection, row });
+  }
+  function onRowContextMenu(ev: ReactMouseEvent<HTMLButtonElement>, entryId: string) {
+    if (!canCopy) return;
+    ev.preventDefault();
+    const row = ev.currentTarget;
+    // A keyboard-opened context menu reports no pointer position.
+    if (ev.clientX === 0 && ev.clientY === 0) {
+      const r = row.getBoundingClientRect();
+      openRowMenu(row, entryId, r.left + 24, r.bottom - 4);
+    } else {
+      openRowMenu(row, entryId, ev.clientX, ev.clientY);
+    }
+  }
+  function closeMenu() {
+    menu?.row.focus({ preventScroll: true });
+    setMenu(null);
+  }
+
   useEffect(() => {
     exitSelect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -367,7 +404,17 @@ export function EntryList({ onNewEntry }: { onNewEntry: () => void }) {
                 }
                 style={{ animationDelay: `${Math.min(i * 22, 280)}ms` }}
                 aria-pressed={selectMode ? selected.has(entry.id) : undefined}
+                aria-haspopup={canCopy ? "menu" : undefined}
                 onClick={(ev) => (selectMode ? toggleAt(i, entry.id, ev.shiftKey) : select(entry.id))}
+                onContextMenu={(ev) => onRowContextMenu(ev, entry.id)}
+                onKeyDown={(ev) => {
+                  if (!canCopy) return;
+                  if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
+                    ev.preventDefault();
+                    const r = ev.currentTarget.getBoundingClientRect();
+                    openRowMenu(ev.currentTarget, entry.id, r.left + 24, r.bottom - 4);
+                  }
+                }}
               >
                 {selectMode && (
                   <input
@@ -517,6 +564,19 @@ export function EntryList({ onNewEntry }: { onNewEntry: () => void }) {
               </div>
             )}
           </div>
+          {canCopy ? (
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={busy}
+              onClick={() => {
+                setOpenPopover(null);
+                setCopyJob({ ids: ids(), fromSelection: true });
+              }}
+            >
+              {t("copy.action")}
+            </button>
+          ) : null}
           <div className="kv-bulk-anchor" ref={exportAnchorRef}>
             <button
               type="button"
@@ -550,6 +610,30 @@ export function EntryList({ onNewEntry }: { onNewEntry: () => void }) {
           </div>
         </div>
       )}
+      {menu ? (
+        <EntryContextMenu
+          x={menu.x}
+          y={menu.y}
+          label={t("copy.menuLabel")}
+          onClose={closeMenu}
+          items={[
+            {
+              label: t("copy.action"),
+              onSelect: () => setCopyJob({ ids: menu.ids, fromSelection: menu.fromSelection }),
+            },
+          ]}
+        />
+      ) : null}
+      {copyJob && vaultId ? (
+        <CopyToVaultDialog
+          sourceVaultId={vaultId}
+          ids={copyJob.ids}
+          onClose={closeCopy}
+          onDone={() => {
+            if (copyJob.fromSelection) exitSelect();
+          }}
+        />
+      ) : null}
     </section>
   );
 }

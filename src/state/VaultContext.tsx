@@ -138,8 +138,10 @@ export function VaultProvider({ children, vaultId }: { children: React.ReactNode
 
   const refreshEntriesRef = useRef(refreshEntries);
   const refreshStatusRef = useRef(refreshStatus);
+  const refreshTagsRef = useRef(refreshTags);
   refreshEntriesRef.current = refreshEntries;
   refreshStatusRef.current = refreshStatus;
+  refreshTagsRef.current = refreshTags;
 
   useEffect(() => {
     let cancelled = false;
@@ -148,6 +150,9 @@ export function VaultProvider({ children, vaultId }: { children: React.ReactNode
       if (ev.payload.vault_id === vaultId) {
         void refreshEntriesRef.current();
         void refreshStatusRef.current();
+        // A change from outside this screen (a copy from another vault, the
+        // extension, MCP) may have created tags too.
+        void refreshTagsRef.current().catch((e) => console.error("list_tags failed:", e));
       }
     }).then((u) => {
       if (cancelled) u();
