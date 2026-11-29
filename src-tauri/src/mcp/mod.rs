@@ -154,6 +154,13 @@ fn encode(resp: &Response) -> Vec<u8> {
     }
 }
 
+/// Error code for a request read on a stream that is no longer live (MCP
+/// turned off, or off and on again, while the read was parked). It promises
+/// the request was not dispatched; the sidecar's bridge matches this exact
+/// string to re-send on a fresh connection.
+#[cfg(any(unix, windows))]
+const STALE_STREAM: &str = "stale_stream";
+
 #[cfg(any(unix, windows))]
 fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
     use session::HelloError;
@@ -200,10 +207,18 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
             Ok(Some(b)) => b,
             Ok(None) | Err(_) => break,
         };
+        let parsed = kokos_nmh::protocol::parse_request(&bytes);
         if !live() {
+            // Say so instead of just closing: a bare EOF after a delivered
+            // request leaves the sidecar unable to tell "not applied" from
+            // "applied, answer lost", so it could not safely re-send. This
+            // answer proves the request was NOT dispatched; the sidecar
+            // re-dials and re-sends it once.
+            let id = parsed.as_ref().map(|r| r.id.as_str()).unwrap_or("");
+            let _ = write_frame(stream, &encode(&Response::err(id, STALE_STREAM, "this connection is no longer current; reconnect")));
             break;
         }
-        let resp = match kokos_nmh::protocol::parse_request(&bytes) {
+        let resp = match parsed {
             Ok(req) => dispatch(&app, &sid, &req),
             Err(resp) => resp,
         };
