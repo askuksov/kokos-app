@@ -566,7 +566,7 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
         return;
     };
 
-    match C::core(app).listener.lock() {
+    match C::core(&app).listener.lock() {
         Ok(mut slot) => *slot = Some(std::sync::Arc::clone(&listener)),
         Err(_) => {
             let _ = listener.shutdown();
