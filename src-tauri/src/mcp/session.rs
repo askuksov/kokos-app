@@ -50,15 +50,20 @@ impl Clients {
         s
     }
 
+    /// Drops one live socket for `id`. When that was its last one, trims idle
+    /// clients too, so many sidecars that were connected at once and then all
+    /// leave cannot keep more than `MAX_IDLE_CLIENTS` idle records.
     pub fn disconnect(&mut self, id: &str, now: Instant) {
-        if let Some(s) = self.map.get_mut(id) {
-            s.connected = s.connected.saturating_sub(1);
-            s.last_seen = now;
+        let Some(s) = self.map.get_mut(id) else { return };
+        s.connected = s.connected.saturating_sub(1);
+        s.last_seen = now;
+        if s.connected == 0 {
+            self.trim_idle(id);
         }
     }
 
-    /// Keeps at most `MAX_IDLE_CLIENTS` disconnected clients (newest), never
-    /// touching `keep` or any connected one.
+    /// Keeps at most `MAX_IDLE_CLIENTS` disconnected clients counting `keep`
+    /// (the newest are kept), never touching `keep` or any connected one.
     fn trim_idle(&mut self, keep: &str) {
         let mut idle: Vec<(Instant, String)> = self
             .map
@@ -226,6 +231,23 @@ mod tests {
         assert!(c.get(&id(0)).is_some(), "a connected client is never dropped");
         assert!(c.get(&id(1)).is_none(), "oldest idle client dropped");
         assert!(c.get(&id(MAX_IDLE_CLIENTS + 5)).is_some());
+    }
+
+    #[test]
+    fn cap_holds_when_many_clients_disconnect_after_connecting_together() {
+        let mut c = Clients::default();
+        let t0 = Instant::now();
+        let id = |i: usize| format!("{i:032x}");
+        let n = MAX_IDLE_CLIENTS + 5;
+        for i in 0..n {
+            c.connect(&id(i), "x", t0);
+        }
+        for i in 0..n {
+            c.disconnect(&id(i), t0 + Duration::from_secs(i as u64));
+        }
+        assert_eq!(c.map.len(), MAX_IDLE_CLIENTS);
+        assert!(c.get(&id(0)).is_none(), "oldest idle client dropped");
+        assert!(c.get(&id(n - 1)).is_some(), "the client that just left is kept");
     }
 
     #[test]
