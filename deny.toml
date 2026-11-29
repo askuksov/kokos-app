@@ -27,7 +27,17 @@ ignore = [
   # proc-macro helper, pulled in transitively via gemm -> candle-core -> kokos-ai
   # (local AI) -- not a direct dependency and not runtime code. candle 0.9-0.11 /
   # gemm 0.19 still depend on it, so upgrading candle does not remove it.
-  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; compile-time proc-macro helper, transitive via gemm->candle-core->kokos-ai; still required by candle 0.9-0.11 / gemm 0.19" },
+  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; compile-time proc-macro helper, transitive via gemm->candle-core->kokos-ai; still required by candle 0.11 / gemm 0.19" },
+  # chrono: unmaintained (RUSTSEC-2026-0543, no fixed version). Only consumer is
+  # the vendored keepass crate (KDBX import), which uses it for entry timestamps.
+  # Dropping it means patching the vendored keepass to jiff or time.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed version; only used by the vendored keepass crate for KDBX timestamps" },
+  # zbus helper crates: unmaintained (folded into zbus itself upstream). Pulled
+  # by tauri-plugin-single-instance on Linux for its D-Bus instance check; goes
+  # away when the plugin moves to a zbus release without them.
+  { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; transitive via zbus->tauri-plugin-single-instance (Linux only), no upgrade available" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; transitive via zbus->tauri-plugin-single-instance (Linux only), no upgrade available" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; transitive via zbus->tauri-plugin-single-instance (Linux only), no upgrade available" },
 ]
 
 [licenses]
