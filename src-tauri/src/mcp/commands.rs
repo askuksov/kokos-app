@@ -25,15 +25,19 @@ pub fn mcp_status(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResul
 }
 
 /// Master switch. Persists to `settings.json` FIRST, then updates the cache,
-/// then starts or stops the listener (same discipline as `nmh_set_enabled`;
-/// the settings guard is never held across start/stop).
+/// then starts or stops the listener. The settings guard is held from the
+/// clone to the write-back, so a concurrent settings writer (closing a tab)
+/// is not overwritten by a stale copy; it is never held across start/stop.
 #[tauri::command]
 pub fn mcp_set_enabled(app: tauri::AppHandle, state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
     let dir = app.path().app_config_dir().map_err(internal)?;
-    let mut new_settings = state.settings.lock().map_err(internal)?.clone();
-    new_settings.mcp_enabled = enabled;
-    crate::settings::save(&dir, &new_settings).map_err(internal)?;
-    *state.settings.lock().map_err(internal)? = new_settings;
+    {
+        let mut settings = state.settings.lock().map_err(internal)?;
+        let mut new_settings = settings.clone();
+        new_settings.mcp_enabled = enabled;
+        crate::settings::save(&dir, &new_settings).map_err(internal)?;
+        *settings = new_settings;
+    }
     if enabled {
         if !super::is_running(&app) {
             super::start(app.clone());
@@ -54,20 +58,32 @@ use super::store::Status;
 
 /// Borrows a vault for one write, saves it, hands it back. `check` runs under
 /// the sessions lock before the borrow (e.g. "is this still the same
-/// unlock?"); `f` runs on the borrowed vault without the lock.
-fn with_borrowed<T>(
+/// unlock?"); `f` and the save run on the borrowed vault without the lock,
+/// in `spawn_blocking` so serialize + encrypt + fsync never freeze the window.
+/// The vault goes back to the session whether `f` or the save failed.
+///
+/// An `f` error is the outer `Err`. Once `f` succeeded its change is in the
+/// vault in memory, so its result comes back with the save outcome: the
+/// caller records what changed (e.g. undo data) before reporting a failed
+/// save.
+async fn with_borrowed<T: Send + 'static>(
     state: &State<'_, AppState>,
     vault_id: &str,
-    check: impl FnOnce(&kokos_core::session::Session) -> Result<(), String>,
-    f: impl FnOnce(&mut kokos_core::vault::OpenVault) -> Result<T, String>,
-) -> CmdResult<T> {
+    check: impl FnOnce(&kokos_core::session::Session) -> Result<(), String> + Send,
+    f: impl FnOnce(&mut kokos_core::vault::OpenVault) -> Result<T, String> + Send + 'static,
+) -> CmdResult<(T, Result<(), String>)> {
     let mut v = {
         let mut reg = state.sessions.lock().map_err(internal)?;
         let s = reg.get_mut(vault_id).ok_or_else(|| "no_vault".to_string())?;
         check(s)?;
         s.begin_borrow().ok_or_else(|| "locked".to_string())?
     };
-    let out = f(&mut v).and_then(|t| kokos_core::vault::save(&mut v).map(|_| t).map_err(|e| e.to_string()));
+    let (v, out) = tauri::async_runtime::spawn_blocking(move || {
+        let out = f(&mut v).map(|t| (t, kokos_core::vault::save(&mut v).map(|_| ()).map_err(|e| e.to_string())));
+        (v, out)
+    })
+    .await
+    .map_err(internal)?;
     let mut reg = state.sessions.lock().map_err(internal)?;
     match reg.get_mut(vault_id) {
         Some(s) => s.end_borrow(v),
@@ -76,7 +92,7 @@ fn with_borrowed<T>(
     out
 }
 
-fn same_unlock(want: super::store::Unlock) -> impl FnOnce(&kokos_core::session::Session) -> Result<(), String> {
+fn same_unlock(want: super::store::Unlock) -> impl FnOnce(&kokos_core::session::Session) -> Result<(), String> + Send {
     move |s| {
         if s.lock_generation() == want.lock_generation {
             Ok(())
@@ -214,7 +230,7 @@ pub fn mcp_changeset_get(app: tauri::AppHandle, state: State<'_, AppState>, id: 
 }
 
 #[tauri::command]
-pub fn mcp_changeset_apply(
+pub async fn mcp_changeset_apply(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -231,19 +247,23 @@ pub fn mcp_changeset_apply(
         }
         (c.vault_id.clone(), c.unlock, c.ops.clone(), c.client_name.clone())
     };
-    let report = with_borrowed(&state, &vault_id, same_unlock(unlock), |v| {
+    let (report, saved) = with_borrowed(&state, &vault_id, same_unlock(unlock), move |v| {
         let r = kokos_core::changeset::apply(&v.conn, &ops, &selected, kokos_core::db::now_unix()).map_err(|e| e.to_string())?;
         let detail = format!("{client_name} applied={} skipped={}", r.applied.len(), r.skipped.len());
         let _ = v.audit("mcp_changeset_applied", Some(&detail));
         Ok(r)
-    })?;
+    })
+    .await?;
     let view = ApplyResultView {
         status: if report.skipped.is_empty() { Status::Applied } else { Status::PartiallyApplied },
         applied: report.applied.len(),
         skipped: report.skipped.clone(),
     };
+    // Recorded even when the save failed: the ops are committed in the open
+    // vault, so the set must leave `pending` and keep its undo data.
     state.mcp.changesets.lock().map_err(internal)?.record_apply(&id, report);
     let _ = app.emit("vault-changed", serde_json::json!({ "vault_id": vault_id }));
+    saved?;
     Ok(view)
 }
 
@@ -263,7 +283,7 @@ pub fn mcp_changeset_reject(app: tauri::AppHandle, state: State<'_, AppState>, i
 }
 
 #[tauri::command]
-pub fn mcp_changeset_undo(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<ApplyResultView> {
+pub async fn mcp_changeset_undo(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<ApplyResultView> {
     super::expire(&app);
     let (vault_id, unlock, inverse, client_name) = {
         let cs = state.mcp.changesets.lock().map_err(internal)?;
@@ -273,16 +293,18 @@ pub fn mcp_changeset_undo(app: tauri::AppHandle, state: State<'_, AppState>, id:
         }
         (c.vault_id.clone(), c.unlock, c.report.as_ref().map(|r| r.inverse.clone()).unwrap_or_default(), c.client_name.clone())
     };
-    let report = with_borrowed(&state, &vault_id, same_unlock(unlock), |v| {
+    let (report, saved) = with_borrowed(&state, &vault_id, same_unlock(unlock), move |v| {
         let r = kokos_core::changeset::undo(&v.conn, &inverse, kokos_core::db::now_unix()).map_err(|e| e.to_string())?;
         let detail = format!("{client_name} restored={} skipped={}", r.applied.len(), r.skipped.len());
         let _ = v.audit("mcp_changeset_undone", Some(&detail));
         Ok(r)
-    })?;
+    })
+    .await?;
     if let Some(c) = state.mcp.changesets.lock().map_err(internal)?.get_mut(&id) {
         c.undone = true;
     }
     let _ = app.emit("vault-changed", serde_json::json!({ "vault_id": vault_id }));
+    saved?;
     Ok(ApplyResultView {
         status: if report.skipped.is_empty() { Status::Applied } else { Status::PartiallyApplied },
         applied: report.applied.len(),
@@ -318,13 +340,13 @@ pub fn mcp_vault_flags_get(state: State<'_, AppState>, vault_id: String) -> CmdR
 }
 
 #[tauri::command]
-pub fn mcp_vault_flags_set(state: State<'_, AppState>, vault_id: String, flags: VaultFlags) -> CmdResult<()> {
+pub async fn mcp_vault_flags_set(state: State<'_, AppState>, vault_id: String, flags: VaultFlags) -> CmdResult<()> {
     let flags = VaultFlags {
         enabled: flags.enabled,
         share_notes: flags.enabled && flags.share_notes,
         share_logins: flags.enabled && flags.share_logins,
     };
-    with_borrowed(&state, &vault_id, |_| Ok(()), |v| {
+    let ((), saved) = with_borrowed(&state, &vault_id, |_| Ok(()), move |v| {
         kokos_core::mcp_view::write_flags(&v.conn, flags).map_err(|e| e.to_string())?;
         let _ = v.audit(
             "mcp_access_changed",
@@ -337,12 +359,15 @@ pub fn mcp_vault_flags_set(state: State<'_, AppState>, vault_id: String, flags: 
             }),
         );
         Ok(())
-    })?;
+    })
+    .await?;
     if !flags.enabled {
         state.mcp.changesets.lock().map_err(internal)?.expire_vault(&vault_id);
         state.mcp.clients.lock().map_err(internal)?.drop_drafts_for(&vault_id);
     }
-    Ok(())
+    // The flags already govern the open vault, so the drops above follow
+    // them even when the save failed.
+    saved
 }
 
 

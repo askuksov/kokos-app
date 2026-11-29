@@ -20,6 +20,9 @@ pub const MAX_OPS: usize = 2000;
 pub const MAX_SUMMARY: usize = 2000;
 /// Applied change sets kept per vault for the History list / undo.
 pub const HISTORY_PER_VAULT: usize = 20;
+/// Rejected and expired change sets kept per vault, so a client can still
+/// poll a recent one's status; older ones are dropped with their ops.
+pub const TERMINAL_PER_VAULT: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +52,8 @@ pub struct Changeset {
     pub report: Option<ApplyReport>,
     pub created_at: i64,
     pub undone: bool,
+    /// Submission order; `created_at` has one-second resolution.
+    seq: u64,
 }
 
 impl Changeset {
@@ -60,6 +65,7 @@ impl Changeset {
 #[derive(Default)]
 pub struct ChangesetStore {
     by_id: HashMap<String, Changeset>,
+    next_seq: u64,
 }
 
 impl ChangesetStore {
@@ -77,7 +83,7 @@ impl ChangesetStore {
 
     pub fn pending_ids(&self) -> Vec<String> {
         let mut v: Vec<&Changeset> = self.by_id.values().filter(|c| c.status == Status::Pending).collect();
-        v.sort_by_key(|c| c.created_at);
+        v.sort_by_key(|c| c.seq);
         v.into_iter().map(|c| c.id.clone()).collect()
     }
 
@@ -88,7 +94,7 @@ impl ChangesetStore {
             .values()
             .filter(|c| c.vault_id == vault_id && matches!(c.status, Status::Applied | Status::PartiallyApplied))
             .collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        v.sort_by_key(|c| std::cmp::Reverse(c.seq));
         v
     }
 
@@ -109,7 +115,10 @@ impl ChangesetStore {
         if self.pending_for(vault_id).is_some() {
             return Err((mcp_codes::PENDING_EXISTS, "another change set for this vault is waiting for review".into()));
         }
+        self.trim_terminal(vault_id);
         let id = uuid::Uuid::new_v4().to_string();
+        let seq = self.next_seq;
+        self.next_seq += 1;
         self.by_id.insert(
             id.clone(),
             Changeset {
@@ -124,9 +133,28 @@ impl ChangesetStore {
                 report: None,
                 created_at: now,
                 undone: false,
+                seq,
             },
         );
         Ok(id)
+    }
+
+    /// Keeps the newest `TERMINAL_PER_VAULT` rejected or expired sets of a
+    /// vault. Called on submit, the only place the store grows.
+    fn trim_terminal(&mut self, vault_id: &str) {
+        let mut done: Vec<(u64, String)> = self
+            .by_id
+            .values()
+            .filter(|c| c.vault_id == vault_id && matches!(c.status, Status::Rejected | Status::Expired))
+            .map(|c| (c.seq, c.id.clone()))
+            .collect();
+        if done.len() < TERMINAL_PER_VAULT {
+            return;
+        }
+        done.sort_unstable();
+        for (_, id) in done.iter().take(done.len() + 1 - TERMINAL_PER_VAULT) {
+            self.by_id.remove(id);
+        }
     }
 
     /// Lazily expires everything tied to an unlock that is gone:
@@ -378,6 +406,41 @@ mod tests {
         let h = st.history("v1");
         assert_eq!(h.len(), HISTORY_PER_VAULT);
         assert_eq!(h[0].created_at, 24, "newest first");
+    }
+
+    #[test]
+    fn history_keeps_submission_order_within_one_second() {
+        let (c, mut cl, e) = setup();
+        let mut st = ChangesetStore::default();
+        let mut ids = Vec::new();
+        for i in 0..HISTORY_PER_VAULT + 5 {
+            propose(&mut cl, A, "v1", &c, &rename(&e, &format!("t{i}"))).unwrap();
+            let id = submit(&mut st, &mut cl, A, "v1", "s", U, 7).unwrap();
+            let ops = st.get(&id).unwrap().ops.clone();
+            st.record_apply(&id, changeset::apply(&c, &ops, &[0], db::now_unix()).unwrap());
+            ids.push(id);
+        }
+        let h: Vec<&str> = st.history("v1").iter().map(|c| c.id.as_str()).collect();
+        let want: Vec<&str> = ids.iter().rev().take(HISTORY_PER_VAULT).map(String::as_str).collect();
+        assert_eq!(h, want, "newest submitted first, oldest trimmed");
+    }
+
+    #[test]
+    fn rejected_and_expired_sets_are_bounded_per_vault() {
+        let (c, mut cl, e) = setup();
+        let mut st = ChangesetStore::default();
+        let mut last = String::new();
+        for i in 0..TERMINAL_PER_VAULT + 5 {
+            propose(&mut cl, A, "v1", &c, &rename(&e, &format!("t{i}"))).unwrap();
+            last = submit(&mut st, &mut cl, A, "v1", "s", U, 1).unwrap();
+            st.get_mut(&last).unwrap().status = if i % 2 == 0 { Status::Rejected } else { Status::Expired };
+        }
+        // The next submit trims before inserting.
+        propose(&mut cl, A, "v1", &c, &rename(&e, "next")).unwrap();
+        submit(&mut st, &mut cl, A, "v1", "s", U, 1).unwrap();
+        let done = st.by_id.values().filter(|c| matches!(c.status, Status::Rejected | Status::Expired)).count();
+        assert!(done < TERMINAL_PER_VAULT, "{done} terminal sets kept");
+        assert!(st.get(&last).is_some(), "the newest terminal set is kept");
     }
 
     #[test]

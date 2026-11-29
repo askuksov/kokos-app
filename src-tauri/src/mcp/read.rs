@@ -178,12 +178,22 @@ pub fn search_entries(conn: &Connection, flags: VaultFlags, p: &Pseudonymizer, p
     let q = str_arg(payload, "query")?;
     let ids = mcp_view::search(conn, q, flags).map_err(internal)?;
     let mut out = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = ids.len() > MAX_SEARCH_HITS;
+    // Same byte budget as `list_entries`: 200 hits with shared notes can
+    // outgrow the frame, which would turn the whole answer into `too_large`.
     for id in ids.iter().take(MAX_SEARCH_HITS) {
         if let Some(v) = entry_view(conn, id, flags, p)? {
+            let size = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(0);
+            if !out.is_empty() && bytes + size > PAGE_BYTE_BUDGET {
+                truncated = true;
+                break;
+            }
+            bytes += size;
             out.push(v);
         }
     }
-    Ok(json!({ "entries": out, "truncated": ids.len() > MAX_SEARCH_HITS }))
+    Ok(json!({ "entries": out, "truncated": truncated }))
 }
 
 pub fn find_duplicates(conn: &Connection) -> ToolResult {
@@ -296,6 +306,21 @@ mod tests {
             }
         }
         assert_eq!(seen, 300);
+    }
+
+    #[test]
+    fn search_stops_at_byte_budget_with_large_notes() {
+        let c = db::create_fresh().unwrap();
+        let note = "ж".repeat(kokos_core::mcp_view::MAX_TEXT_CHARS);
+        for i in 0..MAX_SEARCH_HITS {
+            entries::create(&c, NewEntry { title: format!("big{i:03}"), folder_id: None, notes: Some(note.clone()), entry_type: "secure_note".into(), fields: vec![] }, db::now_unix()).unwrap();
+        }
+        let v = search_entries(&c, ON, &p(), &json!({ "query": "big" })).unwrap();
+        let bytes = serde_json::to_vec(&Response::ok("id", v.clone())).unwrap();
+        assert!(bytes.len() < kokos_nmh::framing::MAX_FRAME, "{} bytes", bytes.len());
+        let n = v["entries"].as_array().unwrap().len();
+        assert!(n > 0 && n < MAX_SEARCH_HITS, "{n} hits");
+        assert_eq!(v["truncated"], true);
     }
 
     #[test]
