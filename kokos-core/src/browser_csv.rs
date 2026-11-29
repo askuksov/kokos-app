@@ -175,9 +175,14 @@ pub fn parse(bytes: &[u8]) -> Result<BrowserCsv> {
         let rec = rec.map_err(|_| VaultError::BrowserCsvInvalid)?;
         let get = |i: Option<usize>| i.and_then(|i| rec.get(i)).unwrap_or("");
         let url = get(cols.url).trim().to_string();
+        // Kept verbatim like the password (and like KeePass import and the
+        // extension's save): a site may accept spaces around a login. A
+        // whitespace-only cell is no username at all.
+        let username = get(Some(cols.username));
+        let username = if username.trim().is_empty() { String::new() } else { username.to_string() };
         rows.push(BrowserRow {
             title: title_for(get(cols.title), &url),
-            username: get(Some(cols.username)).trim().to_string(),
+            username,
             password: get(Some(cols.password)).to_string(),
             notes: get(cols.notes).to_string(),
             otpauth: get(cols.otpauth).trim().to_string(),
@@ -211,12 +216,14 @@ fn dup_key(url: &str, username: &str, password: &str) -> [u8; 32] {
 /// Keys of every live entry: each password field (same definition as the
 /// health report) crossed with each URL field and each login field, so an
 /// entry from KeePass (login in `tpl_email`), the editor (`email`/`url` field
-/// types) or AI import (untemplated fields) is recognised too. Extra
-/// combinations are harmless: the result is a set.
+/// types) or AI import (untemplated fields) is recognised too. An entry with
+/// no password field keys on an empty password, which is what a passwordless
+/// CSV row (imported or not) produces. Extra combinations are harmless: the
+/// result is a set.
 fn existing_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT u.value, n.value, ef.value FROM entries e
-         JOIN entry_fields ef ON ef.entry_id = e.id AND {pw}
+         LEFT JOIN entry_fields ef ON ef.entry_id = e.id AND {pw}
          LEFT JOIN entry_fields u ON u.entry_id = e.id
            AND (u.template_id = 'tpl_url' OR u.field_type = 'url')
          LEFT JOIN entry_fields n ON n.entry_id = e.id AND n.is_protected = 0
@@ -360,6 +367,13 @@ mod tests {
     }
 
     #[test]
+    fn username_keeps_surrounding_spaces_but_blank_is_empty() {
+        let c = parse(b"name,url,username,password\nA,https://a.com, alice ,p\nB,https://b.com,  ,p\n").unwrap();
+        assert_eq!(c.rows[0].username, " alice ");
+        assert_eq!(c.rows[1].username, "");
+    }
+
+    #[test]
     fn title_falls_back_to_url_then_constant() {
         let c = parse(b"name,url,username,password\n,android://x@com.app/,u,p\n,,v,q\n").unwrap();
         assert_eq!(c.rows[0].title, "android://x@com.app/");
@@ -490,6 +504,15 @@ mod tests {
         import(&conn, &csv, 1).unwrap();
         let rep = import(&conn, &csv, 2).unwrap();
         assert_eq!((rep.entries, rep.skipped_duplicates), (0, 2));
+    }
+
+    #[test]
+    fn reimport_skips_passwordless_and_spaced_usernames() {
+        let conn = db::create_fresh().unwrap();
+        let csv = chromium("A,https://a.com,u,,\nB,https://b.com, v ,q,\nC,https://c.com,  ,r,\n");
+        assert_eq!(import(&conn, &csv, 1).unwrap().entries, 3);
+        let rep = import(&conn, &csv, 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 3));
     }
 
     #[test]
