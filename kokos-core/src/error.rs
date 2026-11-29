@@ -145,6 +145,19 @@ pub enum VaultError {
     BrowserCsvTooLarge,
     #[error("browser_csv_invalid")]
     BrowserCsvInvalid,
+    /// A Bitwarden CSV handed to the browser import.
+    #[error("browser_csv_bitwarden")]
+    BrowserCsvBitwarden,
+
+    #[error("bitwarden_unknown_format")]
+    BitwardenUnknownFormat,
+    /// Password-protected or account-restricted (encrypted) JSON export.
+    #[error("bitwarden_encrypted")]
+    BitwardenEncrypted,
+    #[error("bitwarden_too_large")]
+    BitwardenTooLarge,
+    #[error("bitwarden_invalid")]
+    BitwardenInvalid,
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;

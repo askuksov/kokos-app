@@ -32,6 +32,8 @@ import {
   importKdbx,
   pickBrowserCsv,
   importBrowserCsv,
+  pickBitwardenExport,
+  importBitwarden,
   syncStatus,
   syncSetFolder,
   syncDisable,
@@ -64,7 +66,7 @@ import {
   type NmhStatus,
   type NmhGrantDto,
 } from "../ipc/commands";
-import { MAX_HINT_BYTES, type AuditEntry, type BrowserImportReport, type ImportReport, type SyncStatusInfo, type AiStatus, type AiIndexStatus, type GenModelStatus } from "../ipc/types";
+import { MAX_HINT_BYTES, type AuditEntry, type BitwardenImportReport, type BrowserImportReport, type ImportReport, type SyncStatusInfo, type AiStatus, type AiIndexStatus, type GenModelStatus } from "../ipc/types";
 import { PasswordField } from "./PasswordField";
 import { useModalFocus } from "../hooks/useModalFocus";
 import { KeyfileField } from "./KeyfileField";
@@ -922,6 +924,7 @@ export function Settings() {
     browser_csv_unknown_format: "settings.browserCsvErrUnknown",
     browser_csv_invalid: "settings.browserCsvErrInvalid",
     browser_csv_too_large: "settings.browserCsvErrTooLarge",
+    browser_csv_bitwarden: "settings.browserCsvErrBitwarden",
   };
   const [browserCsvBusy, setBrowserCsvBusy] = useState(false);
 
@@ -949,6 +952,46 @@ export function Settings() {
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
       console.error("post-browser-csv-import refresh failed:", e)
+    );
+  }
+
+  const BITWARDEN_ERROR_KEYS: Record<string, string> = {
+    bitwarden_unknown_format: "settings.bitwardenErrUnknown",
+    bitwarden_encrypted: "settings.bitwardenErrEncrypted",
+    bitwarden_invalid: "settings.bitwardenErrInvalid",
+    bitwarden_too_large: "settings.bitwardenErrTooLarge",
+  };
+  const [bitwardenBusy, setBitwardenBusy] = useState(false);
+
+  async function doImportBitwarden() {
+    const path = await pickBitwardenExport();
+    if (!path) return;
+    setBitwardenBusy(true);
+    let report: BitwardenImportReport;
+    try {
+      report = await importBitwarden(path, vaultId);
+      await refreshSettings();
+    } catch (err) {
+      setDataMsg(t(BITWARDEN_ERROR_KEYS[String(err)] ?? "settings.bitwardenErrGeneric"));
+      return;
+    } finally {
+      setBitwardenBusy(false);
+    }
+    const parts = [
+      t("settings.bitwardenDone", {
+        entries: report.entries,
+        duplicates: report.skipped_duplicates,
+        empty: report.skipped_empty,
+      }),
+    ];
+    if (report.skipped_unsupported > 0) {
+      parts.push(t("settings.bitwardenUnsupported", { count: report.skipped_unsupported }));
+    }
+    parts.push(t("settings.bitwardenDeleteHint"));
+    setDataMsg(parts.join(" "));
+    setAuditReload((n) => n + 1);
+    void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
+      console.error("post-bitwarden-import refresh failed:", e)
     );
   }
 
@@ -2607,6 +2650,21 @@ export function Settings() {
               onClick={() => void doImportBrowserCsv()}
             >
               {t("settings.importBrowserCsvBtn")}
+            </button>
+          </div>
+
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.importBitwardenLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importBitwardenHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={bitwardenBusy}
+              onClick={() => void doImportBitwarden()}
+            >
+              {t("settings.importBitwardenBtn")}
             </button>
           </div>
 
