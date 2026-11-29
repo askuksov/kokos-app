@@ -10,7 +10,7 @@ serde.workspace = true
 thiserror.workspace = true
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 # `ort` is split per target — see the cfg(windows) block at the end of this file.
 
 # Generative text-import runtime. Pure-Rust CPU inference of a quantized
@@ -18,8 +18,8 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 # `GenExtractor` compiles here but is exercised ONLY by the manual dev benchmark
 # (`text-import-bench` bin) + the Tauri app path — never by the CI test suite, and
 # no model is downloaded at build or test time.
-candle-core = "0.9"
-candle-transformers = "0.9"
+candle-core = "0.11"
+candle-transformers = "0.11"
 kokos-core = { path = "../kokos-core" }
 rusqlite = "0.43"
 zeroize = { workspace = true }
