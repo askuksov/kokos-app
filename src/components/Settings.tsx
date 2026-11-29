@@ -123,6 +123,8 @@ const AUDIT_EVENTS = new Set([
   "keychain_disabled",
   "exported",
   "imported",
+  "entries_copied_in",
+  "entries_copied_out",
   "sync_connected",
   "sync_disconnected",
   "hibp_enabled",

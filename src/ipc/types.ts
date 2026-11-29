@@ -297,6 +297,12 @@ export interface BitwardenImportReport {
   folders_new: number;
 }
 
+/** Result of copying entries into another open vault. */
+export interface CopyResult {
+  copied: number;
+  relations_dropped: number;
+}
+
 export interface ImportReport {
   entries: number;
   folders_new: number;

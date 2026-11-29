@@ -28,6 +28,7 @@ pub mod strength;
 pub mod tags;
 pub mod templates;
 pub mod totp;
+pub mod transfer;
 pub mod trash;
 pub mod url_match;
 pub mod vault;

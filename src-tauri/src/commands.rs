@@ -6126,6 +6126,122 @@ pub async fn bulk_set_tag(state: State<'_, AppState>, vault_id: Option<String>, 
     result.map_err(|e| e.to_string())
 }
 
+/// Most entries one `copy_entries_to_vault` call may carry.
+const MAX_COPY_IDS: usize = 1000;
+
+#[derive(Serialize)]
+pub struct CopyResultDto {
+    pub copied: u32,
+    pub relations_dropped: u32,
+}
+
+/// A vault's file name without extension, for audit details: names the other
+/// vault without a full path.
+fn vault_file_stem(path: &std::path::Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Copy-specific error tokens; everything else keeps its usual message.
+fn copy_error(e: VaultError) -> String {
+    match e {
+        VaultError::EntryNotFound => "copy_entry_missing".to_string(),
+        VaultError::FolderNotFound => "copy_folder_missing".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Copies live entries from one open vault into another open, unlocked one.
+/// The source is only read, under the sessions lock and never borrowed, into
+/// an in-memory bundle; then only the target is borrowed to insert the bundle
+/// in one transaction, audit and save. No plaintext touches disk, and the two
+/// vaults are never out of their sessions at the same time. The source's
+/// `entries_copied_out` row stays in memory until its next save, as the
+/// export audit does.
+#[tauri::command]
+pub async fn copy_entries_to_vault(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    source_vault_id: String,
+    ids: Vec<String>,
+    target_vault_id: String,
+    target_folder_id: Option<String>,
+) -> CmdResult<CopyResultDto> {
+    use tauri::Emitter;
+    if source_vault_id == target_vault_id {
+        return Err("copy_same_vault".to_string());
+    }
+    if ids.is_empty() || ids.len() > MAX_COPY_IDS {
+        return Err("copy_invalid_selection".to_string());
+    }
+
+    let (bundle, source_stem) = {
+        let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        // Checked before the snapshot too, so a locked target costs no copy.
+        if reg.get(&target_vault_id).ok_or_else(|| "no_vault".to_string())?.is_locked() {
+            return Err("copy_target_locked".to_string());
+        }
+        let s = reg.get(&source_vault_id).ok_or_else(|| "no_vault".to_string())?;
+        let v = match s.vault.as_ref() {
+            Some(v) => v,
+            None if s.is_locked() => return Err("copy_source_locked".to_string()),
+            None => return Err("vault_busy".to_string()),
+        };
+        let bundle = kokos_core::transfer::snapshot(&v.conn, &ids).map_err(copy_error)?;
+        (bundle, vault_file_stem(&v.path))
+    };
+
+    let mut v = {
+        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        let s = reg.get_mut(&target_vault_id).ok_or_else(|| "no_vault".to_string())?;
+        if s.is_locked() {
+            return Err("copy_target_locked".to_string());
+        }
+        s.begin_borrow().ok_or_else(|| "vault_busy".to_string())?
+    };
+    let (v, result) = tauri::async_runtime::spawn_blocking(move || {
+        let now = kokos_core::db::now_unix();
+        let outcome = (|| -> Result<kokos_core::transfer::CopyReport, VaultError> {
+            let report = kokos_core::transfer::import_bundle(&v.conn, &bundle, target_folder_id.as_deref(), now)?;
+            // Audit first: the save then writes the row with the copy.
+            let _ = v.audit(
+                "entries_copied_in",
+                Some(&format!("count={} source={}", report.copied.len(), source_stem)),
+            );
+            if let Err(e) = vault::save(&mut v) {
+                // Not on disk: take the copies back out of memory too, so the
+                // next save does not persist them and a retry does not double them.
+                let _ = kokos_core::transfer::discard_copies(&v.conn, &report.copied);
+                return Err(e);
+            }
+            Ok(report)
+        })();
+        drop(bundle);
+        (v, outcome)
+    })
+    .await
+    .map_err(borrow_lost(&state, &target_vault_id))?;
+    let target_stem = vault_file_stem(&v.path);
+    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    reg.get_mut(&target_vault_id)
+        .ok_or_else(|| "no_vault".to_string())?
+        .end_borrow(v);
+    drop(reg);
+
+    let report = result.map_err(copy_error)?;
+    let copied = u32::try_from(report.copied.len()).unwrap_or(u32::MAX);
+    crate::nmh::handlers::audit_event_in(
+        &app,
+        &source_vault_id,
+        "entries_copied_out",
+        Some(&format!("count={copied} target={target_stem}")),
+    );
+    let _ = app.emit("vault-changed", serde_json::json!({ "vault_id": target_vault_id }));
+    Ok(CopyResultDto {
+        copied,
+        relations_dropped: u32::try_from(report.relations_dropped).unwrap_or(u32::MAX),
+    })
+}
+
 /// Enable folder sync for the CURRENTLY OPEN vault at its own path (open-in-place:
 /// the working vault IS the file in the synced folder — no picker, no move).
 #[tauri::command]

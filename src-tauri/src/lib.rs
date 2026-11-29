@@ -212,6 +212,7 @@ pub fn run() {
             commands::bulk_delete_entries,
             commands::bulk_move_entries,
             commands::bulk_set_tag,
+            commands::copy_entries_to_vault,
             commands::sync_set_folder,
             commands::sync_disable,
             commands::sync_status,

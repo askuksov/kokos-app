@@ -17,13 +17,13 @@ const MAX_DB_IMAGE_BYTES: i64 =
 
 /// Current size of the serialized database image (what the vault saves),
 /// free pages included.
-fn db_image_bytes(conn: &Connection) -> Result<i64> {
+pub(crate) fn db_image_bytes(conn: &Connection) -> Result<i64> {
     let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
     let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
     Ok(pages.saturating_mul(page_size))
 }
 
-fn fits_budget(image_bytes: i64, add: i64) -> bool {
+pub(crate) fn fits_budget(image_bytes: i64, add: i64) -> bool {
     image_bytes.saturating_add(add) <= MAX_DB_IMAGE_BYTES
 }
 

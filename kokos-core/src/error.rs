@@ -103,6 +103,10 @@ pub enum VaultError {
     AttachmentTooLarge,
     #[error("attachment not found")]
     AttachmentNotFound,
+    /// Copying entries into another vault would grow it past the size the
+    /// app can still open.
+    #[error("copy_too_large")]
+    CopyTooLarge,
 
     #[error("relation not found")]
     RelationNotFound,
