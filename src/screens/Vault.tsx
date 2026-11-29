@@ -36,7 +36,7 @@ type EditorState =
 
 /// Anything matching this owns Escape while it is open, so the screen-level
 /// Escape handler (clear the search, else clear the selection) stands down.
-const ESC_OVERLAYS = '[role="dialog"], .kv-modal-scrim, .kv-lb-scrim, .kv-search-pop, .kv-bulk-pop';
+const ESC_OVERLAYS = '[role="dialog"], .kv-modal-scrim, .kv-lb-scrim, .kv-search-pop, .kv-bulk-pop, .kv-ctx-menu';
 
 export function VaultScreen() {
   const {

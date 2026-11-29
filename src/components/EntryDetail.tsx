@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useVault } from "../state/VaultContext";
 import { useClipboard } from "../state/ClipboardContext";
 import { useSettings } from "../state/SettingsContext";
@@ -38,6 +38,8 @@ import { AttachmentLightbox } from "./AttachmentLightbox";
 import { useModalFocus } from "../hooks/useModalFocus";
 import { RelationPicker } from "./RelationPicker";
 import { TotpField } from "./TotpField";
+import { CopyToVaultDialog, copyTargets } from "./CopyToVaultDialog";
+import { useTabs } from "../state/TabsContext";
 import "./EntryDetail.css";
 
 const PREVIEWABLE_KINDS = new Set<PreviewKind>(["image", "text", "pdf"]);
@@ -64,7 +66,8 @@ type DetailIcon =
   | "clock"
   | "user"
   | "card"
-  | "wifi";
+  | "wifi"
+  | "copyTo";
 
 const ICON_PATHS: Record<DetailIcon, React.ReactNode> = {
   shield: <path d="M12 3l7.5 2.8v5.7c0 4.3-2.9 7.3-7.5 9-4.6-1.7-7.5-4.7-7.5-9V5.8L12 3z" />,
@@ -141,6 +144,13 @@ const ICON_PATHS: Record<DetailIcon, React.ReactNode> = {
   ),
   card: <path d="M3.5 6.5h17a1 1 0 011 1v9a1 1 0 01-1 1h-17a1 1 0 01-1-1v-9a1 1 0 011-1z M2.5 10.5h19" />,
   wifi: <path d="M4.5 12.5a10.5 10.5 0 0115 0 M7.8 15.6a6 6 0 018.4 0 M12 19.2v.01" />,
+  copyTo: (
+    <g>
+      <rect x="4" y="8" width="12" height="12" rx="2" />
+      <path d="M8 8V6a2 2 0 012-2h8a2 2 0 012 2v8a2 2 0 01-2 2h-2" />
+      <path d="M10 11.5v5M7.5 14h5" />
+    </g>
+  ),
 };
 
 function Icon({
@@ -753,6 +763,10 @@ export function EntryDetail({
   const [suggestingTags, setSuggestingTags] = useState(false);
   const [applyingKeys, setApplyingKeys] = useState<Set<string>>(new Set());
   const [addedTags, setAddedTags] = useState<Set<string>>(new Set());
+  const { tabs } = useTabs();
+  const canCopy = !!vaultId && copyTargets(tabs, vaultId).length > 0;
+  const [copyJob, setCopyJob] = useState<{ id: string; hasRelations: boolean } | null>(null);
+  const closeCopy = useCallback(() => setCopyJob(null), []);
   const selectionTokenRef = useRef(0);
   // Bumped when reveals are concealed on window blur (and on unmount) so
   // reveal/copy continuations started earlier cannot restore plaintext.
@@ -1222,6 +1236,17 @@ export function EntryDetail({
         >
           <Icon name="trash" size={15} />
         </button>
+        {canCopy ? (
+          <button
+            type="button"
+            className="kv-btn is-icon"
+            title={t("copy.action")}
+            aria-label={t("copy.action")}
+            onClick={() => setCopyJob({ id: entry.id, hasRelations: relations.length > 0 })}
+          >
+            <Icon name="copyTo" size={15} />
+          </button>
+        ) : null}
         <button type="button" className="kv-btn is-ghost" onClick={() => onEdit(entry.id)}>
           <Icon name="pencil" size={13} /> {t("detail.edit")}
         </button>
@@ -1493,6 +1518,14 @@ export function EntryDetail({
           })}
           startId={previewId}
           onClose={() => setPreviewId(null)}
+        />
+      ) : null}
+      {copyJob && vaultId ? (
+        <CopyToVaultDialog
+          sourceVaultId={vaultId}
+          ids={[copyJob.id]}
+          hasRelations={copyJob.hasRelations}
+          onClose={closeCopy}
         />
       ) : null}
     </main>
