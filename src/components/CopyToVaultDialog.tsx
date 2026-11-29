@@ -206,7 +206,12 @@ export function CopyToVaultDialog({
               {targets.map((tab) => {
                 const ok = usable(tab);
                 return (
-                  <label key={tab.vaultId} className={"kv-copy-vault-opt" + (ok ? "" : " is-disabled")}>
+                  <label
+                    key={tab.vaultId}
+                    className={
+                      "kv-copy-vault-opt" + (ok ? "" : " is-disabled") + (targetId === tab.vaultId ? " is-selected" : "")
+                    }
+                  >
                     <input
                       type="radio"
                       name="copy-target"
@@ -218,6 +223,7 @@ export function CopyToVaultDialog({
                         setTargetId(tab.vaultId);
                       }}
                     />
+                    <span className="kv-copy-vault-dot" aria-hidden="true" />
                     <span className="kv-copy-vault-name">{tab.name}</span>
                     {!ok ? <span className="kv-copy-vault-hint">{t("copy.unlockFirst")}</span> : null}
                   </label>
@@ -230,20 +236,22 @@ export function CopyToVaultDialog({
               <label className="kv-copy-vault-label" htmlFor={folderSelectId}>
                 {t("copy.chooseFolder")}
               </label>
-              <select
-                id={folderSelectId}
-                className="kv-input kv-copy-vault-folder"
-                value={folderId}
-                disabled={busy}
-                onChange={(e) => setFolderId(e.target.value)}
-              >
-                {folders.length === 0 ? <option value={ROOT_ID}>{t("copy.root")}</option> : null}
-                {folders.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {INDENT.repeat(f.depth) + (f.id === ROOT_ID ? t("copy.root") : f.name)}
-                  </option>
-                ))}
-              </select>
+              <span className="kv-copy-vault-select-wrap">
+                <select
+                  id={folderSelectId}
+                  className="kv-input kv-copy-vault-folder"
+                  value={folderId}
+                  disabled={busy}
+                  onChange={(e) => setFolderId(e.target.value)}
+                >
+                  {folders.length === 0 ? <option value={ROOT_ID}>{t("copy.root")}</option> : null}
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {INDENT.repeat(f.depth) + (f.id === ROOT_ID ? t("copy.root") : f.name)}
+                    </option>
+                  ))}
+                </select>
+              </span>
             </>
           ) : null}
           {hasRelations ? <p className="kv-copy-vault-warn">{t("copy.linksWarning")}</p> : null}
