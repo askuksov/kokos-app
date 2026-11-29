@@ -339,6 +339,26 @@ fn spawn_blocking_failed(_e: tauri::Error) -> String {
     "internal error".to_string()
 }
 
+/// `spawn_blocking_failed` for a `spawn_blocking` call that took a borrowed
+/// vault with it: when the closure panicked or was cancelled the vault is gone,
+/// so the session `vault_id` must stop waiting for `end_borrow` (see
+/// `Session::abort_borrow`) or it stays borrowed until the app restarts.
+pub(crate) fn borrow_lost<'a>(state: &'a AppState, vault_id: &'a str) -> impl FnOnce(tauri::Error) -> String + 'a {
+    move |e| {
+        abort_borrow(state, vault_id);
+        spawn_blocking_failed(e)
+    }
+}
+
+/// See `borrow_lost`. Recovers a poisoned sessions lock: this runs after a
+/// panic, and leaving the session borrowed is the worse outcome.
+pub(crate) fn abort_borrow(state: &AppState, vault_id: &str) {
+    let mut reg = state.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = reg.get_mut(vault_id) {
+        s.abort_borrow();
+    }
+}
+
 /// Error token for an unlock that lost a race with a lock-all (Lock All, idle
 /// lock, sleep, hide-to-tray with lock on close). The front end translates it.
 const UNLOCK_SUPERSEDED: &str = "unlock_superseded";
@@ -873,7 +893,7 @@ pub async fn save_vault(state: State<'_, AppState>, vault_id: Option<String>) ->
         (v, result)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -927,7 +947,7 @@ pub async fn lock_vault(
             (v, pi)
         })
         .await
-        .map_err(spawn_blocking_failed)?;
+        .map_err(borrow_lost(&state, &target))?;
         {
             let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
             if let Some(s) = reg.get_mut(&target) {
@@ -1331,7 +1351,7 @@ pub async fn change_master_password(
         (v, result)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let reconcile = if result.is_ok() {
         Some((v.path.to_string_lossy().to_string(), v.header.requires_keyfile()))
@@ -1407,7 +1427,7 @@ pub async fn verify_password(
         (v, r)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -1457,7 +1477,7 @@ pub async fn set_vault_hint(
         (v, result)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -2379,7 +2399,7 @@ pub async fn ai_apply_organize(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -2914,7 +2934,7 @@ pub async fn create_entry(app: tauri::AppHandle, state: State<'_, AppState>, vau
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -3005,7 +3025,7 @@ pub async fn update_entry(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -3056,7 +3076,7 @@ pub async fn delete_entry(app: tauri::AppHandle, state: State<'_, AppState>, vau
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -3201,7 +3221,7 @@ pub async fn create_folder(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3233,7 +3253,7 @@ pub async fn rename_folder(state: State<'_, AppState>, vault_id: Option<String>,
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3267,7 +3287,7 @@ pub async fn move_folder(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3309,7 +3329,7 @@ pub async fn reorder_folder(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3337,7 +3357,7 @@ pub async fn delete_folder(state: State<'_, AppState>, vault_id: Option<String>,
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3392,7 +3412,7 @@ pub async fn create_tag(state: State<'_, AppState>, vault_id: Option<String>, na
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3422,7 +3442,7 @@ pub async fn rename_tag(state: State<'_, AppState>, vault_id: Option<String>, id
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3452,7 +3472,7 @@ pub async fn recolor_tag(state: State<'_, AppState>, vault_id: Option<String>, i
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3479,7 +3499,7 @@ pub async fn delete_tag(state: State<'_, AppState>, vault_id: Option<String>, id
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3548,7 +3568,7 @@ pub async fn create_template(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3585,7 +3605,7 @@ pub async fn update_template(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3612,7 +3632,7 @@ pub async fn delete_template(state: State<'_, AppState>, vault_id: Option<String
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3721,7 +3741,7 @@ pub async fn upload_attachment(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3814,7 +3834,7 @@ pub async fn delete_attachment(state: State<'_, AppState>, vault_id: Option<Stri
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3925,7 +3945,7 @@ pub async fn export_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -3976,7 +3996,7 @@ pub async fn export_vault_copy(app: tauri::AppHandle, state: State<'_, AppState>
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4043,7 +4063,7 @@ pub async fn import_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4099,7 +4119,7 @@ pub async fn import_kdbx(app: tauri::AppHandle, state: State<'_, AppState>, vaul
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4161,7 +4181,7 @@ pub async fn import_browser_csv(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4224,7 +4244,7 @@ pub async fn ai_text_import_commit(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4293,7 +4313,7 @@ pub async fn add_relation(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4320,7 +4340,7 @@ pub async fn delete_relation(state: State<'_, AppState>, vault_id: Option<String
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4402,7 +4422,7 @@ pub async fn clear_field_history(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4434,7 +4454,7 @@ pub async fn set_entry_tags(state: State<'_, AppState>, vault_id: Option<String>
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4490,7 +4510,7 @@ pub async fn add_entry_tag(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid).ok_or_else(|| "no_vault".to_string())?.end_borrow(v);
     drop(reg);
@@ -4524,7 +4544,7 @@ pub async fn toggle_favorite(state: State<'_, AppState>, vault_id: Option<String
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4589,7 +4609,7 @@ pub async fn restore_entry(state: State<'_, AppState>, vault_id: Option<String>,
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4679,7 +4699,7 @@ pub async fn permanent_delete_entry(app: tauri::AppHandle, state: State<'_, AppS
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -4720,7 +4740,7 @@ pub async fn empty_trash(app: tauri::AppHandle, state: State<'_, AppState>, vaul
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -5161,7 +5181,7 @@ pub async fn hibp_set_enabled(
             v
         })
         .await
-        .map_err(spawn_blocking_failed)?;
+        .map_err(borrow_lost(&state, &id))?;
         let mut reg = state.sessions.lock().map_err(|_| "internal".to_string())?;
         if let Some(s) = reg.get_mut(&id) {
             s.end_borrow(v);
@@ -5415,7 +5435,7 @@ pub async fn nmh_grant_forget(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -5459,7 +5479,7 @@ pub async fn nmh_grants_forget_origin(
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
 
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
@@ -5511,7 +5531,7 @@ pub async fn keychain_enable(state: State<'_, AppState>, master_password: String
             v
         })
         .await
-        .map_err(spawn_blocking_failed)?;
+        .map_err(borrow_lost(&state, &id))?;
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         if let Some(s) = reg.get_mut(&id) {
             s.end_borrow(v);
@@ -5549,7 +5569,7 @@ pub async fn keychain_disable(state: State<'_, AppState>) -> CmdResult<()> {
             v
         })
         .await
-        .map_err(spawn_blocking_failed)?;
+        .map_err(borrow_lost(&state, &id))?;
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         if let Some(s) = reg.get_mut(&id) {
             s.end_borrow(v);
@@ -5817,7 +5837,7 @@ pub async fn clear_audit(state: State<'_, AppState>, vault_id: Option<String>) -
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -5916,7 +5936,7 @@ pub async fn bulk_delete_entries(state: State<'_, AppState>, vault_id: Option<St
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -5964,7 +5984,7 @@ pub async fn bulk_move_entries(state: State<'_, AppState>, vault_id: Option<Stri
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -6021,7 +6041,7 @@ pub async fn bulk_set_tag(state: State<'_, AppState>, vault_id: Option<String>, 
         (v, outcome)
     })
     .await
-    .map_err(spawn_blocking_failed)?;
+    .map_err(borrow_lost(&state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
@@ -6536,11 +6556,23 @@ pub async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>, vault_i
             };
             let vp = vault_path.clone();
             let app2 = app.clone();
-            let synced = tauri::async_runtime::spawn_blocking(move || {
+            let synced = match tauri::async_runtime::spawn_blocking(move || {
                 gdrive_sync_gathered(&app2, &vp, &local_meta, &bytes, PullMode::Apply)
             })
             .await
-            .map_err(spawn_blocking_failed)?;
+            {
+                Ok(synced) => synced,
+                Err(e) => {
+                    // The vault stayed here, but the sync may have stopped
+                    // halfway through a pull: lock without writing it back,
+                    // so the next unlock reads whatever is on disk.
+                    let mut reg = state.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(s) = reg.get_mut(&id) {
+                        s.end_borrow_and_lock(v);
+                    }
+                    return Err(spawn_blocking_failed(e));
+                }
+            };
             let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
             let Some(s) = reg.get_mut(&id) else {
                 drop(reg);

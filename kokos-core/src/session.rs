@@ -198,6 +198,36 @@ impl Session {
         }
     }
 
+    /// Ends a borrow whose vault never came back: the `spawn_blocking` call
+    /// panicked or was cancelled, and the vault (with its key) was dropped
+    /// along with it. Without this the session would stay `borrowed` for good
+    /// — `close` and `lock` would only queue, and reopening the same file
+    /// would be refused as already open.
+    ///
+    /// The session ends locked on the borrowed vault's path/header, so the
+    /// user can unlock the same file again; a close requested meanwhile still
+    /// wins and forgets the path too. No-op when nothing is on loan.
+    pub fn abort_borrow(&mut self) {
+        if !self.borrowed {
+            return;
+        }
+        self.borrowed = false;
+        let path = self.borrowed_path.take();
+        let header = self.borrowed_header.take();
+        self.lock_generation = next_unlock_id();
+        self.vault = None;
+        match self.close_requested.take() {
+            Some(CloseKind::Close) => {
+                self.last_path = None;
+                self.last_header = None;
+            }
+            Some(CloseKind::Lock) | None => {
+                self.last_path = path;
+                self.last_header = header;
+            }
+        }
+    }
+
     /// The path/header of the vault currently on loan, if any. `Some` only
     /// while `borrowed` is true and both were stashed by `begin_borrow` —
     /// lets `vault_status` report `open` during a `spawn_blocking` mutation
@@ -386,6 +416,58 @@ mod tests {
         assert!(s.last_path.is_none(), "close forgets the path too — there is nothing left to unlock");
         assert!(s.last_header.is_none());
         assert!(!s.is_locked(), "a closed session is not \"locked\": there is nothing to unlock");
+    }
+
+    #[test]
+    fn abort_borrow_ends_locked_on_the_borrowed_path() {
+        let (_dir, v) = open_test_vault();
+        let path = v.path.clone();
+        let mut s = Session::new();
+        s.vault = Some(v);
+        let g0 = s.lock_generation();
+
+        let v = s.begin_borrow().unwrap();
+        drop(v); // the spawn_blocking closure panicked and took the vault with it
+        s.abort_borrow();
+
+        assert!(s.vault.is_none());
+        assert!(s.borrow_identity().is_none());
+        assert!(!s.is_open_or_borrowed(), "the file must be openable again");
+        assert!(s.is_locked(), "the user can unlock the same file");
+        assert_eq!(s.last_path.as_ref(), Some(&path));
+        assert!(s.last_header.is_some());
+        assert_ne!(s.lock_generation(), g0, "the unlock the borrow belonged to is over");
+    }
+
+    #[test]
+    fn abort_borrow_honors_a_deferred_close() {
+        let (_dir, v) = open_test_vault();
+        let mut s = Session::new();
+        s.vault = Some(v);
+
+        let v = s.begin_borrow().unwrap();
+        s.lock();
+        s.close();
+        drop(v);
+        s.abort_borrow();
+
+        assert!(s.last_path.is_none(), "close still wins");
+        assert!(s.last_header.is_none());
+        assert!(!s.is_locked());
+        assert!(!s.is_open_or_borrowed());
+    }
+
+    #[test]
+    fn abort_borrow_without_a_borrow_changes_nothing() {
+        let (_dir, v) = open_test_vault();
+        let mut s = Session::new();
+        s.vault = Some(v);
+        let g0 = s.lock_generation();
+
+        s.abort_borrow();
+
+        assert!(s.vault.is_some());
+        assert_eq!(s.lock_generation(), g0);
     }
 
     #[test]
