@@ -389,16 +389,16 @@ fn ensure_keyfile_allowed(
 
 /// Works without a session: the header is unencrypted, so the lock screen can
 /// show the hint and know whether to ask for a key file. Still
-/// allowlist-gated like `open_vault`/`create_vault` — without `state` this
-/// took a raw path straight from the WebView with no check at all, letting
-/// any caller read the password hint for an arbitrary filesystem path.
+/// allowlist-gated like `open_vault`/`create_vault` (see
+/// `ensure_listed_vault_allowed`) — without the gate this took a raw path
+/// straight from the WebView with no check at all, letting any caller read
+/// the password hint for an arbitrary filesystem path.
 #[tauri::command]
 pub async fn get_vault_header_info(
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
     path: String,
 ) -> CmdResult<HeaderInfo> {
-    ensure_listed_vault_allowed(&app, &state, &path)?;
+    ensure_listed_vault_allowed(&app, &path).await?;
     let path_for_error = path.clone();
     let h = tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(path);
@@ -504,7 +504,7 @@ pub async fn open_vault(
     keyfile_path: Option<String>,
 ) -> CmdResult<VaultInfo> {
     use tauri::{Emitter, Manager};
-    ensure_listed_vault_allowed(&app, &state, &path)?;
+    ensure_listed_vault_allowed(&app, &path).await?;
     ensure_keyfile_allowed(&state.allowed_paths, keyfile_path.as_deref())?;
 
     {
@@ -669,8 +669,18 @@ const VAULT_NOT_FOUND: &str = "vault_not_found";
 /// canonicalised, so it never made the allowlist: while it is still gone it is
 /// reported as missing, and once it is back the grant is made now so "check
 /// again" works without a restart. Any other path stays refused.
-fn ensure_listed_vault_allowed(app: &tauri::AppHandle, state: &AppState, path: &str) -> CmdResult<()> {
-    listed_vault_gate(&state.allowed_paths, path, || is_listed_vault_path(app, state, path))
+/// Canonicalising, the existence probe and reading `recent.json` are
+/// filesystem I/O, so the gate runs on the blocking pool.
+async fn ensure_listed_vault_allowed(app: &tauri::AppHandle, path: &str) -> CmdResult<()> {
+    let app = app.clone();
+    let path = path.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        listed_vault_gate(&state.allowed_paths, &path, || is_listed_vault_path(&app, &state, &path))
+    })
+    .await
+    .map_err(spawn_blocking_failed)?
 }
 
 /// Body of `ensure_listed_vault_allowed`; `is_listed` is only asked once the
@@ -5211,7 +5221,12 @@ pub fn nmh_install(
     })?;
 
     let dir = app.path().app_config_dir().map_err(|_| "internal".to_string())?;
-    let mut new_settings = state.settings.lock().map_err(|_| "internal".to_string())?.clone();
+    // Same as `nmh_set_enabled`: the guard is held from the copy through the
+    // save to the write-back, so a concurrent settings write (e.g. a tab
+    // close) cannot be overwritten by a stale copy. The manifest I/O above
+    // stays outside it.
+    let mut guard = state.settings.lock().map_err(|_| "internal".to_string())?;
+    let mut new_settings = guard.clone();
     let old_ids = match browser {
         kokos_nmh::origin::Browser::Chrome => new_settings.nmh_chrome_ids.clone(),
         kokos_nmh::origin::Browser::Firefox => new_settings.nmh_firefox_ids.clone(),
@@ -5232,10 +5247,8 @@ pub fn nmh_install(
     };
     crate::settings::save(&dir, &new_settings).map_err(|_| "internal".to_string())?;
     let nmh_enabled = new_settings.nmh_enabled;
-    {
-        let mut guard = state.settings.lock().map_err(|_| "internal".to_string())?;
-        *guard = new_settings;
-    }
+    *guard = new_settings;
+    drop(guard);
     crate::nmh::invalidate_confirms(&app);
 
     let removed = crate::nmh::whitelist_removed_origins(&old_ids, &new_ids, browser.as_str());
@@ -5275,7 +5288,10 @@ pub fn nmh_uninstall(
     })?;
 
     let dir = app.path().app_config_dir().map_err(|_| "internal".to_string())?;
-    let mut new_settings = state.settings.lock().map_err(|_| "internal".to_string())?.clone();
+    // Guard held from the copy through the save to the write-back (see
+    // `nmh_install`).
+    let mut guard = state.settings.lock().map_err(|_| "internal".to_string())?;
+    let mut new_settings = guard.clone();
     let old_ids = match browser {
         kokos_nmh::origin::Browser::Chrome => new_settings.nmh_chrome_ids.clone(),
         kokos_nmh::origin::Browser::Firefox => new_settings.nmh_firefox_ids.clone(),
@@ -5289,10 +5305,8 @@ pub fn nmh_uninstall(
     // handshake and request, so a failed save must not leave the revoked
     // origin authorised in memory. The save error is still reported.
     let save_result = crate::settings::save(&dir, &new_settings);
-    {
-        let mut guard = state.settings.lock().map_err(|_| "internal".to_string())?;
-        *guard = new_settings;
-    }
+    *guard = new_settings;
+    drop(guard);
     crate::nmh::invalidate_confirms(&app);
 
     let removed = crate::nmh::whitelist_removed_origins(&old_ids, &[], browser.as_str());
