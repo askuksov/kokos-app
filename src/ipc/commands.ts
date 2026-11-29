@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AttachmentBytes, AttachmentMeta, AuditEntry, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, GenOpts, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
+import type { AttachmentBytes, AttachmentMeta, AuditEntry, BitwardenImportReport, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, GenOpts, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
 
 export const vaultStatus = (vaultId?: string) => invoke<StatusInfo>("vault_status", { vaultId });
 export const pickVaultPath = (mode: "open" | "save") =>
@@ -233,6 +233,9 @@ export const importKdbx = (path: string, password: string, vaultId?: string) =>
 export const pickBrowserCsv = () => invoke<string | null>("pick_browser_csv");
 export const importBrowserCsv = (path: string, vaultId?: string) =>
   invoke<BrowserImportReport>("import_browser_csv", { path, vaultId });
+export const pickBitwardenExport = () => invoke<string | null>("pick_bitwarden_export");
+export const importBitwarden = (path: string, vaultId?: string) =>
+  invoke<BitwardenImportReport>("import_bitwarden", { path, vaultId });
 
 export const bulkDeleteEntries = (ids: string[], vaultId?: string) => invoke<number>("bulk_delete_entries", { ids, vaultId });
 export const bulkMoveEntries = (ids: string[], folderId: string, vaultId?: string) => invoke<void>("bulk_move_entries", { ids, folderId, vaultId });

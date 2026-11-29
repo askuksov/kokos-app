@@ -102,6 +102,10 @@ fn only_known(header: &[String], known: &[&str]) -> bool {
 
 fn detect(header: &[String]) -> Result<(BrowserFormat, Columns)> {
     let col = |name: &str| header.iter().position(|h| h == name);
+    // A Bitwarden CSV has its own importer: name it instead of "unknown".
+    if col("login_uri").is_some() && col("login_password").is_some() {
+        return Err(VaultError::BrowserCsvBitwarden);
+    }
     let (Some(username), Some(password)) = (col("username"), col("password")) else {
         return Err(VaultError::BrowserCsvUnknownFormat);
     };
@@ -197,7 +201,7 @@ pub fn parse(bytes: &[u8]) -> Result<BrowserCsv> {
 /// origin, so `www.example.com` and `example.com` with the same credentials
 /// are one account — or the trimmed lowercased URL when it has no http(s)
 /// host (`android://...`). Hashed so the set never holds passwords in clear.
-fn dup_key(url: &str, username: &str, password: &str) -> [u8; 32] {
+pub(crate) fn dup_key(url: &str, username: &str, password: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     use crate::url_match::{etld_plus_one, host_of};
     let site = Zeroizing::new(match host_of(url) {
@@ -220,7 +224,7 @@ fn dup_key(url: &str, username: &str, password: &str) -> [u8; 32] {
 /// no password field keys on an empty password, which is what a passwordless
 /// CSV row (imported or not) produces. Extra combinations are harmless: the
 /// result is a set.
-fn existing_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
+pub(crate) fn existing_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT u.value, n.value, ef.value FROM entries e
          LEFT JOIN entry_fields ef ON ef.entry_id = e.id AND {pw}
@@ -395,6 +399,12 @@ mod tests {
                 "{header}"
             );
         }
+    }
+
+    #[test]
+    fn bitwarden_csv_is_rejected_with_its_own_token() {
+        let csv = b"folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n";
+        assert!(matches!(parse(csv), Err(VaultError::BrowserCsvBitwarden)));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod audit;
+pub mod bitwarden;
 pub mod browser_csv;
 pub mod changeset;
 pub mod crypto;
