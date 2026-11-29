@@ -237,23 +237,29 @@ pub async fn mcp_changeset_apply(
     selected: Vec<usize>,
 ) -> CmdResult<ApplyResultView> {
     super::expire(&app);
+    // Claimed under the changesets lock before the borrow: a second apply,
+    // a reject or an expiry of this id cannot run while this one writes.
     let (vault_id, unlock, ops, client_name) = {
-        let cs = state.mcp.changesets.lock().map_err(internal)?;
-        let c = cs.get(&id).ok_or_else(|| "not_found".to_string())?;
-        match c.status {
-            Status::Pending => {}
-            Status::Expired => return Err("expired".into()),
-            _ => return Err("not_pending".into()),
-        }
+        let mut cs = state.mcp.changesets.lock().map_err(internal)?;
+        let c = cs.claim_apply(&id)?;
         (c.vault_id.clone(), c.unlock, c.ops.clone(), c.client_name.clone())
     };
-    let (report, saved) = with_borrowed(&state, &vault_id, same_unlock(unlock), move |v| {
+    let written = with_borrowed(&state, &vault_id, same_unlock(unlock), move |v| {
         let r = kokos_core::changeset::apply(&v.conn, &ops, &selected, kokos_core::db::now_unix()).map_err(|e| e.to_string())?;
         let detail = format!("{client_name} applied={} skipped={}", r.applied.len(), r.skipped.len());
         let _ = v.audit("mcp_changeset_applied", Some(&detail));
         Ok(r)
     })
-    .await?;
+    .await;
+    let (report, saved) = match written {
+        Ok(w) => w,
+        Err(e) => {
+            // Nothing was applied: back to pending (an expiry it missed
+            // while claimed catches up on the next pass).
+            state.mcp.changesets.lock().map_err(internal)?.release(&id);
+            return Err(e);
+        }
+    };
     let view = ApplyResultView {
         status: if report.skipped.is_empty() { Status::Applied } else { Status::PartiallyApplied },
         applied: report.applied.len(),
@@ -271,11 +277,7 @@ pub async fn mcp_changeset_apply(
 pub fn mcp_changeset_reject(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let (vault_id, client_name) = {
         let mut cs = state.mcp.changesets.lock().map_err(internal)?;
-        let c = cs.get_mut(&id).ok_or_else(|| "not_found".to_string())?;
-        if c.status != Status::Pending {
-            return Err("not_pending".into());
-        }
-        c.status = Status::Rejected;
+        let c = cs.reject(&id)?;
         (c.vault_id.clone(), c.client_name.clone())
     };
     crate::nmh::handlers::audit_event_in(&app, &vault_id, "mcp_changeset_rejected", Some(&client_name));
@@ -285,24 +287,28 @@ pub fn mcp_changeset_reject(app: tauri::AppHandle, state: State<'_, AppState>, i
 #[tauri::command]
 pub async fn mcp_changeset_undo(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<ApplyResultView> {
     super::expire(&app);
+    // Claimed like an apply, so two undos of one set cannot interleave.
     let (vault_id, unlock, inverse, client_name) = {
-        let cs = state.mcp.changesets.lock().map_err(internal)?;
-        let c = cs.get(&id).ok_or_else(|| "not_found".to_string())?;
-        if !c.can_undo() {
-            return Err("cannot_undo".into());
-        }
+        let mut cs = state.mcp.changesets.lock().map_err(internal)?;
+        let c = cs.claim_undo(&id)?;
         (c.vault_id.clone(), c.unlock, c.report.as_ref().map(|r| r.inverse.clone()).unwrap_or_default(), c.client_name.clone())
     };
-    let (report, saved) = with_borrowed(&state, &vault_id, same_unlock(unlock), move |v| {
+    let written = with_borrowed(&state, &vault_id, same_unlock(unlock), move |v| {
         let r = kokos_core::changeset::undo(&v.conn, &inverse, kokos_core::db::now_unix()).map_err(|e| e.to_string())?;
         let detail = format!("{client_name} restored={} skipped={}", r.applied.len(), r.skipped.len());
         let _ = v.audit("mcp_changeset_undone", Some(&detail));
         Ok(r)
     })
-    .await?;
-    if let Some(c) = state.mcp.changesets.lock().map_err(internal)?.get_mut(&id) {
-        c.undone = true;
-    }
+    .await;
+    let (report, saved) = match written {
+        Ok(w) => w,
+        Err(e) => {
+            state.mcp.changesets.lock().map_err(internal)?.release(&id);
+            return Err(e);
+        }
+    };
+    // Recorded even when the save failed, as for an apply.
+    state.mcp.changesets.lock().map_err(internal)?.record_undo(&id);
     let _ = app.emit("vault-changed", serde_json::json!({ "vault_id": vault_id }));
     saved?;
     Ok(ApplyResultView {

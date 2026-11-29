@@ -54,11 +54,16 @@ pub struct Changeset {
     pub undone: bool,
     /// Submission order; `created_at` has one-second resolution.
     seq: u64,
+    /// Claimed by an apply or undo that is writing the vault right now. The
+    /// status clients and the UI see does not change; the store just leaves
+    /// the set alone (no second apply/undo, reject, expiry or trim) until
+    /// the write records its outcome or gives the claim back.
+    busy: bool,
 }
 
 impl Changeset {
     pub fn can_undo(&self) -> bool {
-        !self.undone && self.report.as_ref().is_some_and(|r| !r.inverse.is_empty())
+        !self.busy && !self.undone && self.report.as_ref().is_some_and(|r| !r.inverse.is_empty())
     }
 }
 
@@ -82,7 +87,7 @@ impl ChangesetStore {
     }
 
     pub fn pending_ids(&self) -> Vec<String> {
-        let mut v: Vec<&Changeset> = self.by_id.values().filter(|c| c.status == Status::Pending).collect();
+        let mut v: Vec<&Changeset> = self.by_id.values().filter(|c| c.status == Status::Pending && !c.busy).collect();
         v.sort_by_key(|c| c.seq);
         v.into_iter().map(|c| c.id.clone()).collect()
     }
@@ -134,6 +139,7 @@ impl ChangesetStore {
                 created_at: now,
                 undone: false,
                 seq,
+                busy: false,
             },
         );
         Ok(id)
@@ -162,7 +168,8 @@ impl ChangesetStore {
     /// now. Pending sets become `Expired`; applied ones lose their undo data.
     pub fn expire_stale(&mut self, current: impl Fn(&str) -> Option<Unlock>) {
         for c in self.by_id.values_mut() {
-            if current(&c.vault_id) == Some(c.unlock) {
+            // A claimed set is settled by its own write; the next pass sees it.
+            if c.busy || current(&c.vault_id) == Some(c.unlock) {
                 continue;
             }
             match c.status {
@@ -180,19 +187,70 @@ impl ChangesetStore {
     /// The user revoked AI access to a vault: its pending set is dropped.
     pub fn expire_vault(&mut self, vault_id: &str) {
         for c in self.by_id.values_mut() {
-            if c.vault_id == vault_id && c.status == Status::Pending {
+            if c.vault_id == vault_id && c.status == Status::Pending && !c.busy {
                 c.status = Status::Expired;
             }
         }
     }
 
-    /// Records an apply and trims the vault's history to `HISTORY_PER_VAULT`.
+    /// Claims a pending set for one apply; the error is the command's error
+    /// token. Settled by `record_apply`, or `release` when nothing was written.
+    pub fn claim_apply(&mut self, id: &str) -> Result<&Changeset, &'static str> {
+        let c = self.by_id.get_mut(id).ok_or("not_found")?;
+        match c.status {
+            Status::Pending if !c.busy => {}
+            Status::Expired => return Err("expired"),
+            _ => return Err("not_pending"),
+        }
+        c.busy = true;
+        Ok(c)
+    }
+
+    /// Claims an applied set for one undo. Settled by `record_undo`, or
+    /// `release` when nothing was written.
+    pub fn claim_undo(&mut self, id: &str) -> Result<&Changeset, &'static str> {
+        let c = self.by_id.get_mut(id).ok_or("not_found")?;
+        if !c.can_undo() {
+            return Err("cannot_undo");
+        }
+        c.busy = true;
+        Ok(c)
+    }
+
+    /// Gives a claim back after a write that did not happen.
+    pub fn release(&mut self, id: &str) {
+        if let Some(c) = self.by_id.get_mut(id) {
+            c.busy = false;
+        }
+    }
+
+    pub fn record_undo(&mut self, id: &str) {
+        if let Some(c) = self.by_id.get_mut(id) {
+            c.undone = true;
+            c.busy = false;
+        }
+    }
+
+    /// Rejects a pending set that no apply has claimed.
+    pub fn reject(&mut self, id: &str) -> Result<&Changeset, &'static str> {
+        let c = self.by_id.get_mut(id).ok_or("not_found")?;
+        if c.status != Status::Pending || c.busy {
+            return Err("not_pending");
+        }
+        c.status = Status::Rejected;
+        Ok(c)
+    }
+
+    /// Records an apply and trims the vault's history to `HISTORY_PER_VAULT`
+    /// (a set an undo has claimed is kept).
     pub fn record_apply(&mut self, id: &str, report: ApplyReport) {
         let Some(c) = self.by_id.get_mut(id) else { return };
         c.status = if report.skipped.is_empty() { Status::Applied } else { Status::PartiallyApplied };
         c.report = Some(report);
+        c.busy = false;
         let vault = c.vault_id.clone();
-        let old: Vec<String> = self.history(&vault).iter().skip(HISTORY_PER_VAULT).map(|c| c.id.clone()).collect();
+        let old: Vec<String> =
+            self.history(&vault).iter().skip(HISTORY_PER_VAULT).filter(|c| !c.busy).map(|c| c.id.clone()).collect();
         for id in old {
             self.by_id.remove(&id);
         }
@@ -441,6 +499,50 @@ mod tests {
         let done = st.by_id.values().filter(|c| matches!(c.status, Status::Rejected | Status::Expired)).count();
         assert!(done < TERMINAL_PER_VAULT, "{done} terminal sets kept");
         assert!(st.get(&last).is_some(), "the newest terminal set is kept");
+    }
+
+    #[test]
+    fn claimed_apply_blocks_second_apply_reject_and_expiry() {
+        let (c, mut cl, e) = setup();
+        let mut st = ChangesetStore::default();
+        propose(&mut cl, A, "v1", &c, &rename(&e, "x")).unwrap();
+        let id = submit(&mut st, &mut cl, A, "v1", "s", U, 1).unwrap();
+        assert!(st.claim_apply(&id).is_ok());
+        assert_eq!(st.claim_apply(&id).err(), Some("not_pending"), "a second apply is refused");
+        assert_eq!(st.reject(&id).err(), Some("not_pending"));
+        assert!(st.pending_ids().is_empty(), "a claimed set is not offered for review");
+        st.expire_stale(|_| None);
+        st.expire_vault("v1");
+        assert_eq!(st.get(&id).unwrap().status, Status::Pending, "expiry leaves a claimed set alone");
+        assert_eq!(status(&st, A, &id).unwrap()["status"], "pending");
+        // The write failed before touching the vault: the claim goes back.
+        st.release(&id);
+        assert_eq!(st.pending_ids(), vec![id.clone()]);
+        st.expire_stale(|_| None);
+        assert_eq!(st.get(&id).unwrap().status, Status::Expired);
+        assert_eq!(st.claim_apply(&id).err(), Some("expired"));
+        assert_eq!(st.claim_apply("nope").err(), Some("not_found"));
+    }
+
+    #[test]
+    fn claimed_apply_settles_on_record_and_undo_claims_once() {
+        let (c, mut cl, e) = setup();
+        let mut st = ChangesetStore::default();
+        propose(&mut cl, A, "v1", &c, &rename(&e, "x")).unwrap();
+        let id = submit(&mut st, &mut cl, A, "v1", "s", U, 1).unwrap();
+        let ops = st.claim_apply(&id).unwrap().ops.clone();
+        st.record_apply(&id, changeset::apply(&c, &ops, &[0], db::now_unix()).unwrap());
+        assert_eq!(st.get(&id).unwrap().status, Status::Applied);
+        assert_eq!(st.claim_apply(&id).err(), Some("not_pending"));
+        assert!(st.claim_undo(&id).is_ok());
+        assert_eq!(st.claim_undo(&id).err(), Some("cannot_undo"), "a second undo is refused");
+        st.expire_stale(|_| None);
+        st.release(&id);
+        assert!(st.get(&id).unwrap().can_undo(), "expiry skipped the claimed set; undo data kept");
+        assert!(st.claim_undo(&id).is_ok());
+        st.record_undo(&id);
+        assert!(st.get(&id).unwrap().undone);
+        assert_eq!(st.claim_undo(&id).err(), Some("cannot_undo"));
     }
 
     #[test]
