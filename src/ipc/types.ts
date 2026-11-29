@@ -288,6 +288,15 @@ export interface BrowserImportReport {
   skipped_empty: number;
 }
 
+export interface BitwardenImportReport {
+  format: "json" | "csv";
+  entries: number;
+  skipped_duplicates: number;
+  skipped_empty: number;
+  skipped_unsupported: number;
+  folders_new: number;
+}
+
 export interface ImportReport {
   entries: number;
   folders_new: number;
