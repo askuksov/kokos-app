@@ -899,6 +899,8 @@ mod tests {
     use crate::ipc_listener::peer_uid;
     #[allow(unused_imports)]
     use crate::ipc_listener::mint_token;
+    #[cfg(windows)]
+    use crate::ipc_listener::{peer_is_identifiable, CONN_TIMEOUT};
 
 
     #[test]

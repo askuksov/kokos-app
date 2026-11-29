@@ -8,10 +8,12 @@
 # Steps:
 #   1. npm install (frontend dependencies)
 #   2. fetch-onnxruntime.ps1 (the staged DLL the bundle ships; skipped when present)
-#   3. cargo build --release -p kokos -p kokos-nmh -p kokos-mcp, then stage the sidecars as
-#      src-tauri/binaries/kokos-nmh-<triple>.exe (required by `externalBin`;
-#      the staged copies are gitignored build artifacts)
-#   4. npm run tauri build -- --bundles nsis (unless -SkipInstaller)
+#   3. cargo build --release -p kokos-nmh -p kokos-mcp, then stage the sidecars as
+#      src-tauri/binaries/kokos-{nmh,mcp}-<triple>.exe (required by `externalBin`,
+#      which the app's build script checks, so they must exist before `kokos`
+#      compiles; the staged copies are gitignored build artifacts)
+#   4. npm run tauri build -- --bundles nsis, or with -SkipInstaller just
+#      cargo build --release -p kokos
 #
 # The installer lands at target/release/bundle/nsis/Kokos_<version>_x64-setup.exe.
 param([switch]$SkipInstaller)
@@ -30,17 +32,20 @@ if (-not (Test-Path $dll)) {
   Write-Host "onnxruntime.dll already staged, skipping fetch."
 }
 
-cargo build --release -p kokos -p kokos-nmh -p kokos-mcp
-if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+cargo build --release -p kokos-nmh -p kokos-mcp
+if ($LASTEXITCODE -ne 0) { throw "cargo build of the sidecars failed" }
 
 $triple = (rustc -vV | Select-String '^host:').ToString().Split(' ')[1]
 Copy-Item (Join-Path $repoRoot 'target/release/kokos-nmh.exe') `
   (Join-Path $repoRoot "src-tauri/binaries/kokos-nmh-$triple.exe") -Force
 Copy-Item (Join-Path $repoRoot 'target/release/kokos-mcp.exe') `
   (Join-Path $repoRoot "src-tauri/binaries/kokos-mcp-$triple.exe") -Force
-Write-Host "Staged sidecar for $triple."
+Write-Host "Staged sidecars for $triple."
 
-if (-not $SkipInstaller) {
+if ($SkipInstaller) {
+  cargo build --release -p kokos
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+} else {
   npm.cmd run tauri build -- --bundles nsis
   if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
   Get-ChildItem (Join-Path $repoRoot 'target/release/bundle/nsis/*-setup.exe')

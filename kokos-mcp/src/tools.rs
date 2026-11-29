@@ -75,7 +75,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "list_entries",
-        description: "List entries, paged (limit up to 200; pass next_cursor back as cursor). Filter by folder_id, tag_id, or unfiled=true for entries not in any folder. Entries carry titles, URLs without query strings, pseudonymized logins, tags and field names -- never secrets.",
+        description: "List entries, paged (limit up to 200; pass next_cursor back as cursor). Filter by folder_id, tag_id, or unfiled=true for entries not in any folder. Entries carry titles, website hosts (no paths), pseudonymized logins, tags and field names -- never secrets.",
         input_schema: || json!({
             "type": "object",
             "properties": {
