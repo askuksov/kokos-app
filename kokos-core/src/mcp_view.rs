@@ -204,6 +204,8 @@ fn cap(v: String, truncated: &mut bool) -> String {
 }
 
 const TPL_USERNAME: &str = "tpl_username";
+/// Default Wi-Fi fields (see `entries::default_fields`) sent without sharing.
+const WIFI_PUBLIC_FIELDS: [&str; 2] = ["Network name (SSID)", "Security"];
 const TPL_URL: &str = "tpl_url";
 
 /// Whether a field's value may leave the app at all (before any transform).
@@ -218,8 +220,9 @@ pub fn allowed_value(entry_type: &str, f: &Field, share_notes: bool) -> bool {
     if tpl == Some(TPL_USERNAME) || tpl == Some(TPL_URL) {
         return true;
     }
-    // Wi-Fi's SSID / security mode are what the entry IS; needed to sort it.
-    if entry_type == "wifi" {
+    // Wi-Fi's SSID and security mode are what the entry IS; needed to sort
+    // it. Any other Wi-Fi field (router admin, notes) follows the switch.
+    if entry_type == "wifi" && f.template_id.is_none() && WIFI_PUBLIC_FIELDS.contains(&f.name.as_str()) {
         return true;
     }
     share_notes
@@ -250,13 +253,15 @@ pub fn field_value(entry_type: &str, f: &Field, flags: VaultFlags, p: &Pseudonym
 
 pub fn to_mcp_entry(e: &Entry, has_attachments: bool, flags: VaultFlags, p: &Pseudonymizer) -> McpEntry {
     let et = e.entry_type.as_str();
+    // The entry's username field first, else an email field -- both through
+    // the same filter as every other value (a custom email field therefore
+    // counts only when sharing is on).
     let login = e
         .fields
         .iter()
-        .find(|f| f.template_id.as_deref() == Some(TPL_USERNAME) || f.field_type == "email")
-        .filter(|f| !f.is_protected && et != "card")
-        .and_then(|f| f.value.as_deref().map(str::trim).filter(|v| !v.is_empty()))
-        .map(|v| if flags.share_logins { v.to_string() } else { p.account(v) });
+        .filter(|f| f.template_id.as_deref() == Some(TPL_USERNAME))
+        .chain(e.fields.iter().filter(|f| f.field_type == "email"))
+        .find_map(|f| field_value(et, f, flags, p));
     let urls = e
         .fields
         .iter()
@@ -264,7 +269,9 @@ pub fn to_mcp_entry(e: &Entry, has_attachments: bool, flags: VaultFlags, p: &Pse
         .filter_map(|f| field_value(et, f, flags, p))
         .collect();
     let mut truncated = false;
-    let notes = if flags.share_notes { e.notes.clone().filter(|n| !n.trim().is_empty()) } else { None }
+    // Card entries send no free text at all: a PIN in a card's notes is
+    // card data, whatever the sharing switch says.
+    let notes = if flags.share_notes && et != "card" { e.notes.clone().filter(|n| !n.trim().is_empty()) } else { None }
         .map(|n| cap(n, &mut truncated));
     let fields = e
         .fields
@@ -341,7 +348,7 @@ pub fn search(conn: &Connection, query: &str, flags: VaultFlags) -> Result<Vec<S
                 }
             }
         }
-        if flags.share_notes {
+        if flags.share_notes && et != "card" {
             if let Some(n) = &e.notes {
                 hay.push(n.to_lowercase());
             }
@@ -375,16 +382,19 @@ pub fn find_duplicates(conn: &Connection) -> Result<Vec<DuplicateGroup>> {
         if e.entry_type != "login" {
             continue;
         }
+        // Only the entry's own website and username, unprotected, exactly as
+        // `to_mcp_entry` would expose them: the returned host must never come
+        // from a field the AI is not allowed to see.
         let host = e
             .fields
             .iter()
-            .filter(|f| f.field_type == "url" || f.template_id.as_deref() == Some(TPL_URL))
-            .find_map(|f| f.value.as_deref().and_then(host_of));
+            .filter(|f| f.template_id.as_deref() == Some(TPL_URL) && !f.is_protected)
+            .find_map(|f| f.value.as_deref().map(strip_url).as_deref().and_then(host_of));
         let Some(host) = host else { continue };
         let login = e
             .fields
             .iter()
-            .find(|f| f.template_id.as_deref() == Some(TPL_USERNAME) || f.field_type == "email")
+            .find(|f| f.template_id.as_deref() == Some(TPL_USERNAME) && !f.is_protected)
             .and_then(|f| f.value.as_deref())
             .map(normalize)
             .unwrap_or_default();
@@ -585,13 +595,73 @@ mod tests {
         let json = serde_json::to_string(&dto).unwrap();
         assert!(!json.contains("pw-zoho-77"), "{json}");
         assert!(!json.contains("acct-"), "{json}");
-        let m = to_mcp_entry(&mail, false, show, &key(1));
-        assert_eq!(m.login.as_deref(), Some("Hello@MarkFlow.fyi"));
+        // A custom email field needs the notes switch too.
+        assert_eq!(to_mcp_entry(&mail, false, show, &key(1)).login, None);
+        let show_all = VaultFlags { enabled: true, share_notes: true, share_logins: true };
+        assert_eq!(to_mcp_entry(&mail, false, show_all, &key(1)).login.as_deref(), Some("Hello@MarkFlow.fyi"));
         // Off: still pseudonyms.
         assert!(to_mcp_entry(&e, false, NO_SHARE, &key(1)).login.unwrap().starts_with("acct-"));
         // Searchable by login only when shown.
         assert!(search(&conn, "askuksov", NO_SHARE).unwrap().is_empty());
         assert_eq!(search(&conn, "askuksov", show).unwrap(), vec![e.id.clone()]);
+    }
+
+    #[test]
+    fn card_notes_never_sent_even_when_shared() {
+        let conn = db::create_fresh().unwrap();
+        let e = mk(&conn, "card", "Visa", Some("PIN 4821"), vec![]);
+        assert_eq!(to_mcp_entry(&e, false, SHARE, &key(1)).notes, None);
+        assert!(search(&conn, "4821", SHARE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wifi_custom_fields_follow_the_share_switch() {
+        let conn = db::create_fresh().unwrap();
+        let e = mk(
+            &conn,
+            "wifi",
+            "Home",
+            None,
+            vec![
+                nf(None, "Network name (SSID)", "MyHomeNet", false, "text"),
+                nf(None, "Security", "WPA2", false, "text"),
+                nf(None, "Router admin", "admin:hunter22", false, "text"),
+            ],
+        );
+        let off = serde_json::to_string(&to_mcp_entry(&e, false, NO_SHARE, &key(1))).unwrap();
+        assert!(off.contains("MyHomeNet") && off.contains("WPA2"), "{off}");
+        assert!(!off.contains("hunter22"), "{off}");
+        let on = serde_json::to_string(&to_mcp_entry(&e, false, SHARE, &key(1))).unwrap();
+        assert!(on.contains("hunter22"), "{on}");
+    }
+
+    #[test]
+    fn custom_email_field_is_not_a_login_unless_shared() {
+        let conn = db::create_fresh().unwrap();
+        let e = mk(&conn, "secure_note", "Recovery", None, vec![nf(None, "Backup email", "me@private.example", false, "email")]);
+        assert_eq!(to_mcp_entry(&e, false, NO_SHARE, &key(1)).login, None);
+        assert!(to_mcp_entry(&e, false, SHARE, &key(1)).login.is_some());
+    }
+
+    #[test]
+    fn duplicates_use_only_the_entry_url_and_login() {
+        let conn = db::create_fresh().unwrap();
+        for t in ["A", "B"] {
+            mk(
+                &conn,
+                "login",
+                t,
+                None,
+                vec![
+                    nf(Some("tpl_username"), "Username", "u", true, "text"),
+                    nf(None, "Webhook", "https://hooks.private.example/x", false, "url"),
+                    nf(Some("tpl_url"), "URL", "https://secret-host.example", true, "url"),
+                ],
+            );
+        }
+        let json = serde_json::to_string(&find_duplicates(&conn).unwrap()).unwrap();
+        assert!(!json.contains("hooks.private.example"), "{json}");
+        assert!(!json.contains("secret-host.example"), "{json}");
     }
 
     #[test]
