@@ -92,12 +92,15 @@ impl OpenVault {
     /// Runs `f`, which may write inside a transaction it rolls back (a dry
     /// run), without making the vault look edited: SQLite's
     /// `total_changes()` also counts rolled-back rows, so the delta is
-    /// discounted the same way `audit` discounts its own rows.
+    /// discounted the same way `audit` discounts its own rows. The whole
+    /// delta is discounted exactly once: whatever a nested `dry_run` or
+    /// `audit` inside `f` already discounted is replaced, not added again.
     pub fn dry_run<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let before = self.conn.total_changes();
+        let discounted = self.audit_changes.get();
         let out = f(&self.conn);
         let delta = self.conn.total_changes().wrapping_sub(before);
-        self.audit_changes.set(self.audit_changes.get().wrapping_add(delta));
+        self.audit_changes.set(discounted.wrapping_add(delta));
         out
     }
 
@@ -440,6 +443,23 @@ mod tests {
             original_hash,
             "a same-session retry must not overwrite the pre-migration .bak"
         );
+    }
+
+    #[test]
+    fn nested_dry_run_discounts_rolled_back_rows_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        save(&mut v).unwrap();
+        let rolled_back_write = |c: &Connection| {
+            let tx = c.unchecked_transaction().unwrap();
+            crate::db::set_meta(&tx, "dry_run_probe", "x").unwrap();
+            tx.rollback().unwrap();
+        };
+        v.dry_run(|_| v.dry_run(rolled_back_write));
+        assert!(!v.has_unsaved_changes(), "a nested dry run must not look like an edit");
+        crate::db::set_meta(&v.conn, "real_edit", "1").unwrap();
+        assert!(v.has_unsaved_changes(), "a real one-row edit afterwards must still count");
     }
 
     #[test]
