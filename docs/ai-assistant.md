@@ -10,18 +10,22 @@ over stdio, for example Claude Desktop, Claude Code or Cursor.
 The AI sees:
 
 - entry titles and types, folders and tags;
-- website addresses without the part after `?` or `#`;
+- the host of each website address only (for example `example.com`), never the
+  path, query or fragment;
 - logins and emails replaced by pseudonyms such as `acct-1a2b3c4d5e@gmail.com`.
-  The same login always gets the same pseudonym, so the AI can still spot
-  duplicates. A plain username (no `@`) tells the AI nothing about whose
+  Within one session the same login gets the same pseudonym, so the AI can
+  still spot duplicates; the pseudonyms change when the AI app restarts its
+  helper. A plain username (no `@`) tells the AI nothing about whose
   account it is; turn on "Show logins as they are" for the vault if you want
   the AI to tell your personal and work accounts apart;
 - field names (so it can tell that an entry has a one-time code);
 - notes and the values of your own non-secret fields, **only** if you turn on
-  "Share notes and custom fields" for that vault.
+  "Share notes and custom fields" for that vault. Kokos cannot tell whether a
+  note contains a password or a recovery code, so such text is sent too.
 
 The AI never sees passwords, one-time codes, protected fields, card data,
-attachments, field history or anything in the Trash.
+attachments, field history or anything in the Trash. The filter covers
+protected and secret fields; it does not scan the text of shared notes.
 
 Whatever the AI sees is sent to the company that runs it. Keep sharing notes
 off unless you need it.
