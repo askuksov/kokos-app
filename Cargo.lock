@@ -2742,6 +2742,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-local-authentication",
  "open",
+ "rand 0.8.7",
  "reqwest 0.12.28",
  "rfd",
  "rusqlite",
@@ -2804,6 +2805,15 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "kokos-mcp"
+version = "0.2.0"
+dependencies = [
+ "kokos-nmh",
+ "rand 0.8.7",
+ "serde_json",
 ]
 
 [[package]]

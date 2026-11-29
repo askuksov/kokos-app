@@ -8,6 +8,7 @@ pub mod idle;
 pub mod protocol;
 pub mod origin;
 pub mod transport;
+pub mod mcp_wire;
 
 /// Host build version, reported in `ping` when the app is unreachable.
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");

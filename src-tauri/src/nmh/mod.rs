@@ -39,12 +39,6 @@ use kokos_nmh::protocol::parse_request;
 #[cfg(any(unix, windows))]
 use std::io::{Read, Write};
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
 
 pub mod handlers;
 pub mod grants;
@@ -55,17 +49,10 @@ pub mod unlock;
 /// Native-messaging listener state, held on `AppState.nmh`.
 #[derive(Default)]
 pub struct NmhState {
-    /// User setting mirror: whether the listener should be (or is) running.
-    pub enabled: Mutex<bool>,
-    /// Whether the accept loop is currently up.
-    pub running: Mutex<bool>,
-    /// Bumped by every `start()` call, which captures the new value before
-    /// spawning its accept-loop thread. That thread only clears `running` on
-    /// exit if this counter still equals the value it captured — otherwise a
-    /// stale loop from an earlier
-    /// stop()->start() cycle, exiting late, could clobber a newer listener's
-    /// `running = true` with a stale `false`.
-    pub generation: Mutex<u64>,
+    /// Listener lifecycle (enabled / running / generation / token, and the
+    /// Windows pipe slot), shared with every local channel -- see
+    /// `crate::ipc_listener::ListenerCore`.
+    pub core: crate::ipc_listener::ListenerCore,
     /// Last refused origin + when, so a host that reconnects per request does
     /// not write one `extension_denied` audit row per request (see
     /// `should_audit_denial`). Not security state — purely log hygiene.
@@ -97,55 +84,6 @@ pub struct NmhState {
     /// The open extension unlock request (`request_unlock`), if any;
     /// `nmh_unlock_reply` answers it.
     pub unlock: unlock::UnlockGate,
-    /// Current handshake token (Layer B), minted on each `start()`
-    /// and mirrored to the `nmh.token` file the host reads — `0600` on unix,
-    /// and on Windows protected only by the profile ACL it inherits (a real
-    /// downgrade, argued in the Windows `start`'s doc comment). `None` when
-    /// the listener is down. Compared against `Hello.token` at the handshake
-    /// via `token_matches`; rotated every start, cleared by `stop()`.
-    pub token: Mutex<Option<String>>,
-    /// The live Windows listener, shared between `start`'s accept thread and
-    /// `stop()`. `None` while the listener is down.
-    ///
-    /// Windows-only, and deliberately WITHOUT a unix twin -- this is not a
-    /// cfg-pairing omission. On unix `stop()` wakes a thread parked in
-    /// `accept()` by dialing the socket PATH (`UnixStream::connect`), and a
-    /// path is a global name it can rederive from `transport::socket_dir()`
-    /// without holding anything. A named pipe's shutdown signal is an event
-    /// OWNED BY the `PipeListener` object (`PipeListener::shutdown`), so
-    /// `stop()` can only reach it through a live reference -- hence a slot,
-    /// and hence an `Arc`: the accept thread and `stop()` genuinely co-own it,
-    /// and `shutdown()` is explicitly documented as safe to call from another
-    /// thread while the owner is parked in the kernel.
-    ///
-    /// Generation discipline (same rule as `running`, see `generation`): the
-    /// slot is written ONLY by `start`, after its bind succeeded and after
-    /// `publish_start_state` bumped the counter, and cleared ONLY by `stop()`
-    /// -- never by an accept loop on its own exit. A stale loop exiting late
-    /// must not be able to drop a NEWER listener out of this slot, which is
-    /// exactly what "the exiting thread clears it" would do.
-    ///
-    /// Clearing the slot also matters for more than tidiness: the listener's
-    /// idle pipe instance is closed when the last `Arc` drops, and while ANY
-    /// instance of the name survives, `FILE_FLAG_FIRST_PIPE_INSTANCE` makes a
-    /// fresh `bind()` fail with `AddrInUse` (see `create_instance`'s doc
-    /// comment in `kokos-nmh`). Holding a dead listener here would therefore
-    /// break the next `start()`, not merely leak.
-    #[cfg(windows)]
-    pub listener: Mutex<Option<std::sync::Arc<kokos_nmh::transport::PipeListener>>>,
-}
-
-/// True when the accept loop that captured `my_generation` at start-up
-/// should still clear `running` on its own exit — i.e. no later `start()`
-/// call has bumped `NmhState.generation` since. Kept as a pure function,
-/// separate from the mutex plumbing around it, so the comparison itself is
-/// directly testable without a real listener thread. Only ever called from `clear_running_if_current` — the tail every
-/// platform's accept loop ends with — plus this file's own tests, so it is
-/// cfg-gated the same way `is_hello_frame` and `truncate_id` further down this
-/// file are.
-#[cfg(any(unix, windows, test))]
-fn is_current_generation(current: u64, my_generation: u64) -> bool {
-    current == my_generation
 }
 
 /// Reduces a stored Chrome whitelist entry or an incoming origin to a
@@ -267,149 +205,6 @@ pub fn is_allowed_origin(
     firefox_ids: &[String],
 ) -> bool {
     canonical_origin(browser, origin, chrome_ids, firefox_ids).is_some()
-}
-
-/// True when the socket peer's effective uid is our own (Layer A).
-/// Fail-closed: `None` — meaning the `getpeereid` syscall itself failed — is
-/// NOT self. The `0600` socket already blocks OTHER users from connecting at
-/// all; this additionally rejects a same-path peer whose euid differs from
-/// ours, the only realistic instance of which is a `root` process that bypassed
-/// the file permissions. Such a process already owns the machine, so this is
-/// defense-in-depth, not a gap-closer (docs/THREAT-MODEL.md). Kept as a pure
-/// function, separate from the `getpeereid` syscall wrapper, so the decision is
-/// directly testable without a real socket. Gated `any(unix, test)` — its only
-/// non-test caller is `serve` (`#[cfg(unix)]`), same as `is_hello_frame` below.
-#[cfg(any(unix, test))]
-fn peer_is_self(peer: Option<u32>, me: u32) -> bool {
-    peer == Some(me)
-}
-
-/// True when the token a peer presented in `Hello` matches the app's current
-/// handshake token (Layer B). Fail-closed on BOTH sides: an empty
-/// presented token, or a `None`/empty current token (the listener minted
-/// none), never matches — a missing token must never authenticate. Plain byte
-/// comparison is deliberate, NOT an oversight: the token file is `0600`, so a
-/// same-user attacker can read the token outright, making a timing side channel
-/// across this compare moot — a constant-time compare would defend nothing here
-/// (docs/THREAT-MODEL.md).
-///
-/// Pure, and — unlike `peer_is_self` above, which decides a unix syscall's
-/// answer and stays unix-gated — gated for BOTH real transports: Layer B is
-/// platform-independent, and `serve_session` runs this identical check on the
-/// unix socket and on the Windows named pipe. The Windows token file is NOT
-/// `0600` (Windows has no such mode; see `start`'s Windows arm for what it is
-/// instead), which changes who can read the token, not what this comparison
-/// does with it.
-#[cfg(any(unix, windows, test))]
-fn token_matches(presented: &str, current: Option<&str>) -> bool {
-    match current {
-        Some(cur) if !cur.is_empty() => presented == cur,
-        _ => false,
-    }
-}
-
-/// Peer-credential wrapper (Layer A): the effective uid of the
-/// process on the other end of `fd`, or `None` if the syscall fails. Kept
-/// apart from the pure `peer_is_self` decision above so that decision is
-/// testable without a real socket; this wrapper itself is exercised by a
-/// `UnixStream::pair()` test below. `#[cfg(unix)]` — the whole native-messaging
-/// listener is unix-only, and its only caller (`serve`) is too.
-///
-/// The syscall differs per platform and there is no portable spelling:
-/// `getpeereid(3)` is a BSD/macOS interface absent from glibc, while Linux
-/// exposes the same information through the `SO_PEERCRED` socket option. Both
-/// arms return the peer's *effective* uid, which is all `peer_is_self` needs,
-/// so the split stops at this function.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<u32> {
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: `fd` is a live, connected Unix-domain socket fd owned by the
-    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    if rc == 0 {
-        Some(uid as u32)
-    } else {
-        None
-    }
-}
-
-/// Linux/Android counterpart of the wrapper above — see its docs. `SO_PEERCRED`
-/// fills a `struct ucred` (pid/uid/gid) captured at `connect(2)` time; only the
-/// uid is used here.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `fd` is a live, connected Unix-domain socket fd owned by the
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut libc::ucred as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc == 0 {
-        Some(cred.uid as u32)
-    } else {
-        None
-    }
-}
-
-/// Windows counterpart of the `peer_uid` + `peer_is_self` pair above
-/// (Layer A) — and the honest version of it, which is smaller than
-/// the unix one. Read this together with the residual it documents.
-///
-/// **What actually holds the line on Windows is the pipe's DACL, not this
-/// function.** `PipeListener::bind` creates every instance with a protected,
-/// single-ACE descriptor — `D:P(A;;GA;;;<our SID>)`, no SYSTEM, no
-/// Administrators, no Everyone — plus `PIPE_REJECT_REMOTE_CLIENTS`, and it
-/// fails rather than falling back to a weaker one (see
-/// `user_only_security_descriptor` in `kokos-nmh`). That is the structural
-/// equivalent of the `0600` socket, and it is enforced by the kernel on every
-/// `CreateFileW`, before a single byte of ours runs. `FILE_FLAG_FIRST_PIPE_INSTANCE`
-/// covers the other half a file path gets for free: nobody can pre-create the
-/// name and collect our handshakes, because an occupied name is refused
-/// outright instead of silently joined.
-///
-/// **What this function adds** is the fail-closed shape the unix gate has:
-/// there, a failed `getpeereid` is NOT self (`peer_is_self(None, _) == false`)
-/// — "could not identify the peer" must never read as "peer is fine".
-/// `GetNamedPipeClientProcessId` is the one peer question answerable here
-/// without new FFI, and it is answerable ONLY on a genuine server end of a
-/// connected pipe, so a stream that cannot name its client is not one we
-/// accepted from our own listener in a healthy state. Refuse it, exactly as
-/// the unix side refuses a `None` uid.
-///
-/// **What it deliberately does NOT do**, so nobody mistakes it for more than
-/// it is: it does not compare the client's user. The unix euid check exists to
-/// catch a peer that bypassed the file mode — realistically `root`. The
-/// Windows twin of that peer is a SYSTEM/administrator process that opened the
-/// pipe by impersonating us or by rewriting its DACL, and catching it needs
-/// the client's TOKEN, not its PID: `OpenProcess` + `OpenProcessToken` +
-/// `GetTokenInformation(TokenUser)`, or better `ImpersonateNamedPipeClient` on
-/// the thread token (a PID is reusable and names a process, not a user — the
-/// caveat `client_process_id`'s own doc comment states). Every one of those
-/// entry points lives behind `windows-sys` features (`Win32_System_Threading`,
-/// `Win32_Security`) that THIS crate does not declare; `kokos-nmh` does, which
-/// is also where the pipe's FFI discipline already lives. So the check belongs
-/// in `transport::named_pipe` as a `client_is_same_user()` next to
-/// `client_process_id`, not smuggled in here on features that only resolve
-/// through cross-crate unification.
-///
-/// The residual is therefore: on Windows an already-elevated process can reach
-/// this listener where on unix `root` would be caught by Layer A. Both start
-/// from "the attacker already owns the machine" (docs/THREAT-MODEL.md), and on
-/// both platforms Layer B still applies — but this is one notch weaker than
-/// unix, not equal to it, and it is written down here rather than papered over.
-#[cfg(windows)]
-fn peer_is_identifiable(stream: &kokos_nmh::transport::Conn) -> bool {
-    stream.client_process_id().is_ok()
 }
 
 /// True when `bytes` parses as a `HelloFrame`. Used to reject a stray hello
@@ -903,35 +698,44 @@ pub fn dispatch(
         ),
     }
 }
+/// The browser-extension channel on the shared local listener.
+pub struct Nmh;
 
-/// Longer than the host's own 90 s confirm-wait timeout
-/// (`transport::timeout_for`), so the app never times out a request the host
-/// is still legitimately waiting on a human to answer. Applies to both
-/// directions: a read timeout alone still lets a wedged peer block a write
-/// forever.
-///
-/// Both transports honour it for real: `UnixStream` maps it onto
-/// `SO_RCVTIMEO`/`SO_SNDTIMEO`, and `PipeStream` onto overlapped I/O with a
-/// `WaitForSingleObject` deadline plus a `CancelIo`-and-reap — a named pipe
-/// has no socket timeout option at all, which is precisely why that module is
-/// written the way it is (see `kokos-nmh`'s `named_pipe` module doc).
-#[cfg(any(unix, windows))]
-const CONN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+impl crate::ipc_listener::Channel for Nmh {
+    const ENDPOINT: kokos_nmh::transport::Endpoint = kokos_nmh::transport::NMH;
 
-/// Mints this listener generation's Layer B handshake token: two
-/// v4 UUIDs, ~244 bits from the OS CSPRNG, reusing the `uuid` dep the app
-/// already carries rather than introducing a second RNG. Shared by both
-/// transports so the token's entropy and shape can never drift between
-/// platforms — only WHERE the file lands, and what protects it there, is
-/// platform business (see each `start` arm).
-#[cfg(any(unix, windows))]
-fn mint_token() -> String {
-    format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    )
+    fn core(app: &tauri::AppHandle) -> &crate::ipc_listener::ListenerCore {
+        &app.state::<crate::state::AppState>().inner().nmh.core
+    }
+
+    fn peer_denied(app: &tauri::AppHandle, detail: &str) {
+        audit_denial(app, "peercred", detail);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
+        serve_session(app, stream);
+    }
 }
+
+/// Binds the native-messaging socket (or pipe) and starts accepting; see
+/// `crate::ipc_listener::start`.
+pub fn start(app: tauri::AppHandle) {
+    crate::ipc_listener::start::<Nmh>(app);
+}
+
+/// Stops the native-messaging listener; see `crate::ipc_listener::stop`.
+pub fn stop(app: &tauri::AppHandle) {
+    crate::ipc_listener::stop::<Nmh>(app);
+}
+
+#[cfg(any(unix, windows, test))]
+#[allow(unused_imports)]
+use crate::ipc_listener::{is_current_generation, token_matches};
+#[cfg(any(unix, test))]
+#[allow(unused_imports)]
+use crate::ipc_listener::peer_is_self;
+
 
 /// Reads the `enabled` mirror, fail-closed: a poisoned mutex is "can't
 /// decide", and the only safe answer to that is "not enabled" — never keep
@@ -942,432 +746,7 @@ fn mint_token() -> String {
 /// way; inlined copies are how one of them eventually stops.
 #[cfg(any(unix, windows))]
 fn nmh_enabled(app: &tauri::AppHandle) -> bool {
-    match app.state::<crate::state::AppState>().nmh.enabled.lock() {
-        Ok(e) => *e,
-        Err(_) => false,
-    }
-}
-
-/// Publishes a freshly bound listener's state and returns the generation its
-/// accept thread must capture — or `None`, meaning "do not start at all".
-///
-/// The ORDER is load-bearing, identical on every transport, and is the reason
-/// this is one function rather than one copy per platform:
-///
-/// 1. `generation` is bumped FIRST and its new value captured, so the accept
-///    thread that is about to be spawned can tell, on its own exit, whether it
-///    is still the current listener.
-///    Poisoned -> we cannot safely bump, let alone later compare, a generation
-///    counter; fail closed by refusing to start rather than risk two loops
-///    both believing they are current.
-/// 2. `enabled` then `running`, so a caller reading `nmh_status()` right after
-///    `start()` already sees the listener as up.
-/// 3. `token` LAST, but still BEFORE the accept thread exists — so every peer
-///    this listener ever serves is checked against a token that is already
-/// present, never against a spurious `None` (Layer B).
-///
-/// Every failure path is a poisoned mutex and every one returns `None`: this
-/// runs inside tauri's `setup()`, where a panic kills app startup, and a
-/// listener whose token can never be matched is worse than no listener.
-/// Callers must treat `None` as "do not spawn, and undo whatever was already
-/// published" — see each `start` arm.
-#[cfg(any(unix, windows))]
-fn publish_start_state(app: &tauri::AppHandle, token: String) -> Option<u64> {
-    let app_state = app.state::<crate::state::AppState>();
-    let my_generation = match app_state.nmh.generation.lock() {
-        Ok(mut g) => {
-            *g += 1;
-            *g
-        }
-        Err(_) => return None,
-    };
-    match app_state.nmh.enabled.lock() {
-        Ok(mut enabled) => *enabled = true,
-        Err(_) => return None,
-    }
-    match app_state.nmh.running.lock() {
-        Ok(mut running) => *running = true,
-        Err(_) => return None,
-    }
-    match app_state.nmh.token.lock() {
-        Ok(mut t) => *t = Some(token),
-        Err(_) => return None,
-    }
-    Some(my_generation)
-}
-
-/// The tail every accept loop ends with: only clear `running` if THIS loop's
-/// generation is still the current one. A
-/// stale loop from an earlier stop()->start() cycle — on unix, one still
-/// blocked in `accept()` on a since-unlinked path; on Windows, one whose
-/// `PipeListener` was shut down while a newer one is already bound — exiting
-/// late must not clobber a newer listener's `running = true`. `stop()` already
-/// writes `running = false` directly for the prompt-feedback case; this arm
-/// only matters for a loop's own natural exit.
-#[cfg(any(unix, windows))]
-fn clear_running_if_current(app: &tauri::AppHandle, my_generation: u64) {
-    let is_current = match app.state::<crate::state::AppState>().nmh.generation.lock() {
-        Ok(g) => is_current_generation(*g, my_generation),
-        Err(_) => false,
-    };
-    if is_current {
-        if let Ok(mut running) = app.state::<crate::state::AppState>().nmh.running.lock() {
-            *running = false;
-        }
-    }
-}
-
-/// The in-memory half of `stop()` — identical on every transport, and ordered
-/// the way both `stop` arms depend on:
-///
-/// 1. `enabled = false` FIRST, so an accept loop's post-accept check already
-///    sees false by the time the transport-specific wake-up lands, and a
-///    connection already inside `serve_session`'s loop dies at its next check.
-/// 2. `running = false` written DIRECTLY rather than left to the accept loop's
-///    own (generation-guarded) exit — that loop may stay parked for a while
-///    after this returns, and a caller reading `nmh_status()` right after
-///    `stop()` must see the listener as down immediately.
-/// 3. `token = None`, so a connection that races past the `enabled` check
-///    still fails the Layer B gate (a `None` current token never matches).
-///    The token FILE is removed by the caller, AFTER its wake-up step.
-///
-/// Every write is best-effort on a poisoned mutex: `stop()` is reachable from
-/// a tauri command (`nmh_set_enabled`) and must never panic, and a poisoned
-/// lock here already means another thread died holding it.
-#[cfg(any(unix, windows))]
-fn clear_stop_state(app: &tauri::AppHandle) {
-    if let Ok(mut enabled) = app.state::<crate::state::AppState>().nmh.enabled.lock() {
-        *enabled = false;
-    }
-    if let Ok(mut running) = app.state::<crate::state::AppState>().nmh.running.lock() {
-        *running = false;
-    }
-    if let Ok(mut t) = app.state::<crate::state::AppState>().nmh.token.lock() {
-        *t = None;
-    }
-}
-
-/// Binds the native-messaging socket and starts accepting connections. Every
-/// failure here must return quietly (never unwrap/panic): this runs inside
-/// `setup()`, and a panic there kills app startup. A poisoned mutex is
-/// treated as "can't decide" — same discipline as the auto-lock watcher —
-/// not a reason to crash.
-#[cfg(unix)]
-pub fn start(app: tauri::AppHandle) {
-    debug_assert_eq!(
-        app.config().identifier,
-        kokos_nmh::transport::HOST_NAME,
-        "tauri.conf.json identifier and transport::HOST_NAME must match or the socket path splits"
-    );
-
-    let Some(dir) = kokos_nmh::transport::socket_dir() else {
-        return;
-    };
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-        return;
-    }
-
-    let token = mint_token();
-    let token_path = dir.join(kokos_nmh::transport::TOKEN_FILE);
-    if std::fs::write(&token_path, &token).is_err() {
-        return;
-    }
-    if std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).is_err() {
-        return;
-    }
-
-    let path = dir.join(kokos_nmh::transport::SOCKET_FILE);
-    let _ = std::fs::remove_file(&path);
-
-    let Ok(listener) = UnixListener::bind(&path) else {
-        return;
-    };
-    if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).is_err() {
-        return;
-    }
-
-    let Some(my_generation) = publish_start_state(&app, token) else {
-        return;
-    };
-
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    if !nmh_enabled(&handle) {
-                        drop(stream);
-                        break;
-                    }
-                    let app = handle.clone();
-                    std::thread::spawn(move || serve(app, stream));
-                }
-                Err(_) => break,
-            }
-        }
-        clear_running_if_current(&handle, my_generation);
-    });
-}
-
-/// Windows twin of `start` above: the same state machine over a named pipe.
-/// Read the two side by side — every difference below is forced by the OS, and
-/// each one is argued where it appears.
-///
-/// ## Token file: an honest downgrade, not an equivalent
-///
-/// The unix arm chmods the directory `0700` and the token `0600`. Windows has
-/// no such mode and there is no equivalent call made here at all: the token
-/// lands in `%APPDATA%\dev.kuksov.kokos\nmh.token` and inherits the ACL of
-/// the user's roaming profile — which grants the user, SYSTEM, and the local
-/// Administrators group. That is genuinely WEAKER than `0600`, which grants
-/// exactly one uid, and it is worth naming rather than glossing: on unix root
-/// has to bypass the mode to read the token; on Windows any administrator can
-/// simply read it.
-///
-/// Tightening it to a single-ACE DACL is possible in principle
-/// (`SetNamedSecurityInfoW` with a `D:P(A;;FA;;;<our SID>)` descriptor — the
-/// file counterpart of what `PipeListener::bind` already does for the pipe),
-/// and it is deliberately NOT done here, for the same reason the peer check is
-/// not (see `peer_is_identifiable`): those entry points live behind
-/// `windows-sys` features this crate does not declare, and quietly borrowing
-/// them through cross-crate feature unification is not something a security
-/// file should do. The place for it is `kokos-nmh`'s `transport` module,
-/// beside the DACL code that already exists, as something like
-/// `protect_token_file(&Path)`.
-///
-/// What the residual costs is bounded by what the token is FOR. Layer B
-/// authenticates "a process that can read the app's config dir" — it stops an
-/// unprivileged stranger, not the machine's owner. An administrator who reads
-/// the token still has to get past the pipe's DACL to use it, and an
-/// administrator is already inside the "the attacker owns the machine" case
-/// both platforms concede (docs/THREAT-MODEL.md). One notch weaker than unix,
-/// then; not a different threat model, and written down rather than assumed
-/// away.
-///
-/// ## Bind before publish, and what an occupied name means
-///
-/// `PipeListener::bind` refuses an occupied name (`AddrInUse`) instead of
-/// joining the existing pipe — that refusal IS the anti-squatting guarantee,
-/// see `create_instance` in `kokos-nmh` — and the practical consequence is
-/// worth knowing before somebody debugs it: a `stop()` immediately followed by
-/// a `start()` fails to bind while ANY instance of the old pipe still exists,
-/// most commonly a connection that is still being served. Unix gets to
-/// `unlink` and rebind; we do not.
-///
-/// The user-visible shape of that, concretely: turn Browser integration off
-/// and back on while an extension is connected, and this `start()` can return
-/// having done nothing. `stop()` wakes the accept loop immediately, but a
-/// `serve` thread parked in `read_frame` keeps its instance until the peer
-/// speaks or `CONN_TIMEOUT` (120 s) expires, and the name lives as long as
-/// that instance does. The state stays consistent — `enabled`/`running` are
-/// left false and the token file removed, so `nmh_set_enabled`'s `!running`
-/// guard lets a later toggle try again, and a retry succeeds once the
-/// instances have drained.
-///
-/// This function deliberately does NOT retry on its own. `start` runs inside
-/// tauri's `setup()` and both `start` and `stop` run from a tauri command
-/// (`nmh_set_enabled`), i.e. on threads that must not block, so a sleep-retry
-/// loop here would stall the UI for exactly as long as the wedged peer chose
-/// to stay silent. Retrying on a background thread is possible but is a real
-/// design change, not a tweak: the generation bump, the `enabled`/`running`
-/// publication and the listener slot would all have to move onto that thread
-/// (see `publish_start_state` for why their ORDER is load-bearing), and a
-/// retry that eventually gives up would still need somewhere to say so.
-#[cfg(windows)]
-pub fn start(app: tauri::AppHandle) {
-    debug_assert_eq!(
-        app.config().identifier,
-        kokos_nmh::transport::HOST_NAME,
-        "tauri.conf.json identifier and transport::HOST_NAME must match or the token path splits"
-    );
-
-    let Some(dir) = kokos_nmh::transport::socket_dir() else {
-        return;
-    };
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-
-    let token = mint_token();
-    let token_path = dir.join(kokos_nmh::transport::TOKEN_FILE);
-    if std::fs::write(&token_path, &token).is_err() {
-        return;
-    }
-
-    let Ok(listener) = kokos_nmh::transport::PipeListener::bind() else {
-        let _ = std::fs::remove_file(&token_path);
-        return;
-    };
-    let listener = std::sync::Arc::new(listener);
-
-    let Some(my_generation) = publish_start_state(&app, token) else {
-        let _ = listener.shutdown();
-        let _ = std::fs::remove_file(&token_path);
-        return;
-    };
-
-    match app.state::<crate::state::AppState>().nmh.listener.lock() {
-        Ok(mut slot) => *slot = Some(std::sync::Arc::clone(&listener)),
-        Err(_) => {
-            let _ = listener.shutdown();
-            clear_stop_state(&app);
-            let _ = std::fs::remove_file(&token_path);
-            return;
-        }
-    }
-
-    let handle = app.clone();
-    let accepting = std::sync::Arc::clone(&listener);
-    std::thread::spawn(move || {
-        loop {
-            match accepting.accept() {
-                Ok(stream) => {
-                    if !nmh_enabled(&handle) {
-                        drop(stream);
-                        break;
-                    }
-                    let app = handle.clone();
-                    std::thread::spawn(move || serve(app, stream));
-                }
-                Err(_) => break,
-            }
-        }
-        clear_running_if_current(&handle, my_generation);
-    });
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn start(_app: tauri::AppHandle) {
-}
-
-/// Best-effort tear-down: `nmh_set_enabled` is the intended caller.
-///
-/// Ordering matters and must not be "tidied" back: (1) `enabled` is flipped
-/// false FIRST (inside `clear_stop_state`), so the accept loop's post-accept
-/// check (see `start`) already sees false by the time the wake-up connection
-/// below lands; (2) the wake-up connect happens WHILE the socket file still
-/// exists — connecting to a path that has already been unlinked is an
-/// immediate ENOENT no-op, which would leave a blocked `accept()` with no way
-/// to wake up, leaking the thread forever; (3) only THEN is the socket file
-/// removed. Swapping (2) and (3) silently reintroduces the "stop() can never
-/// actually terminate the accept loop" defect this ordering exists to fix.
-#[cfg(unix)]
-pub fn stop(app: &tauri::AppHandle) {
-    clear_stop_state(app);
-
-    let Some(dir) = kokos_nmh::transport::socket_dir() else {
-        return;
-    };
-    let path = dir.join(kokos_nmh::transport::SOCKET_FILE);
-
-    let _ = UnixStream::connect(&path);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(dir.join(kokos_nmh::transport::TOKEN_FILE));
-}
-
-/// Windows twin of `stop` above: the same three steps in the same order, with
-/// the middle one done properly instead of by trick.
-///
-/// 1. `clear_stop_state` — `enabled` false first, then `running`, then the
-///    in-memory token, exactly as on unix.
-/// 2. Wake the accept loop. Unix has to fake a client (`UnixStream::connect`
-///    to its own socket) because there is no other way to unblock `accept(2)`,
-///    which is why the unix arm carries that brittle "connect BEFORE unlink"
-///    ordering note. `PipeListener::shutdown()` is a real, idempotent signal:
-///    it makes the parked `accept` return `ConnectionAborted`, and every later
-///    one too, with no bogus connection to filter out. So there is no ordering
-///    hazard to preserve here — but the `enabled` check in the accept loop
-///    stays anyway, because a genuine client can still arrive in the window
-///    between step 1 and this step.
-/// 3. Remove the token file. There is no socket file to remove: the channel is
-///    a kernel object and it ceases to exist when its last instance handle
-///    closes — which dropping the `Arc` taken out of the slot below begins,
-///    and the accept thread finishes when it drops its own.
-///
-/// Dropping the listener out of the slot is not tidiness. While any instance
-/// of the pipe name survives, the next `start()` cannot bind it
-/// (`FILE_FLAG_FIRST_PIPE_INSTANCE`, see `NmhState::listener`), so a `stop()`
-/// that merely signalled and kept the handle would break the following
-/// `start()`.
-#[cfg(windows)]
-pub fn stop(app: &tauri::AppHandle) {
-    clear_stop_state(app);
-
-    let listener = match app.state::<crate::state::AppState>().nmh.listener.lock() {
-        Ok(mut slot) => slot.take(),
-        Err(_) => None,
-    };
-    if let Some(listener) = listener {
-        let _ = listener.shutdown();
-        drop(listener);
-    }
-
-    let Some(dir) = kokos_nmh::transport::socket_dir() else {
-        return;
-    };
-    let _ = std::fs::remove_file(dir.join(kokos_nmh::transport::TOKEN_FILE));
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn stop(_app: &tauri::AppHandle) {
-}
-
-/// Unix connection entry point: Layer A, the two timeouts, then the shared
-/// session. Everything transport-specific about serving a connection lives in
-/// these few lines; the protocol itself is in `serve_session`.
-#[cfg(unix)]
-fn serve(app: tauri::AppHandle, mut stream: UnixStream) {
-    // SAFETY: `geteuid` takes no arguments, has no preconditions, and cannot
-    let me = unsafe { libc::geteuid() } as u32;
-    if !peer_is_self(peer_uid(stream.as_raw_fd()), me) {
-        audit_denial(&app, "peercred", "peer_uid_mismatch");
-        return;
-    }
-
-    if stream.set_read_timeout(Some(CONN_TIMEOUT)).is_err() {
-        return;
-    }
-    if stream.set_write_timeout(Some(CONN_TIMEOUT)).is_err() {
-        return;
-    }
-
-    serve_session(app, &mut stream);
-}
-
-/// Windows connection entry point — the same three steps as the unix `serve`
-/// above, in the same order, so the two can be diffed line by line.
-///
-/// Step one is where they genuinely differ, and `peer_is_identifiable`'s doc
-/// comment is where that difference is argued: the pipe's DACL is what
-/// actually keeps other users out, and the PID query here supplies only the
-/// fail-closed "if I cannot identify the peer at all, I refuse" half of the
-/// unix check — not its identity comparison. The audit detail is deliberately
-/// `peer_pid_unavailable` rather than the unix `peer_uid_mismatch`: a log
-/// reader must be able to tell which question was actually asked. The dedupe
-/// KEY stays `"peercred"`, so a peer that reconnects in a loop cannot flood
-/// the audit log (see `audit_denial`).
-///
-/// The timeouts are real here too, not decorative — `PipeStream` implements
-/// them with overlapped I/O rather than storing them and hoping (see
-/// `CONN_TIMEOUT`).
-#[cfg(windows)]
-fn serve(app: tauri::AppHandle, mut stream: kokos_nmh::transport::Conn) {
-    if !peer_is_identifiable(&stream) {
-        audit_denial(&app, "peercred", "peer_pid_unavailable");
-        return;
-    }
-
-    if stream.set_read_timeout(Some(CONN_TIMEOUT)).is_err() {
-        return;
-    }
-    if stream.set_write_timeout(Some(CONN_TIMEOUT)).is_err() {
-        return;
-    }
-
-    serve_session(app, &mut stream);
+    crate::ipc_listener::is_enabled::<Nmh>(app)
 }
 
 /// The protocol half of a connection: the handshake (Layer B, then the
@@ -1391,10 +770,7 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
         return;
     };
 
-    let current_token = match app.state::<crate::state::AppState>().nmh.token.lock() {
-        Ok(t) => t.clone(),
-        Err(_) => None,
-    };
+    let current_token = crate::ipc_listener::current_token::<Nmh>(&app);
     if !token_matches(&hello_frame.hello.token, current_token.as_deref()) {
         audit_denial(&app, "token", "handshake_token_mismatch");
         return;
@@ -1518,6 +894,11 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[allow(unused_imports)]
+    use crate::ipc_listener::peer_uid;
+    #[allow(unused_imports)]
+    use crate::ipc_listener::mint_token;
 
 
     #[test]

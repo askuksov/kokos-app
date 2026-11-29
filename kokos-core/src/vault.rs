@@ -89,6 +89,18 @@ impl OpenVault {
         result
     }
 
+    /// Runs `f`, which may write inside a transaction it rolls back (a dry
+    /// run), without making the vault look edited: SQLite's
+    /// `total_changes()` also counts rolled-back rows, so the delta is
+    /// discounted the same way `audit` discounts its own rows.
+    pub fn dry_run<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let before = self.conn.total_changes();
+        let out = f(&self.conn);
+        let delta = self.conn.total_changes().wrapping_sub(before);
+        self.audit_changes.set(self.audit_changes.get().wrapping_add(delta));
+        out
+    }
+
     fn mark_saved(&mut self) {
         self.saved_changes = self.conn.total_changes();
         self.audit_changes.set(0);

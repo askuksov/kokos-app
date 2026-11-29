@@ -59,6 +59,7 @@ arboard = { version = "3", default-features = false }
 # nothing to the macOS/Linux builds.
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 tiny_http = "0.12"
 open = "5"

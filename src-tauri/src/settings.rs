@@ -25,6 +25,9 @@ pub struct Settings {
     /// Whitelisted extension origins/ids.
     pub nmh_chrome_ids: Vec<String>,
     pub nmh_firefox_ids: Vec<String>,
+    /// AI-assistant (MCP) channel: master switch. Off = no socket is bound.
+    /// Each vault must additionally be opted in (vault metadata).
+    pub mcp_enabled: bool,
     /// HIBP breach check: opt-in, off by default. When true the Health
     /// dashboard may call `hibp_check`, which sends only a 5-char SHA-1 prefix.
     pub hibp_enabled: bool,
@@ -80,6 +83,7 @@ impl Default for Settings {
             nmh_session_minutes: 5,
             nmh_chrome_ids: Vec::new(),
             nmh_firefox_ids: Vec::new(),
+            mcp_enabled: false,
             hibp_enabled: false,
             open_vaults: Vec::new(),
             active_vault: None,

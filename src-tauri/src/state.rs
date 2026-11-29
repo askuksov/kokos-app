@@ -40,6 +40,7 @@ pub struct AppState {
     /// Sealed text-import review snapshots, keyed by vault id. Memory only.
     pub pending_import: Mutex<HashMap<String, SealedImport>>,
     pub nmh: crate::nmh::NmhState,
+    pub mcp: crate::mcp::McpState,
     /// Per-session HIBP range cache: prefix → raw response body. A range
     /// response is PUBLIC k-anonymity data (anyone may query any prefix), so
     /// caching it app-lifetime leaks nothing; it just avoids re-fetching a
@@ -109,6 +110,7 @@ impl AppState {
             pending_restore: Mutex::new(None),
             pending_import: Mutex::new(HashMap::new()),
             nmh: crate::nmh::NmhState::default(),
+            mcp: crate::mcp::McpState::default(),
             hibp_cache: Mutex::new(HashMap::new()),
             ai_embedder: Mutex::new(None),
             ai_backfill_cancel: Arc::new(AtomicBool::new(false)),

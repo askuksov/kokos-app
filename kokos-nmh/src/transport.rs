@@ -18,6 +18,23 @@ pub const SOCKET_FILE: &str = "nmh.sock";
 /// `SOCKET_FILE`: both sides compute the path, neither negotiates it.
 pub const TOKEN_FILE: &str = "nmh.token";
 
+/// One local channel the app listens on: its socket and token file names
+/// (both inside `socket_dir()`) and the suffix appended to the Windows pipe
+/// name. Every channel shares the socket dir and the handshake discipline;
+/// only the names differ, so a peer of one channel can never reach another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Endpoint {
+    pub socket_file: &'static str,
+    pub token_file: &'static str,
+    pub pipe_suffix: &'static str,
+}
+
+/// The browser-extension channel (native messaging host).
+pub const NMH: Endpoint = Endpoint { socket_file: SOCKET_FILE, token_file: TOKEN_FILE, pipe_suffix: "" };
+
+/// The AI-assistant channel (`kokos-mcp` sidecar).
+pub const MCP: Endpoint = Endpoint { socket_file: "mcp.sock", token_file: "mcp.token", pipe_suffix: ".mcp" };
+
 /// Pure form, for tests: `home` plus the platform's config location.
 pub fn config_dir_from(home: &Path, xdg_config_home: Option<&Path>, identifier: &str) -> PathBuf {
     #[cfg(windows)]
@@ -117,11 +134,19 @@ pub fn socket_dir() -> Option<PathBuf> {
 }
 
 pub fn socket_path() -> Option<PathBuf> {
-    Some(socket_dir()?.join(SOCKET_FILE))
+    socket_path_for(&NMH)
 }
 
 pub fn token_path() -> Option<PathBuf> {
-    Some(socket_dir()?.join(TOKEN_FILE))
+    token_path_for(&NMH)
+}
+
+pub fn socket_path_for(ep: &Endpoint) -> Option<PathBuf> {
+    Some(socket_dir()?.join(ep.socket_file))
+}
+
+pub fn token_path_for(ep: &Endpoint) -> Option<PathBuf> {
+    Some(socket_dir()?.join(ep.token_file))
 }
 
 /// Reads the app's current handshake token (Layer B). Any failure —
@@ -130,7 +155,12 @@ pub fn token_path() -> Option<PathBuf> {
 /// token, and to it a missing token is indistinguishable from a wrong one.
 /// Trimmed of any trailing newline the app might write.
 pub fn read_token() -> String {
-    token_path()
+    read_token_for(&NMH)
+}
+
+/// `read_token` for any endpoint; same never-fabricate contract.
+pub fn read_token_for(ep: &Endpoint) -> String {
+    token_path_for(ep)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
@@ -153,7 +183,12 @@ pub type Conn = std::os::unix::net::UnixStream;
 
 #[cfg(unix)]
 pub fn connect() -> io::Result<Conn> {
-    let path = socket_path().ok_or_else(|| {
+    connect_to(&NMH)
+}
+
+#[cfg(unix)]
+pub fn connect_to(ep: &Endpoint) -> io::Result<Conn> {
+    let path = socket_path_for(ep).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no HOME to derive the socket path")
     })?;
     std::os::unix::net::UnixStream::connect(path)
@@ -166,13 +201,18 @@ pub fn connect() -> io::Result<Conn> {
 pub mod named_pipe;
 
 #[cfg(windows)]
-pub use named_pipe::{connect, pipe_name, Conn, PipeListener, PipeStream};
+pub use named_pipe::{connect, connect_to, pipe_name, pipe_name_for, Conn, PipeListener, PipeStream};
 
 #[cfg(not(any(unix, windows)))]
 pub type Conn = std::net::TcpStream;
 
 #[cfg(not(any(unix, windows)))]
 pub fn connect() -> io::Result<Conn> {
+    connect_to(&NMH)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn connect_to(_ep: &Endpoint) -> io::Result<Conn> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "native messaging transport is not implemented on this platform yet",
@@ -316,6 +356,33 @@ mod tests {
             "",
             "an absent token file must read as empty, never error"
         );
+    }
+
+    #[test]
+    fn mcp_endpoint_paths_differ_from_nmh() {
+        let nmh_sock = socket_path_for(&NMH).expect("HOME is set in tests");
+        let mcp_sock = socket_path_for(&MCP).expect("HOME is set in tests");
+        assert!(mcp_sock.ends_with("mcp.sock"), "{mcp_sock:?}");
+        assert_ne!(nmh_sock, mcp_sock);
+        assert_eq!(nmh_sock.parent(), mcp_sock.parent(), "both live in the socket dir");
+        let mcp_tok = token_path_for(&MCP).expect("HOME is set in tests");
+        assert!(mcp_tok.ends_with("mcp.token"), "{mcp_tok:?}");
+        assert_ne!(mcp_tok, token_path_for(&NMH).unwrap());
+    }
+
+    #[test]
+    fn legacy_fns_equal_nmh_endpoint() {
+        assert_eq!(socket_path(), socket_path_for(&NMH));
+        assert_eq!(token_path(), token_path_for(&NMH));
+        assert_eq!(NMH.socket_file, SOCKET_FILE);
+        assert_eq!(NMH.token_file, TOKEN_FILE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_name_for_mcp() {
+        assert_eq!(pipe_name_for(&MCP), r"\\.\pipe\dev.kuksov.kokos.mcp");
+        assert_eq!(pipe_name_for(&NMH), pipe_name());
     }
 
     #[test]

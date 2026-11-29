@@ -113,10 +113,11 @@ echo "== dependencies"
 npm ci
 cargo fetch --locked
 
-echo "== native-messaging host"
-cargo build --release --locked -p kokos-nmh
+echo "== native-messaging host + MCP server"
+cargo build --release --locked -p kokos-nmh -p kokos-mcp
 triple=$(rustc -vV | sed -n 's/^host: //p')
 cp target/release/kokos-nmh "src-tauri/binaries/kokos-nmh-$triple"
+cp target/release/kokos-mcp "src-tauri/binaries/kokos-mcp-$triple"
 
 echo "== app bundle"
 npm run tauri build -- --bundles app
@@ -124,7 +125,7 @@ APP=target/release/bundle/macos/Kokos.app
 [ -d "$APP" ] || die "$APP was not produced"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
-for bin in "$APP" "$APP/Contents/MacOS/kokos-nmh"; do
+for bin in "$APP" "$APP/Contents/MacOS/kokos-nmh" "$APP/Contents/MacOS/kokos-mcp"; do
   info=$(codesign -dv --verbose=4 "$bin" 2>&1)
   grep -q '^Authority=Developer ID Application' <<<"$info" || die "$bin is not signed with a Developer ID"
   grep -q '^CodeDirectory.*flags=.*runtime' <<<"$info" || die "$bin lacks the hardened runtime"
