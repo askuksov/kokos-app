@@ -124,6 +124,10 @@ export function WelcomeScreen() {
   // The pending "open" target is gone from disk: show the not-found panel
   // instead of a password prompt that could never succeed.
   const [pendingMissing, setPendingMissing] = useState(false);
+  // Bumped on every pick/openRecent so re-selecting the SAME path (e.g.
+  // "Locate vault" on the original location after restoring it) re-reads the
+  // header instead of keeping the failed probe's empty hint/keyfile state.
+  const [headerProbe, setHeaderProbe] = useState(0);
   const openedRef = useRef(false);
   function reloadRecents() {
     recentFiles().then(setRecents).catch(() => {});
@@ -164,7 +168,7 @@ export function WelcomeScreen() {
     return () => {
       ignore = true;
     };
-  }, [pending?.kind, pending?.path]);
+  }, [pending?.kind, pending?.path, headerProbe]);
 
   useEffect(() => {
     if (pending?.kind !== "open") {
@@ -221,6 +225,7 @@ export function WelcomeScreen() {
     setCreateKeyfile(null);
     setOpenKeyfile(null);
     setPendingMissing(false);
+    setHeaderProbe((n) => n + 1);
     setPending({ kind, path });
   }
 
@@ -245,6 +250,7 @@ export function WelcomeScreen() {
     // Known-missing entries skip straight to the not-found panel (no flash of
     // the password form); the header probe still re-checks either way.
     setPendingMissing(missing);
+    setHeaderProbe((n) => n + 1);
     setPending({ kind: "open", path });
   }
 

@@ -398,15 +398,7 @@ pub async fn get_vault_header_info(
     state: State<'_, AppState>,
     path: String,
 ) -> CmdResult<HeaderInfo> {
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        // A listed vault whose whole folder is gone (or whose volume is not
-        // mounted) cannot be canonicalised, so it never made the allowlist.
-        // Report it as missing; any other path stays refused.
-        if is_listed_vault_path(&app, &state, &path) && vault_file_missing(Path::new(&path)) {
-            return Err(VAULT_NOT_FOUND.to_string());
-        }
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    ensure_listed_vault_allowed(&app, &state, &path)?;
     let path_for_error = path.clone();
     let h = tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(path);
@@ -512,9 +504,7 @@ pub async fn open_vault(
     keyfile_path: Option<String>,
 ) -> CmdResult<VaultInfo> {
     use tauri::{Emitter, Manager};
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    ensure_listed_vault_allowed(&app, &state, &path)?;
     ensure_keyfile_allowed(&state.allowed_paths, keyfile_path.as_deref())?;
 
     {
@@ -673,6 +663,38 @@ fn push_recent(app: &tauri::AppHandle, path: &str, has_keyfile: bool) {
 /// offer "remove from recent" / "locate" instead of a password prompt.
 const VAULT_NOT_FOUND: &str = "vault_not_found";
 
+/// Allowlist gate for the unlock screens (`get_vault_header_info`,
+/// `open_vault`). A vault the app itself lists (tab or recent) whose folder or
+/// volume was absent when it was granted (launch, `recent_files`) could not be
+/// canonicalised, so it never made the allowlist: while it is still gone it is
+/// reported as missing, and once it is back the grant is made now so "check
+/// again" works without a restart. Any other path stays refused.
+fn ensure_listed_vault_allowed(app: &tauri::AppHandle, state: &AppState, path: &str) -> CmdResult<()> {
+    listed_vault_gate(&state.allowed_paths, path, || is_listed_vault_path(app, state, path))
+}
+
+/// Body of `ensure_listed_vault_allowed`; `is_listed` is only asked once the
+/// plain allowlist check has failed.
+fn listed_vault_gate(
+    allowed: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    path: &str,
+    is_listed: impl FnOnce() -> bool,
+) -> CmdResult<()> {
+    if crate::paths::is_allowed(allowed, path) {
+        return Ok(());
+    }
+    if is_listed() {
+        if vault_file_missing(Path::new(path)) {
+            return Err(VAULT_NOT_FOUND.to_string());
+        }
+        crate::paths::allow(allowed, path);
+        if crate::paths::is_allowed(allowed, path) {
+            return Ok(());
+        }
+    }
+    Err(VaultError::PathNotAllowed.to_string())
+}
+
 /// True only when the OS positively reports that nothing exists at `path`. A
 /// refused lookup (permission, snap confinement) is NOT "missing", and neither
 /// is an evicted iCloud file whose `.icloud` placeholder is still there.
@@ -772,6 +794,9 @@ fn persist_open_vaults(app: &tauri::AppHandle, state: &AppState) {
     persist_open_vaults_inner(app, state, None);
 }
 
+/// Serialises `persist_open_vaults_inner` (see there).
+static PERSIST_TABS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Shared body for `persist_open_vaults` and `reorder_vaults`. `order_override`
 /// supplies the ordering skeleton when the caller owns the authoritative full
 /// tab order: `reorder_vaults` passes the frontend's `ordered_ids`, which —
@@ -781,6 +806,11 @@ fn persist_open_vaults(app: &tauri::AppHandle, state: &AppState) {
 /// merged set.
 fn persist_open_vaults_inner(app: &tauri::AppHandle, state: &AppState, order_override: Option<&[String]>) {
     use tauri::Manager;
+    // Snapshot and write as one step: without this, a persist that copied
+    // `sessions`/`restored_locked` before a close could take the settings
+    // lock after that close's own persist and write the closed tab back.
+    // Outermost lock, taken only here, so it adds no ordering hazard.
+    let _serial = PERSIST_TABS.lock().unwrap_or_else(|e| e.into_inner());
     let (reg_paths, reg_active) = {
         let Ok(reg) = state.sessions.lock() else { return };
         let reg_paths: Vec<String> = reg
@@ -1443,11 +1473,14 @@ pub async fn recent_files(app: tauri::AppHandle, state: State<'_, AppState>) -> 
     }
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let items: Vec<RecentFileRaw> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    for r in &items {
-        crate::paths::allow(&state.allowed_paths, &r.path);
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        items
+    // Canonicalising for the allowlist is filesystem I/O too, so it runs in
+    // the blocking task; the grants land before the list is returned.
+    let (files, grants) = tauri::async_runtime::spawn_blocking(move || {
+        let grants: Vec<PathBuf> = items
+            .iter()
+            .filter_map(|r| crate::paths::normalise(Path::new(&r.path)).ok())
+            .collect();
+        let files: Vec<RecentFile> = items
             .into_iter()
             .map(|r| RecentFile {
                 missing: vault_file_missing(Path::new(&r.path)),
@@ -1455,10 +1488,15 @@ pub async fn recent_files(app: tauri::AppHandle, state: State<'_, AppState>) -> 
                 last_opened: r.last_opened,
                 has_keyfile: r.has_keyfile,
             })
-            .collect()
+            .collect();
+        (files, grants)
     })
     .await
-    .map_err(spawn_blocking_failed)
+    .map_err(spawn_blocking_failed)?;
+    if let Ok(mut set) = state.allowed_paths.lock() {
+        set.extend(grants);
+    }
+    Ok(files)
 }
 
 /// Removes one path from the recent list. Paths only: saved passwords, Touch ID
@@ -3985,8 +4023,11 @@ pub async fn import_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
             let raw = String::from_utf8(raw_bytes).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
             let bundle = kokos_core::portable::parse(&raw)?;
             let report = kokos_core::portable::import(&v.conn, &bundle, now)?;
-            vault::save(&mut v)?;
+            // Audit first: the save then writes the row with the import. A
+            // row appended after it would live only in memory until the
+            // next save, and `close_vault` drops the vault without one.
             let _ = v.audit("imported", Some(&format!("json:{}", report.entries)));
+            vault::save(&mut v)?;
             Ok(report)
         })();
         (v, outcome)
@@ -4038,8 +4079,11 @@ pub async fn import_kdbx(app: tauri::AppHandle, state: State<'_, AppState>, vaul
                 .ok_or(kokos_core::error::VaultError::KdbxTooLarge)?;
             let tree = kokos_core::kdbx::open(&bytes, &password)?;
             let report = kokos_core::kdbx::import(&v.conn, &tree, now)?;
-            vault::save(&mut v)?;
+            // Audit first: the save then writes the row with the import. A
+            // row appended after it would live only in memory until the
+            // next save, and `close_vault` drops the vault without one.
             let _ = v.audit("imported", Some(&format!("kdbx:{}", report.entries)));
+            vault::save(&mut v)?;
             Ok(report)
         })();
         (v, outcome)
@@ -4097,8 +4141,11 @@ pub async fn import_browser_csv(
             );
             let parsed = kokos_core::browser_csv::parse(&bytes)?;
             let report = kokos_core::browser_csv::import(&v.conn, &parsed, now)?;
-            vault::save(&mut v)?;
+            // Audit first: the save then writes the row with the import. A
+            // row appended after it would live only in memory until the
+            // next save, and `close_vault` drops the vault without one.
             let _ = v.audit("imported", Some(&format!("browser_csv:{}:{}", report.format, report.entries)));
+            vault::save(&mut v)?;
             Ok(report)
         })();
         (v, outcome)
@@ -4152,8 +4199,11 @@ pub async fn ai_text_import_commit(
                     Err(_) => failed += 1,
                 }
             }
-            vault::save(&mut v)?;
+            // Audit first: the save then writes the row with the import. A
+            // row appended after it would live only in memory until the
+            // next save, and `close_vault` drops the vault without one.
             let _ = v.audit("imported", Some(&format!("text:{}", imported)));
+            vault::save(&mut v)?;
             Ok(TextImportReport { imported, failed })
         })();
         for e in &mut proposal.entries {
@@ -5035,11 +5085,14 @@ pub fn nmh_set_enabled(
 ) -> CmdResult<()> {
     use tauri::Manager;
     let dir = app.path().app_config_dir().map_err(|_| "internal".to_string())?;
-    let mut new_settings = state.settings.lock().map_err(|_| "internal".to_string())?.clone();
-    new_settings.nmh_enabled = enabled;
-    crate::settings::save(&dir, &new_settings).map_err(|_| "internal".to_string())?;
     {
+        // Hold the cache guard from the copy through the save to the
+        // write-back, so a concurrent settings write (e.g. a tab close)
+        // cannot be overwritten by a stale copy.
         let mut guard = state.settings.lock().map_err(|_| "internal".to_string())?;
+        let mut new_settings = guard.clone();
+        new_settings.nmh_enabled = enabled;
+        crate::settings::save(&dir, &new_settings).map_err(|_| "internal".to_string())?;
         *guard = new_settings;
     }
     if enabled {
@@ -5071,11 +5124,13 @@ pub async fn hibp_set_enabled(
 ) -> CmdResult<()> {
     use tauri::Manager;
     let dir = app.path().app_config_dir().map_err(|_| "internal".to_string())?;
-    let mut new_settings = state.settings.lock().map_err(|_| "internal".to_string())?.clone();
-    new_settings.hibp_enabled = enabled;
-    crate::settings::save(&dir, &new_settings).map_err(|_| "internal".to_string())?;
     {
+        // Same as `nmh_set_enabled`: no stale copy may overwrite a
+        // concurrent settings write.
         let mut guard = state.settings.lock().map_err(|_| "internal".to_string())?;
+        let mut new_settings = guard.clone();
+        new_settings.hibp_enabled = enabled;
+        crate::settings::save(&dir, &new_settings).map_err(|_| "internal".to_string())?;
         *guard = new_settings;
     }
     let event = if enabled { "hibp_enabled" } else { "hibp_disabled" };
@@ -7507,6 +7562,29 @@ mod tests {
             1,
             "a genuine credential failure must still bump the counter"
         );
+    }
+
+    /// A listed vault whose folder was gone when it was granted reports
+    /// `vault_not_found` while still gone and is granted once it is back; an
+    /// unlisted path is refused either way.
+    #[test]
+    fn listed_vault_gate_regrants_a_returned_folder_only_for_listed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone").join("v.kokos");
+        let path = path.to_string_lossy().into_owned();
+        let allowed = std::sync::Mutex::new(std::collections::HashSet::new());
+        crate::paths::allow(&allowed, &path);
+        assert!(allowed.lock().unwrap().is_empty(), "an unresolvable folder cannot be granted");
+
+        let not_allowed = kokos_core::error::VaultError::PathNotAllowed.to_string();
+        assert_eq!(super::listed_vault_gate(&allowed, &path, || true), Err(super::VAULT_NOT_FOUND.to_string()));
+        assert_eq!(super::listed_vault_gate(&allowed, &path, || false), Err(not_allowed.clone()));
+
+        std::fs::create_dir(dir.path().join("gone")).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(super::listed_vault_gate(&allowed, &path, || false), Err(not_allowed));
+        assert_eq!(super::listed_vault_gate(&allowed, &path, || true), Ok(()));
+        assert!(crate::paths::is_allowed(&allowed, &path), "the grant is kept for open_vault");
     }
 
     /// Write destinations are refused for every tab's vault, including tabs
