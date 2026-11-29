@@ -291,6 +291,20 @@ pub fn ai_model_download_cancel(state: State<'_, AppState>) -> CmdResult<()> {
     Ok(())
 }
 
+/// Saves `ai_enabled` under the settings guard, then updates the cache (the
+/// `set_settings` order): the file never lags the cache, a concurrent settings
+/// write is not overwritten by a stale copy, and two saves never race on the
+/// shared temp file.
+fn set_ai_enabled(app: &AppHandle, state: &AppState, enabled: bool) -> CmdResult<()> {
+    let cfg = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+    let mut new_settings = guard.clone();
+    new_settings.ai_enabled = enabled;
+    crate::settings::save(&cfg, &new_settings).map_err(|e| e.to_string())?;
+    *guard = new_settings;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn ai_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let model_id = state.settings.lock().map_err(|e| e.to_string())?.ai_model.clone();
@@ -301,13 +315,7 @@ pub async fn ai_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
         return Err("model_missing".to_string());
     }
 
-    {
-        let mut s = state.settings.lock().map_err(|e| e.to_string())?;
-        s.ai_enabled = true;
-    }
-    let s = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let cfg = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    crate::settings::save(&cfg, &s).map_err(|e| e.to_string())?;
+    set_ai_enabled(&app, &state, true)?;
 
     audit_active_vault(&state, vec![("ai_enabled", None)]).await;
 
@@ -325,13 +333,7 @@ pub async fn ai_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
 
 #[tauri::command]
 pub async fn ai_disable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    {
-        let mut s = state.settings.lock().map_err(|e| e.to_string())?;
-        s.ai_enabled = false;
-    }
-    let s = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let cfg = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    crate::settings::save(&cfg, &s).map_err(|e| e.to_string())?;
+    set_ai_enabled(&app, &state, false)?;
     audit_active_vault(&state, vec![("ai_disabled", None)]).await;
     *state.ai_embedder.lock().map_err(|e| e.to_string())? = None;
     *state.gen_engine.lock().map_err(|e| e.to_string())? = None;
