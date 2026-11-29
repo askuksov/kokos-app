@@ -105,14 +105,20 @@ impl Bridge {
         }
     }
 
-    /// One tool call. Re-sent once ONLY when a reused connection turned out
-    /// to be dead (app restarted, idle timeout) before the request was fully
-    /// written -- never once it was, because the app may already have acted
-    /// on it and does not deduplicate (a second `propose_changes` would
-    /// append the same ops again). A peer that already closed fails the write
-    /// itself, so the common stale-connection case still reconnects. The app
-    /// keys pseudonyms and drafts by `client_session`, so a reconnect is
-    /// invisible to the AI.
+    /// One tool call. Re-sent at most once, and only when the app provably
+    /// did not act on it:
+    /// - a reused connection turned out to be dead (app restarted, idle
+    ///   timeout) before the request was fully written. A peer that already
+    ///   closed fails the write itself, so the common stale-connection case
+    ///   still reconnects;
+    /// - the app answered `stale_stream`: it read the request on a stream
+    ///   from before a listener restart and refused it without dispatching.
+    ///
+    /// Never once the request was delivered and the outcome is unknown
+    /// (timeout, EOF instead of an answer), because the app does not
+    /// deduplicate (a second `propose_changes` would append the same ops
+    /// again). The app keys pseudonyms and drafts by `client_session`, so a
+    /// reconnect is invisible to the AI.
     pub fn call(&mut self, action: &str, payload: Value) -> Result<Value, ToolError> {
         self.next_id += 1;
         let req = Request { id: self.next_id.to_string(), version: PROTOCOL_VERSION, action: action.into(), payload };
@@ -124,24 +130,23 @@ impl Bridge {
             });
         }
         let reused = self.conn.is_some();
-        let resp = match self.round_trip(action, &bytes) {
-            Ok(r) => r,
-            Err((sent, e)) => {
-                self.conn = None;
-                if is_timeout(&e) {
-                    return Err(timeout_error());
+        let mut retried = false;
+        let resp = loop {
+            match self.round_trip(action, &bytes) {
+                Ok(r) if is_stale_stream(&r) && !retried => {
+                    self.conn = None;
+                    retried = true;
                 }
-                // Retry once, and only if a reused (stale) connection failed
-                // before the app could have received the request.
-                if !reused || sent {
-                    return Err(not_running());
-                }
-                match self.round_trip(action, &bytes) {
-                    Ok(r) => r,
-                    Err((_, e2)) => {
-                        self.conn = None;
-                        return Err(if is_timeout(&e2) { timeout_error() } else { not_running() });
+                Ok(r) => break r,
+                Err((sent, e)) => {
+                    self.conn = None;
+                    if is_timeout(&e) {
+                        return Err(timeout_error());
                     }
+                    if retried || !reused || sent {
+                        return Err(not_running());
+                    }
+                    retried = true;
                 }
             }
         };
@@ -152,6 +157,15 @@ impl Bridge {
             Err(ToolError { code: e.code, message: e.message })
         }
     }
+}
+
+/// The app read this request on a stream from before a listener restart and
+/// refused it WITHOUT dispatching (see `serve_session` in the app's `mcp`
+/// module), so re-sending it on a fresh connection cannot repeat an action.
+const STALE_STREAM: &str = "stale_stream";
+
+fn is_stale_stream(r: &Response) -> bool {
+    !r.ok && r.error.as_ref().is_some_and(|e| e.code == STALE_STREAM)
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -285,6 +299,32 @@ mod tests {
             let e = b.call("propose_changes", serde_json::json!({})).unwrap_err();
             assert_eq!(e.code, "app_not_running");
             assert_eq!(*dials.lock().unwrap(), 1, "a delivered request is never re-sent");
+        }
+
+        #[test]
+        fn stale_stream_answer_is_retried_once_on_a_fresh_connection() {
+            let (c1, mut s1) = UnixStream::pair().unwrap();
+            let (c2, mut s2) = UnixStream::pair().unwrap();
+            let (c, dials) = connector(vec![c2, c1]);
+            std::thread::spawn(move || {
+                let _hello = read_frame(&mut s1).unwrap();
+                let req = read_frame(&mut s1).unwrap().unwrap();
+                write_frame(&mut s1, &ok_reply(&req)).unwrap();
+                // The listener restarted: refuse the next request undispatched.
+                let req2: Request = serde_json::from_slice(&read_frame(&mut s1).unwrap().unwrap()).unwrap();
+                let stale = Response::err(&req2.id, STALE_STREAM, "listener restarted");
+                write_frame(&mut s1, &serde_json::to_vec(&stale).unwrap()).unwrap();
+            });
+            std::thread::spawn(move || {
+                let _hello = read_frame(&mut s2).unwrap();
+                let req = read_frame(&mut s2).unwrap().unwrap();
+                write_frame(&mut s2, &ok_reply(&req)).unwrap();
+            });
+            let mut b = Bridge::with_connector("t".into(), c);
+            assert!(b.call("propose_changes", serde_json::json!({})).is_ok());
+            let second = b.call("propose_changes", serde_json::json!({}));
+            assert!(second.is_ok(), "{:?}", second.err());
+            assert_eq!(*dials.lock().unwrap(), 2);
         }
     }
 }
