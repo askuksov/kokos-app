@@ -117,15 +117,18 @@ fn audit_denied(app: &tauri::AppHandle, detail: &str) {
     }
 }
 
+/// Emits under the `clients` lock: two handlers racing must not deliver an
+/// older list after a newer one, since the frontend keeps the last payload.
 fn emit_clients(app: &tauri::AppHandle) {
-    let names = app
-        .state::<crate::state::AppState>()
-        .mcp
-        .clients
-        .lock()
-        .map(|c| c.connected_names())
-        .unwrap_or_default();
-    let _ = app.emit(EV_CLIENTS_CHANGED, serde_json::json!({ "clients": names }));
+    let st = app.state::<crate::state::AppState>();
+    let Ok(clients) = st.mcp.clients.lock() else { return };
+    let _ = app.emit(EV_CLIENTS_CHANGED, serde_json::json!({ "clients": clients.connected_names() }));
+}
+
+/// The listener generation running now; `None` on a poisoned lock.
+#[cfg(any(unix, windows))]
+fn generation(app: &tauri::AppHandle) -> Option<u64> {
+    Mcp::core(app).generation.lock().ok().map(|g| *g)
 }
 
 /// Names of currently connected AI clients.
@@ -157,6 +160,12 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
     let Ok(Some(bytes)) = read_frame(stream) else {
         return;
     };
+    // The stream is bound to the generation current at its handshake. Read
+    // before the token: `start` bumps the generation first and publishes the
+    // token last, so an old token can never pair with a newer generation.
+    let Some(my_generation) = generation(&app) else {
+        return;
+    };
     let token = crate::ipc_listener::current_token::<Mcp>(&app);
     let hello = match session::check_hello(&bytes, token.as_deref()) {
         Ok(h) => h,
@@ -180,15 +189,18 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
     emit_clients(&app);
     audit_ai_vaults(&app, "mcp_connected", Some(&hello.client_name));
 
+    // A disable (or a disable and re-enable while a read was parked) ends
+    // this stream; the sidecar re-dials and does a fresh handshake.
+    let live = || crate::ipc_listener::is_enabled::<Mcp>(&app) && generation(&app) == Some(my_generation);
     loop {
-        if !crate::ipc_listener::is_enabled::<Mcp>(&app) {
+        if !live() {
             break;
         }
         let bytes = match read_frame(stream) {
             Ok(Some(b)) => b,
             Ok(None) | Err(_) => break,
         };
-        if !crate::ipc_listener::is_enabled::<Mcp>(&app) {
+        if !live() {
             break;
         }
         let resp = match kokos_nmh::protocol::parse_request(&bytes) {
@@ -226,6 +238,20 @@ pub(crate) fn with_vault<T>(
     vault_id: &str,
     f: impl FnOnce(&kokos_core::vault::OpenVault, kokos_core::mcp_view::VaultFlags) -> Result<T, read::ToolError>,
 ) -> Result<T, read::ToolError> {
+    with_vault_reg(app, vault_id, |_, v, flags| f(v, flags))
+}
+
+/// `with_vault` that also hands `f` the registry it holds locked, so `f`
+/// acts on the same unlock the gate just checked.
+fn with_vault_reg<T>(
+    app: &tauri::AppHandle,
+    vault_id: &str,
+    f: impl FnOnce(
+        &crate::session_registry::SessionRegistry,
+        &kokos_core::vault::OpenVault,
+        kokos_core::mcp_view::VaultFlags,
+    ) -> Result<T, read::ToolError>,
+) -> Result<T, read::ToolError> {
     let st = app.state::<crate::state::AppState>();
     let reg = st.sessions.lock().map_err(|_| (codes::LOCKED, "vault session is unavailable".to_string()))?;
     let state = match reg.get(vault_id) {
@@ -239,7 +265,7 @@ pub(crate) fn with_vault<T>(
     };
     let flags = read::gate(state)?;
     let v = reg.get(vault_id).and_then(|s| s.vault.as_ref()).expect("gate passed: vault is open");
-    f(v, flags)
+    f(&reg, v, flags)
 }
 
 /// Maps an AI-facing vault id back to the registry key (the file path).
@@ -289,33 +315,33 @@ pub(crate) fn current_unlock(reg: &crate::session_registry::SessionRegistry, id:
         .map(|s| store::Unlock { lock_generation: s.lock_generation() })
 }
 
-/// Expires change sets whose vault was locked since they were made.
+/// Expires change sets whose vault was locked since they were made. The
+/// sessions lock is held through the store update (lock order: sessions,
+/// then changesets), so a lock and reopen cannot land between reading an
+/// unlock and expiring against it.
 pub(crate) fn expire(app: &tauri::AppHandle) {
     let st = app.state::<crate::state::AppState>();
-    let unlocks: std::collections::HashMap<String, store::Unlock> = match st.sessions.lock() {
-        Ok(reg) => reg.open_paths().into_iter().filter_map(|id| current_unlock(&reg, &id).map(|u| (id, u))).collect(),
-        Err(_) => Default::default(),
-    };
-    if let Ok(mut cs) = st.mcp.changesets.lock() {
-        cs.expire_stale(|id| unlocks.get(id).copied());
-    };
+    let reg = st.sessions.lock();
+    let Ok(mut cs) = st.mcp.changesets.lock() else { return };
+    match &reg {
+        Ok(reg) => cs.expire_stale(|id| current_unlock(reg, id)),
+        Err(_) => cs.expire_stale(|_| None),
+    }
 }
 
 fn submit(app: &tauri::AppHandle, client_session: &str, vault_id: &str, p: &serde_json::Value) -> read::ToolResult {
     let summary = p.get("summary").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-    with_vault(app, vault_id, |_, _| Ok(()))?;
-    let unlock = {
-        let st = app.state::<crate::state::AppState>();
-        let reg = st.sessions.lock().map_err(|_| (codes::LOCKED, "vault session is unavailable".to_string()))?;
-        current_unlock(&reg, vault_id).ok_or((codes::LOCKED, "vault is locked".to_string()))?
-    };
-    expire(app);
-    let id = {
+    // Gate, unlock identity, expiry and the insert share one sessions lock:
+    // the set is stamped with the unlock that passed the gate, and a vault
+    // locked in between fails the gate with the draft left in place.
+    let id = with_vault_reg(app, vault_id, |reg, _, _| {
+        let unlock = current_unlock(reg, vault_id).ok_or((codes::LOCKED, "vault is locked".to_string()))?;
         let st = app.state::<crate::state::AppState>();
         let mut clients = st.mcp.clients.lock().map_err(|_| (codes::INTERNAL, "internal".to_string()))?;
         let mut cs = st.mcp.changesets.lock().map_err(|_| (codes::INTERNAL, "internal".to_string()))?;
-        store::submit(&mut cs, &mut clients, client_session, vault_id, &summary, unlock, kokos_core::db::now_unix())?
-    };
+        cs.expire_stale(|id| current_unlock(reg, id));
+        store::submit(&mut cs, &mut clients, client_session, vault_id, &summary, unlock, kokos_core::db::now_unix())
+    })?;
     let _ = app.emit(EV_CHANGESET_PENDING, serde_json::json!({ "changeset_id": id, "vault_id": vault_id }));
     crate::tray::show_main(app);
     if let Some(w) = app.get_webview_window("main") {

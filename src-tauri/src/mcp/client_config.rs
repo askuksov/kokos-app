@@ -105,7 +105,12 @@ mod tests {
         let exe = std::path::Path::new("/tmp/.mount_KokosAb12/usr/bin/kokos");
         assert_eq!(sidecar_path_from(exe, true, |_| true).unwrap_err(), "appimage");
         assert_eq!(sidecar_path_from(exe, false, |_| false).unwrap_err(), "sidecar_missing");
-        let ok = sidecar_path_from(std::path::Path::new("/usr/bin/kokos"), false, |_| true).unwrap();
+        // Absolute on the platform under test: a drive-less path is relative on Windows.
+        #[cfg(windows)]
+        let installed = std::path::Path::new(r"C:\Program Files\Kokos\kokos.exe");
+        #[cfg(not(windows))]
+        let installed = std::path::Path::new("/usr/bin/kokos");
+        let ok = sidecar_path_from(installed, false, |_| true).unwrap();
         assert!(ok.ends_with(SIDECAR_NAME));
     }
 
