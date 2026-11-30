@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: '1.90.0'
+  RUST_TOOLCHAIN: '1.94.1'
   NODE_VERSION: '22'
   CARGO_TERM_COLOR: always
 
