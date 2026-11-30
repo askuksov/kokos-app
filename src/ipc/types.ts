@@ -294,6 +294,8 @@ export interface BitwardenImportReport {
   skipped_duplicates: number;
   skipped_empty: number;
   skipped_unsupported: number;
+  /** Logins whose passkey could not be imported. */
+  passkeys_not_imported: number;
   folders_new: number;
 }
 
