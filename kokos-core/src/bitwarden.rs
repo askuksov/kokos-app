@@ -553,25 +553,28 @@ pub(crate) fn is_csv_header(header: &[String]) -> bool {
 /// The `fields` cell as `(name, value)` pairs, one `name: value` per line. A
 /// value may itself span lines: a line without the separator continues the
 /// value before it. (A continuation that contains `: ` cannot be told from a
-/// new field and becomes one; its text is kept either way.)
-fn csv_custom_fields(cell: &str) -> Vec<(&str, Zeroizing<String>)> {
-    let mut out: Vec<(&str, Zeroizing<String>)> = Vec::new();
-    for line in cell.lines() {
-        if let Some((name, value)) = line.split_once(": ") {
-            // Room for the rest of the cell: growing would leave copies of
-            // the value behind in memory.
-            let mut v = Zeroizing::new(String::with_capacity(cell.len()));
-            v.push_str(value);
-            out.push((name, v));
-        } else if let Some((_, value)) = out.last_mut() {
-            value.push('\n');
-            value.push_str(line);
-        } else if !line.trim().is_empty() {
-            // Text before the first field: keep it rather than lose it.
-            let mut v = Zeroizing::new(String::with_capacity(cell.len()));
-            v.push_str(line);
-            out.push(("", v));
+/// new field and becomes one; its text is kept either way.) Text before the
+/// first field is kept under an empty name. Slices of the cell: the file is
+/// untrusted, so no buffer is sized per field.
+fn csv_custom_fields(cell: &str) -> Vec<(&str, &str)> {
+    // (start of the line, name, start of the value)
+    let mut starts: Vec<(usize, &str, usize)> = Vec::new();
+    let mut pos = 0;
+    for line in cell.split_inclusive('\n') {
+        if let Some((name, _)) = line.split_once(": ") {
+            starts.push((pos, name, pos + name.len() + 2));
         }
+        pos += line.len();
+    }
+    let first = starts.first().map_or(cell.len(), |s| s.0);
+    let mut out = Vec::with_capacity(starts.len() + 1);
+    let loose = cell[..first].trim_matches(['\r', '\n']);
+    if !loose.trim().is_empty() {
+        out.push(("", loose));
+    }
+    for (i, &(_, name, from)) in starts.iter().enumerate() {
+        let to = starts.get(i + 1).map_or(cell.len(), |s| s.0);
+        out.push((name, cell[from..to].trim_end_matches(['\r', '\n'])));
     }
     out
 }
@@ -649,7 +652,7 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         // The field type is lost in the CSV export, so every custom field
         // comes back as text.
         for (fname, fvalue) in csv_custom_fields(get(Some(cols.fields))) {
-            b.custom(fname, fvalue.trim_end_matches('\n'), false);
+            b.custom(fname, fvalue, false);
         }
         items.push(b.finish(entry_type, title, notes, favorite, folder));
     }
@@ -1099,6 +1102,15 @@ mod tests {
         import(&conn, &csv(",,login,A,,\"Recovery: first\nsecond\n\nfourth\nPIN: 1\",0,https://a.com,u,p,\n"), 1).unwrap();
         assert_eq!(field(&conn, "A", "Recovery").1, "first\nsecond\n\nfourth");
         assert_eq!(field(&conn, "A", "PIN").1, "1");
+    }
+
+    #[test]
+    fn csv_custom_fields_split_into_slices_of_the_cell() {
+        assert_eq!(
+            csv_custom_fields("loose\r\nA: 1\r\nmore\r\nB: \nC: x: y\n"),
+            vec![("", "loose"), ("A", "1\r\nmore"), ("B", ""), ("C", "x: y")]
+        );
+        assert!(csv_custom_fields(" \n").is_empty());
     }
 
     #[test]
