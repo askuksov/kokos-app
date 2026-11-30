@@ -6762,6 +6762,10 @@ pub async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>, vault_i
                     if let Some(s) = reg.get_mut(&id) {
                         s.end_borrow_and_lock(v);
                     }
+                    drop(reg);
+                    crate::nmh::invalidate_confirms(&app);
+                    // Same event as lock_vault so tabs, clipboard and import listeners react.
+                    let _ = app.emit("vault-locked", serde_json::json!({ "vault_id": id }));
                     return Err(spawn_blocking_failed(e));
                 }
             };
