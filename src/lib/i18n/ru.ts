@@ -455,6 +455,7 @@ export const ru: Record<string, string> = {
   "settings.bitwardenUnsupported": "Пропущено записей неподдерживаемого типа: {count}.",
   "settings.bitwardenPasskeys": "Логинов, чей passkey не перенесён: {count}. Не удаляйте эти passkeys из Bitwarden, пока не появится другой способ входа.",
   "settings.bitwardenFieldsDropped": "Не перенесено полей и адресов, потому что в записи их слишком много: {count}.",
+  "settings.bitwardenHistories": "Записей, чьи прежние пароли не перенесены: {count}.",
   "settings.bitwardenKeepHint": "В файле экспорта пароли не зашифрованы — удалите его, когда он больше не нужен.",
   "settings.bitwardenDeleteHint": "В файле экспорта пароли не зашифрованы — удалите его.",
   "settings.bitwardenErrUnknown": "Этот файл не похож на экспорт Bitwarden в JSON или CSV.",

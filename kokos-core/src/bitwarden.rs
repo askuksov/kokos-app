@@ -43,6 +43,9 @@ const MAX_ITEM_FIELDS: usize = 200;
 /// Most URIs one login keeps, so they cannot crowd out its TOTP.
 const MAX_ITEM_URIS: usize = 100;
 
+/// Longest folder path kept, in characters: every item carries a copy.
+const MAX_FOLDER_CHARS: usize = 512;
+
 /// Most entries with the same site, username and password one login is
 /// compared with; beyond that it is imported.
 const MAX_LOGIN_CANDIDATES: usize = 64;
@@ -103,6 +106,8 @@ pub struct BitwardenExport {
     /// Logins in the file that have a passkey: a passkey cannot be imported,
     /// whatever happens to the rest of the login. A CSV export has none.
     pub passkeys_not_imported: u32,
+    /// Items in the file that have earlier passwords, which are not imported.
+    pub histories_not_imported: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -113,6 +118,7 @@ pub struct BitwardenImportReport {
     pub skipped_empty: u32,
     pub skipped_unsupported: u32,
     pub passkeys_not_imported: u32,
+    pub histories_not_imported: u32,
     /// Fields and URIs left out because their item has too many.
     pub fields_dropped: u32,
     pub folders_new: u32,
@@ -194,7 +200,7 @@ impl ItemBuilder {
             title,
             notes: notes.to_string(),
             favorite,
-            folder: folder.to_string(),
+            folder: folder.chars().take(MAX_FOLDER_CHARS).collect(),
             fields: self.fields,
             dropped: self.dropped,
         }
@@ -306,6 +312,10 @@ struct JsonItem {
     identity: Option<JsonIdentity>,
     #[serde(default)]
     ssh_key: Option<JsonSshKey>,
+    /// Only counted; the old passwords are never read.
+    #[serde(default)]
+    #[zeroize(skip)]
+    password_history: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -447,11 +457,18 @@ fn parse_json(text: &str) -> Result<BitwardenExport> {
         .filter(|it| it.kind == Some(1))
         .filter(|it| it.login.as_ref().and_then(|l| l.passkeys.as_ref()).is_some_and(|p| !p.is_empty()))
         .count();
+    let histories_not_imported = export
+        .items
+        .iter()
+        .flatten()
+        .filter(|it| it.password_history.as_ref().is_some_and(|h| !h.is_empty()))
+        .count();
     Ok(BitwardenExport {
         format: BitwardenFormat::Json,
         items,
         skipped_unsupported,
         passkeys_not_imported: u32::try_from(passkeys_not_imported).unwrap_or(u32::MAX),
+        histories_not_imported: u32::try_from(histories_not_imported).unwrap_or(u32::MAX),
     })
 }
 
@@ -705,7 +722,7 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         }
         items.push(b.finish(entry_type, title, notes, favorite, folder));
     }
-    Ok(BitwardenExport { format: BitwardenFormat::Csv, items, skipped_unsupported, passkeys_not_imported: 0 })
+    Ok(BitwardenExport { format: BitwardenFormat::Csv, items, skipped_unsupported, passkeys_not_imported: 0, histories_not_imported: 0 })
 }
 
 // ---- import ----
@@ -811,9 +828,10 @@ fn detail(kind: &str, name: &str, value: &str) -> Detail {
     h.finalize().into()
 }
 
-/// The service a URL points at: userinfo, host without `www.`, and port unless
-/// it is the scheme's default. Scheme and path are left out, they differ
-/// between exporters. A URL with no http(s) host counts verbatim.
+/// The service a URL points at: userinfo, host without `www.`, port unless it
+/// is the scheme's default, query and fragment (either may name a tenant).
+/// Scheme and path are left out, they differ between exporters. A URL with no
+/// http(s) host counts verbatim.
 fn url_service(url: &str) -> Zeroizing<String> {
     let url = url.trim();
     let Some(host) = crate::url_match::host_of(url) else {
@@ -830,7 +848,8 @@ fn url_service(url: &str) -> Zeroizing<String> {
     let plain = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws");
     let port = if (port == "443" && secure) || (port == "80" && plain) { "" } else { port };
     let host = host.strip_prefix("www.").unwrap_or(&host);
-    Zeroizing::new(format!("{userinfo}@{host}:{port}"))
+    let extra = rest.find(['?', '#']).map_or("", |i| &rest[i..]);
+    Zeroizing::new(format!("{userinfo}@{host}:{port}{extra}"))
 }
 
 /// What a field adds to a login besides its username and password, hashed.
@@ -1047,6 +1066,7 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
         format: export.format.as_str().to_string(),
         skipped_unsupported: export.skipped_unsupported,
         passkeys_not_imported: export.passkeys_not_imported,
+        histories_not_imported: export.histories_not_imported,
         ..Default::default()
     };
     let tx = conn.unchecked_transaction()?;
@@ -1056,13 +1076,13 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
     let mut content_seen = existing_content_keys(&tx)?;
     let mut folder_ids = HashMap::new();
     for item in &export.items {
+        // Counted for a skipped item too: what is over the limit is not in the
+        // vault either way.
+        rep.fields_dropped = rep.fields_dropped.saturating_add(item.dropped);
         if is_empty_item(item) {
             rep.skipped_empty += 1;
             continue;
         }
-        // Counted for a duplicate too: what is over the limit is not in the
-        // vault either way.
-        rep.fields_dropped = rep.fields_dropped.saturating_add(item.dropped);
         if !content_seen.insert(item_content_key(item)) {
             rep.skipped_duplicates += 1;
             continue;
@@ -1177,6 +1197,27 @@ mod tests {
         let conn = db::create_fresh().unwrap();
         let rep = import(&conn, &parse(json).unwrap(), 1).unwrap();
         assert_eq!((rep.entries, rep.passkeys_not_imported), (3, 1));
+    }
+
+    #[test]
+    fn items_with_password_history_are_counted() {
+        let json = br#"{"encrypted": false, "items": [
+            {"type": 1, "name": "A", "login": {"username": "u"}, "passwordHistory": [{"lastUsedDate": "x", "password": "old"}]},
+            {"type": 1, "name": "B", "login": {"username": "v"}, "passwordHistory": []},
+            {"type": 1, "name": "C", "login": {"username": "w"}, "passwordHistory": null}]}"#;
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &parse(json).unwrap(), 1).unwrap();
+        assert_eq!((rep.entries, rep.histories_not_imported), (3, 1));
+    }
+
+    #[test]
+    fn long_folder_names_are_cut() {
+        let json = format!(
+            r#"{{"encrypted": false, "folders": [{{"id": "f", "name": "{}"}}], "items": [{{"type": 1, "name": "A", "folderId": "f", "login": {{"username": "u"}}}}]}}"#,
+            "é".repeat(5000)
+        );
+        let export = parse(json.as_bytes()).unwrap();
+        assert_eq!(export.items[0].folder.chars().count(), MAX_FOLDER_CHARS);
     }
 
     #[test]
@@ -1460,7 +1501,9 @@ mod tests {
             ("https://a.com", "https://a.com:8443", false),
             ("https://a.com", "https://t:k@a.com", false),
             ("https://a.com", "https://a.com:443/in", true),
-            ("http://a.com:80", "https://www.a.com/x?y", true),
+            ("http://a.com:80", "https://www.a.com/x", true),
+            ("https://a.com/?company=1", "https://a.com/?company=2", false),
+            ("https://a.com/#/one", "https://a.com/#/two", false),
             ("http://[::1]:80/", "http://[::1]", true),
             ("http://[::1]:81/", "http://[::1]", false),
         ] {
@@ -1568,7 +1611,9 @@ mod tests {
         // Username, password and TOTP come before the custom fields.
         assert_eq!(field(&conn, "A", "TOTP").2, "otp");
         assert_eq!(rep.fields_dropped as usize, 5 + MAX_ITEM_URIS + 3);
-        assert_eq!(import(&conn, &csv(&row), 2).unwrap().fields_dropped, rep.fields_dropped);
+        let again = import(&conn, &csv(&row), 2).unwrap();
+        assert_eq!((again.entries, again.skipped_duplicates), (0, 1));
+        assert_eq!(again.fields_dropped, rep.fields_dropped);
     }
 
     #[test]

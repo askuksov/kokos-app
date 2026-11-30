@@ -455,6 +455,7 @@ export const en: Record<string, string> = {
   "settings.bitwardenUnsupported": "Skipped {count} of an unsupported type.",
   "settings.bitwardenPasskeys": "Logins with a passkey that was not imported: {count}. Keep those passkeys in Bitwarden until you have another way to sign in.",
   "settings.bitwardenFieldsDropped": "Left out because an item has too many fields or addresses: {count}.",
+  "settings.bitwardenHistories": "Items whose previous passwords were not imported: {count}.",
   "settings.bitwardenKeepHint": "The export file holds your passwords unencrypted — delete it once you no longer need it.",
   "settings.bitwardenDeleteHint": "The export file holds your passwords unencrypted — delete it now.",
   "settings.bitwardenErrUnknown": "This file is not a Bitwarden JSON or CSV export.",
