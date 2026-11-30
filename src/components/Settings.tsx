@@ -989,7 +989,12 @@ export function Settings() {
     if (report.skipped_unsupported > 0) {
       parts.push(t("settings.bitwardenUnsupported", { count: report.skipped_unsupported }));
     }
-    parts.push(t("settings.bitwardenDeleteHint"));
+    if (report.passkeys_not_imported > 0) {
+      // The export may be the only other copy: no advice to delete it now.
+      parts.push(t("settings.bitwardenPasskeys", { count: report.passkeys_not_imported }));
+    } else {
+      parts.push(t("settings.bitwardenDeleteHint"));
+    }
     setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
