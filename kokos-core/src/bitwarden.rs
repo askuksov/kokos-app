@@ -6,10 +6,12 @@
 //! JSON export fails with a typed error; it is never decrypted.
 //!
 //! Duplicates are skipped so re-importing the same export adds nothing:
-//! - a login with a username or password uses the browser import's key (site +
-//!   username + password against every live entry and earlier items);
-//! - any other item matches on its full content (type, title, notes and every
-//!   non-empty field in order).
+//! - any item matches on its full content (type, title, notes and every
+//!   non-empty field in order) against every live entry and earlier items;
+//! - a login with a site also matches a login with the same site, username and
+//!   password (the browser import's key) that already holds everything else it
+//!   has: hosts, TOTP, notes and custom fields. If it would add anything, it is
+//!   imported: a second entry is better than lost data.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::browser_csv::{dup_key, existing_keys};
+use crate::browser_csv::dup_key;
 use crate::error::{Result, VaultError};
 use crate::kdbx::{insert_field, totp_uri};
 
@@ -33,6 +35,20 @@ const FALLBACK_TITLE: &str = "Imported item";
 /// Deepest folder level built from a nested `a/b/c` folder name; deeper
 /// segments stay joined in the last folder's name.
 const MAX_FOLDER_DEPTH: usize = 32;
+
+/// Most fields one item keeps, URIs included. Every field insert rebuilds the
+/// entry's search row, so the cost grows with the square of the count, and the
+/// vault is on loan meanwhile. What is over the limit is counted in the report.
+const MAX_ITEM_FIELDS: usize = 200;
+/// Most URIs one login keeps, so they cannot crowd out its TOTP.
+const MAX_ITEM_URIS: usize = 100;
+
+/// Most entries with the same site, username and password one login is
+/// compared with; beyond that it is imported.
+const MAX_LOGIN_CANDIDATES: usize = 64;
+
+/// Most site, username and password combinations read from one entry.
+const MAX_ENTRY_KEYS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitwardenFormat {
@@ -75,6 +91,8 @@ pub struct BitwardenItem {
     folder: String,
     /// Only non-empty values, in insertion order.
     fields: Vec<ItemField>,
+    /// Fields and URIs over the per-item limits.
+    dropped: u32,
 }
 
 pub struct BitwardenExport {
@@ -95,6 +113,8 @@ pub struct BitwardenImportReport {
     pub skipped_empty: u32,
     pub skipped_unsupported: u32,
     pub passkeys_not_imported: u32,
+    /// Fields and URIs left out because their item has too many.
+    pub fields_dropped: u32,
     pub folders_new: u32,
 }
 
@@ -102,15 +122,20 @@ pub struct BitwardenImportReport {
 
 struct ItemBuilder {
     fields: Vec<ItemField>,
+    dropped: u32,
 }
 
 impl ItemBuilder {
     fn new() -> Self {
-        Self { fields: Vec::new() }
+        Self { fields: Vec::new(), dropped: 0 }
     }
 
     fn push(&mut self, template_id: Option<&'static str>, name: &str, value: &str, protected: bool, field_type: &'static str) {
         if value.is_empty() {
+            return;
+        }
+        if self.fields.len() >= MAX_ITEM_FIELDS {
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         self.fields.push(ItemField {
@@ -131,7 +156,9 @@ impl ItemBuilder {
             self.push(Some("tpl_username"), "Username", username, false, "text");
         }
         self.push(Some("tpl_password"), "Password", password, true, "secret");
-        for (i, uri) in uris.iter().enumerate() {
+        let over = uris.len().saturating_sub(MAX_ITEM_URIS);
+        self.dropped = self.dropped.saturating_add(u32::try_from(over).unwrap_or(u32::MAX));
+        for (i, uri) in uris.iter().take(MAX_ITEM_URIS).enumerate() {
             if i == 0 {
                 self.push(Some("tpl_url"), "URL", uri, false, "url");
             } else {
@@ -169,6 +196,7 @@ impl ItemBuilder {
             favorite,
             folder: folder.to_string(),
             fields: self.fields,
+            dropped: self.dropped,
         }
     }
 }
@@ -187,9 +215,10 @@ fn title_for(name: &str, first_uri: Option<&str>) -> String {
     FALLBACK_TITLE.to_string()
 }
 
-/// Trimmed, non-empty URIs in export order.
+/// Trimmed, non-empty, distinct URIs in export order.
 fn clean_uris<'a>(uris: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    uris.map(str::trim).filter(|u| !u.is_empty()).collect()
+    let mut seen = HashSet::new();
+    uris.map(str::trim).filter(|u| !u.is_empty() && seen.insert(*u)).collect()
 }
 
 /// `MM/YY` from Bitwarden's separate month and year; whichever part is
@@ -742,8 +771,9 @@ fn existing_content_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
     Ok(hashers.into_values().map(|h| h.finalize().into()).collect())
 }
 
-/// The browser import's duplicate keys for a login that has a username or a
-/// password: one per URI (or one without a site). `None` for anything else.
+/// The browser import's duplicate keys for a login that has a site and a
+/// username or a password, one per URI. `None` for anything else: without a
+/// site the credentials alone do not identify an account.
 fn login_keys(item: &BitwardenItem) -> Option<Vec<[u8; 32]>> {
     if item.entry_type != "login" {
         return None;
@@ -760,11 +790,212 @@ fn login_keys(item: &BitwardenItem) -> Option<Vec<[u8; 32]>> {
     if username.is_empty() && password.is_empty() {
         return None;
     }
-    let urls: Vec<&str> = item.fields.iter().filter(|f| f.field_type == "url").map(|f| f.value.as_str()).collect();
-    if urls.is_empty() {
-        return Some(vec![dup_key("", username, password)]);
+    let mut keys: Vec<[u8; 32]> = item
+        .fields
+        .iter()
+        .filter(|f| f.field_type == "url")
+        .map(|f| dup_key(&f.value, username, password))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    (!keys.is_empty()).then_some(keys)
+}
+
+type Detail = [u8; 32];
+
+fn detail(kind: &str, name: &str, value: &str) -> Detail {
+    let mut h = Sha256::new();
+    feed(&mut h, kind);
+    feed(&mut h, name);
+    feed(&mut h, value);
+    h.finalize().into()
+}
+
+/// The service a URL points at: userinfo, host without `www.`, and port unless
+/// it is the scheme's default. Scheme and path are left out, they differ
+/// between exporters. A URL with no http(s) host counts verbatim.
+fn url_service(url: &str) -> Zeroizing<String> {
+    let url = url.trim();
+    let Some(host) = crate::url_match::host_of(url) else {
+        return Zeroizing::new(url.to_string());
+    };
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let port = match host_port.rsplit_once(']') {
+        Some((_, after)) => after.strip_prefix(':').unwrap_or(""),
+        None => host_port.split_once(':').map_or("", |(_, p)| p),
+    };
+    let secure = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss");
+    let plain = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws");
+    let port = if (port == "443" && secure) || (port == "80" && plain) { "" } else { port };
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    Zeroizing::new(format!("{userinfo}@{host}:{port}"))
+}
+
+/// What a field adds to a login besides its username and password, hashed.
+fn field_detail(template_id: Option<&str>, field_type: &str, name: &str, value: &str) -> Option<Detail> {
+    if value.is_empty() || matches!(template_id, Some("tpl_username" | "tpl_password")) {
+        return None;
     }
-    Some(urls.into_iter().map(|u| dup_key(u, username, password)).collect())
+    if template_id == Some("tpl_url") || field_type == "url" {
+        return Some(detail("url", "", &url_service(value)));
+    }
+    if template_id == Some("tpl_totp") || field_type == "otp" {
+        return Some(match crate::totp::parse(value) {
+            Ok(p) => p.fingerprint(),
+            Err(_) => detail("totp", "", value),
+        });
+    }
+    Some(detail("field", name, value))
+}
+
+fn notes_detail(notes: &str) -> Option<Detail> {
+    let notes = notes.trim();
+    (!notes.is_empty()).then(|| detail("notes", "", notes))
+}
+
+fn item_details(item: &BitwardenItem) -> HashSet<Detail> {
+    item.fields
+        .iter()
+        .filter_map(|f| field_detail(f.template_id, f.field_type, &f.name, &f.value))
+        .chain(notes_detail(&item.notes))
+        .collect()
+}
+
+/// Logins to compare with: those in the vault, then those just imported.
+struct KnownLogins {
+    details: Vec<HashSet<Detail>>,
+    by_key: HashMap<[u8; 32], Vec<usize>>,
+}
+
+/// The parts of a vault login its duplicate keys are made of.
+#[derive(Default)]
+struct LoginParts {
+    urls: Vec<Zeroizing<String>>,
+    usernames: Vec<Zeroizing<String>>,
+    passwords: Vec<Zeroizing<String>>,
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+impl LoginParts {
+    fn add(&mut self, template_id: Option<&str>, field_type: &str, name: &str, protected: bool, value: Zeroizing<String>) {
+        if template_id == Some("tpl_username") && self.username.is_empty() {
+            self.username = value.clone();
+        }
+        if template_id == Some("tpl_password") && self.password.is_empty() {
+            self.password = value.clone();
+        }
+        if template_id == Some("tpl_url") || field_type == "url" {
+            self.urls.push(value);
+        } else if crate::health::is_password_field("login", field_type, template_id) {
+            self.passwords.push(value);
+        } else if !protected
+            && (matches!(template_id, Some("tpl_username" | "tpl_email"))
+                || field_type == "email"
+                || (template_id.is_none()
+                    && field_type == "text"
+                    && matches!(name.to_lowercase().as_str(), "username" | "login" | "user" | "user name")))
+        {
+            self.usernames.push(value);
+        }
+    }
+
+    /// Every key the browser import would give this entry (same fields as
+    /// `browser_csv::existing_keys`), plus the one `login_keys` gives it, which
+    /// ignores other secrets and login-like fields. Too many combinations, and
+    /// only the latter remain.
+    fn for_each_key(&self, mut f: impl FnMut([u8; 32])) {
+        for u in &self.urls {
+            f(dup_key(u, &self.username, &self.password));
+        }
+        let total = self
+            .urls
+            .len()
+            .saturating_mul(self.usernames.len().max(1))
+            .saturating_mul(self.passwords.len().max(1));
+        if total > MAX_ENTRY_KEYS {
+            return;
+        }
+        let none = [Zeroizing::new(String::new())];
+        let names = if self.usernames.is_empty() { &none[..] } else { &self.usernames };
+        let words = if self.passwords.is_empty() { &none[..] } else { &self.passwords };
+        for u in &self.urls {
+            for n in names {
+                for p in words {
+                    f(dup_key(u, n, p));
+                }
+            }
+        }
+    }
+}
+
+impl KnownLogins {
+    /// Reads the live logins; only keys in `wanted` (the export's own) are kept.
+    fn load(conn: &Connection, wanted: &HashSet<[u8; 32]>) -> Result<Self> {
+        let mut known = KnownLogins { details: Vec::new(), by_key: HashMap::new() };
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.notes, f.template_id, f.field_type, f.name, f.value, f.is_protected
+             FROM entries e LEFT JOIN entry_fields f ON f.entry_id = e.id
+             WHERE e.is_deleted = 0 AND e.entry_type = 'login'
+             ORDER BY e.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut current: Option<String> = None;
+        let mut parts = LoginParts::default();
+        let mut details = HashSet::new();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            if current.as_deref() != Some(id.as_str()) {
+                if current.is_some() {
+                    known.add_parts(std::mem::take(&mut parts), std::mem::take(&mut details), wanted);
+                }
+                let notes = Zeroizing::new(r.get::<_, Option<String>>(1)?.unwrap_or_default());
+                details.extend(notes_detail(&notes));
+                current = Some(id);
+            }
+            let Some(name) = r.get::<_, Option<String>>(4)?.map(Zeroizing::new) else { continue };
+            let template_id: Option<String> = r.get(2)?;
+            let field_type = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+            let value = Zeroizing::new(r.get::<_, Option<String>>(5)?.unwrap_or_default());
+            let protected = r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
+            details.extend(field_detail(template_id.as_deref(), &field_type, &name, &value));
+            parts.add(template_id.as_deref(), &field_type, &name, protected, value);
+        }
+        if current.is_some() {
+            known.add_parts(parts, details, wanted);
+        }
+        Ok(known)
+    }
+
+    fn add_parts(&mut self, parts: LoginParts, details: HashSet<Detail>, wanted: &HashSet<[u8; 32]>) {
+        let mut keys: HashSet<[u8; 32]> = HashSet::new();
+        parts.for_each_key(|k| {
+            if wanted.contains(&k) {
+                keys.insert(k);
+            }
+        });
+        if !keys.is_empty() {
+            self.add(keys, details);
+        }
+    }
+
+    /// Whether a known login with one of `keys` already holds all of `details`.
+    fn covers(&self, keys: &[[u8; 32]], details: &HashSet<Detail>) -> bool {
+        keys.iter()
+            .filter_map(|k| self.by_key.get(k))
+            .any(|list| list.iter().take(MAX_LOGIN_CANDIDATES).any(|&i| details.is_subset(&self.details[i])))
+    }
+
+    /// `keys` are distinct.
+    fn add(&mut self, keys: impl IntoIterator<Item = [u8; 32]>, details: HashSet<Detail>) {
+        let i = self.details.len();
+        self.details.push(details);
+        for k in keys {
+            self.by_key.entry(k).or_default().push(i);
+        }
+    }
 }
 
 /// Nothing worth an entry: no notes and no field besides URLs.
@@ -820,7 +1051,8 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
     };
     let tx = conn.unchecked_transaction()?;
     let folders_before = folder_count(&tx)?;
-    let mut login_seen = existing_keys(&tx)?;
+    let wanted: HashSet<[u8; 32]> = export.items.iter().filter_map(login_keys).flatten().collect();
+    let mut logins = KnownLogins::load(&tx, &wanted)?;
     let mut content_seen = existing_content_keys(&tx)?;
     let mut folder_ids = HashMap::new();
     for item in &export.items {
@@ -828,20 +1060,20 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
             rep.skipped_empty += 1;
             continue;
         }
-        match login_keys(item) {
-            Some(keys) => {
-                if keys.iter().any(|k| login_seen.contains(k)) {
-                    rep.skipped_duplicates += 1;
-                    continue;
-                }
-                login_seen.extend(keys);
+        // Counted for a duplicate too: what is over the limit is not in the
+        // vault either way.
+        rep.fields_dropped = rep.fields_dropped.saturating_add(item.dropped);
+        if !content_seen.insert(item_content_key(item)) {
+            rep.skipped_duplicates += 1;
+            continue;
+        }
+        if let Some(keys) = login_keys(item) {
+            let details = item_details(item);
+            if logins.covers(&keys, &details) {
+                rep.skipped_duplicates += 1;
+                continue;
             }
-            None => {
-                if !content_seen.insert(item_content_key(item)) {
-                    rep.skipped_duplicates += 1;
-                    continue;
-                }
-            }
+            logins.add(keys, details);
         }
         let folder = resolve_folder(&tx, &item.folder, &mut folder_ids, now)?;
         insert_item(&tx, item, &folder, now)?;
@@ -1189,8 +1421,154 @@ mod tests {
         // Same login saved earlier through the browser import.
         let browser = crate::browser_csv::parse(b"name,url,username,password\nA,https://login.a.com,u,p\n").unwrap();
         crate::browser_csv::import(&conn, &browser, 1).unwrap();
-        let rep = import(&conn, &csv(",,login,A,,,0,\"https://b.com,https://a.com\",u,p,\n,,login,A,,,0,https://a.com,u,other,\n"), 2).unwrap();
+        let rep = import(&conn, &csv(",,login,A,,,0,https://login.a.com/in,u,p,\n,,login,A,,,0,https://a.com,u,other,\n"), 2).unwrap();
         assert_eq!((rep.entries, rep.skipped_duplicates), (1, 1));
+    }
+
+    #[test]
+    fn logins_without_a_site_match_on_their_content() {
+        let conn = db::create_fresh().unwrap();
+        let export = csv(",,login,Router A,,,0,,admin,admin,\n,,login,Router B,,,0,,admin,admin,\n");
+        let rep = import(&conn, &export, 1).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (2, 0));
+        let again = import(&conn, &export, 2).unwrap();
+        assert_eq!((again.entries, again.skipped_duplicates), (0, 2));
+    }
+
+    #[test]
+    fn login_that_adds_something_is_not_a_duplicate() {
+        let base = ",,login,A,,,0,https://git.a.com,u,p,\n";
+        for more in [
+            ",,login,A,,,0,https://jira.a.com,u,p,\n",
+            ",,login,A,,,0,\"https://git.a.com,https://b.com\",u,p,\n",
+            ",,login,A,,,0,https://git.a.com,u,p,JBSWY3DPEHPK3PXP\n",
+            ",,login,A,a note,,0,https://git.a.com,u,p,\n",
+            ",,login,A,,PIN: 1,0,https://git.a.com,u,p,\n",
+        ] {
+            let conn = db::create_fresh().unwrap();
+            let rep = import(&conn, &csv(&format!("{base}{more}")), 1).unwrap();
+            assert_eq!((rep.entries, rep.skipped_duplicates), (2, 0), "{more:?}");
+            let again = import(&conn, &csv(&format!("{base}{more}")), 2).unwrap();
+            assert_eq!((again.entries, again.skipped_duplicates), (0, 2), "{more:?}");
+        }
+    }
+
+    #[test]
+    fn services_on_one_host_differ_by_port_and_userinfo() {
+        for (a, b, same) in [
+            ("http://192.168.1.10:3000", "http://192.168.1.10:9000", false),
+            ("https://a.com", "https://a.com:8443", false),
+            ("https://a.com", "https://t:k@a.com", false),
+            ("https://a.com", "https://a.com:443/in", true),
+            ("http://a.com:80", "https://www.a.com/x?y", true),
+            ("http://[::1]:80/", "http://[::1]", true),
+            ("http://[::1]:81/", "http://[::1]", false),
+        ] {
+            let conn = db::create_fresh().unwrap();
+            let rep = import(&conn, &csv(&format!(",,login,A,,,0,{a},u,p,\n,,login,B,,,0,{b},u,p,\n")), 1).unwrap();
+            assert_eq!(rep.entries, if same { 1 } else { 2 }, "{a} {b}");
+        }
+    }
+
+    /// The second import compares with what the vault stored, not with the
+    /// items in memory: extra secrets and login-like fields must not hide the
+    /// entry that covered a duplicate the first time.
+    #[test]
+    fn reimport_with_a_covered_login_adds_nothing() {
+        for extra in [
+            r#","fields":[{"name":"Recovery","value":"abc","type":1}]"#,
+            r#","fields":[{"name":"Login","value":"other","type":0}]"#,
+            r#","notes":"n""#,
+        ] {
+            for login in [
+                r#"{"username":"u","uris":[{"uri":"https://a.com"}]}"#,
+                r#"{"password":"p","uris":[{"uri":"https://a.com"}]}"#,
+                r#"{"username":"u","password":"p","totp":"JBSWY3DPEHPK3PXP","uris":[{"uri":"https://a.com"}]}"#,
+                r#"{"username":"u","totp":"steam://JBSWY3DPEHPK3PXP","uris":[{"uri":"https://a.com"}]}"#,
+            ] {
+                let json = format!(
+                    r#"{{"encrypted":false,"items":[{{"type":1,"name":"A","login":{login}{extra}}},{{"type":1,"name":"B","login":{login}}}]}}"#
+                );
+                let export = parse(json.as_bytes()).unwrap();
+                let conn = db::create_fresh().unwrap();
+                let first = import(&conn, &export, 1).unwrap();
+                assert_eq!((first.entries, first.skipped_duplicates), (1, 1), "{json}");
+                let again = import(&conn, &export, 2).unwrap();
+                assert_eq!((again.entries, again.skipped_duplicates), (0, 2), "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn totp_with_other_parameters_is_not_a_duplicate() {
+        let item = |totp: &str| {
+            format!(r#"{{"type":1,"name":"A","login":{{"username":"u","password":"p","totp":"{totp}","uris":[{{"uri":"https://a.com"}}]}}}}"#)
+        };
+        for (other, entries) in [
+            ("otpauth://totp/B?secret=JBSWY3DPEHPK3PXP&digits=8", 2),
+            ("otpauth://totp/B?secret=JBSWY3DPEHPK3PXP&period=60", 2),
+            ("otpauth://totp/B?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256", 2),
+            ("otpauth://totp/B?secret=JBSWY3DPEHPK3PXP&issuer=X", 1),
+        ] {
+            let json = format!(
+                r#"{{"encrypted":false,"items":[{},{}]}}"#,
+                item("otpauth://totp/A?secret=JBSWY3DPEHPK3PXP"),
+                item(other)
+            );
+            let conn = db::create_fresh().unwrap();
+            assert_eq!(import(&conn, &parse(json.as_bytes()).unwrap(), 1).unwrap().entries, entries, "{other}");
+        }
+    }
+
+    #[test]
+    fn entry_with_too_many_combinations_still_matches_its_own_login() {
+        let conn = db::create_fresh().unwrap();
+        let custom: Vec<String> = (0..50)
+            .flat_map(|i| {
+                [
+                    format!(r#"{{"name":"S{i}","value":"s{i}","type":1}}"#),
+                    format!(r#"{{"name":"user","value":"n{i}","type":0}}"#),
+                ]
+            })
+            .collect();
+        let uris: Vec<String> = (0..50).map(|i| format!(r#"{{"uri":"https://h{i}.com"}}"#)).collect();
+        let json = |fields: &str, name: &str| {
+            format!(
+                r#"{{"encrypted":false,"items":[{{"type":1,"name":"{name}","login":{{"username":"u","password":"p","uris":[{}]}},"fields":[{fields}]}}]}}"#,
+                uris.join(",")
+            )
+        };
+        import(&conn, &parse(json(&custom.join(","), "A").as_bytes()).unwrap(), 1).unwrap();
+        let rep = import(&conn, &parse(json("", "B").as_bytes()).unwrap(), 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 1));
+    }
+
+    #[test]
+    fn same_totp_under_another_title_adds_nothing() {
+        let conn = db::create_fresh().unwrap();
+        let rep = import(
+            &conn,
+            &csv(",,login,A,,,0,https://a.com,u,p,JBSWY3DPEHPK3PXP\n,,login,B,,,0,https://a.com/x,u,p,JBSWY3DPEHPK3PXP\n"),
+            1,
+        )
+        .unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (1, 1));
+    }
+
+    #[test]
+    fn fields_over_the_limit_are_left_out_and_counted() {
+        let conn = db::create_fresh().unwrap();
+        let uris: Vec<String> = (0..MAX_ITEM_URIS + 5).map(|i| format!("https://a.com/{i}")).collect();
+        let uris = uris.join(",");
+        let fields: String = (0..MAX_ITEM_FIELDS).map(|i| format!("F{i}: v\n")).collect();
+        let row = format!(",,login,A,,\"{fields}\",0,\"{uris}\",u,p,JBSWY3DPEHPK3PXP\n");
+        let rep = import(&conn, &csv(&row), 1).unwrap();
+        let kept: i64 = conn.query_row("SELECT count(*) FROM entry_fields", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept as usize, MAX_ITEM_FIELDS);
+        // Username, password and TOTP come before the custom fields.
+        assert_eq!(field(&conn, "A", "TOTP").2, "otp");
+        assert_eq!(rep.fields_dropped as usize, 5 + MAX_ITEM_URIS + 3);
+        assert_eq!(import(&conn, &csv(&row), 2).unwrap().fields_dropped, rep.fields_dropped);
     }
 
     #[test]
