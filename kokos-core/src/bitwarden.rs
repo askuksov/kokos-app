@@ -82,6 +82,9 @@ pub struct BitwardenExport {
     pub items: Vec<BitwardenItem>,
     /// Items of a type Kokos has no mapping for.
     pub skipped_unsupported: u32,
+    /// Logins in the file that have a passkey: a passkey cannot be imported,
+    /// whatever happens to the rest of the login. A CSV export has none.
+    pub passkeys_not_imported: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -91,6 +94,7 @@ pub struct BitwardenImportReport {
     pub skipped_duplicates: u32,
     pub skipped_empty: u32,
     pub skipped_unsupported: u32,
+    pub passkeys_not_imported: u32,
     pub folders_new: u32,
 }
 
@@ -296,6 +300,10 @@ struct JsonLogin {
     password: Option<String>,
     #[serde(default)]
     totp: Option<String>,
+    /// Only counted; the key material is never read.
+    #[serde(default, rename = "fido2Credentials")]
+    #[zeroize(skip)]
+    passkeys: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -403,7 +411,19 @@ fn parse_json(text: &str) -> Result<BitwardenExport> {
             None => skipped_unsupported += 1,
         }
     }
-    Ok(BitwardenExport { format: BitwardenFormat::Json, items, skipped_unsupported })
+    let passkeys_not_imported = export
+        .items
+        .iter()
+        .flatten()
+        .filter(|it| it.kind == Some(1))
+        .filter(|it| it.login.as_ref().and_then(|l| l.passkeys.as_ref()).is_some_and(|p| !p.is_empty()))
+        .count();
+    Ok(BitwardenExport {
+        format: BitwardenFormat::Json,
+        items,
+        skipped_unsupported,
+        passkeys_not_imported: u32::try_from(passkeys_not_imported).unwrap_or(u32::MAX),
+    })
 }
 
 /// Maps one JSON item; `None` for a type with no mapping.
@@ -656,7 +676,7 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         }
         items.push(b.finish(entry_type, title, notes, favorite, folder));
     }
-    Ok(BitwardenExport { format: BitwardenFormat::Csv, items, skipped_unsupported })
+    Ok(BitwardenExport { format: BitwardenFormat::Csv, items, skipped_unsupported, passkeys_not_imported: 0 })
 }
 
 // ---- import ----
@@ -795,6 +815,7 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
     let mut rep = BitwardenImportReport {
         format: export.format.as_str().to_string(),
         skipped_unsupported: export.skipped_unsupported,
+        passkeys_not_imported: export.passkeys_not_imported,
         ..Default::default()
     };
     let tx = conn.unchecked_transaction()?;
@@ -913,6 +934,17 @@ mod tests {
         assert_eq!(export.format, BitwardenFormat::Json);
         assert_eq!(export.items.len(), 5);
         assert_eq!(export.skipped_unsupported, 1);
+    }
+
+    #[test]
+    fn logins_with_passkeys_are_counted() {
+        let json = br#"{"encrypted": false, "items": [
+            {"type": 1, "name": "A", "login": {"username": "u", "fido2Credentials": [{"credentialId": "x", "keyValue": "k"}]}},
+            {"type": 1, "name": "B", "login": {"username": "v", "fido2Credentials": []}},
+            {"type": 1, "name": "C", "login": {"username": "w", "fido2Credentials": null}}]}"#;
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &parse(json).unwrap(), 1).unwrap();
+        assert_eq!((rep.entries, rep.passkeys_not_imported), (3, 1));
     }
 
     #[test]
