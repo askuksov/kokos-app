@@ -989,12 +989,17 @@ export function Settings() {
     if (report.skipped_unsupported > 0) {
       parts.push(t("settings.bitwardenUnsupported", { count: report.skipped_unsupported }));
     }
-    if (report.passkeys_not_imported > 0) {
-      // The export may be the only other copy: no advice to delete it now.
-      parts.push(t("settings.bitwardenPasskeys", { count: report.passkeys_not_imported }));
-    } else {
-      parts.push(t("settings.bitwardenDeleteHint"));
+    if (report.fields_dropped > 0) {
+      parts.push(t("settings.bitwardenFieldsDropped", { count: report.fields_dropped }));
     }
+    if (report.passkeys_not_imported > 0) {
+      parts.push(t("settings.bitwardenPasskeys", { count: report.passkeys_not_imported }));
+    }
+    // Something stayed behind: the export may be the only other copy, so no
+    // advice to delete it now.
+    const leftBehind =
+      report.skipped_unsupported > 0 || report.fields_dropped > 0 || report.passkeys_not_imported > 0;
+    parts.push(t(leftBehind ? "settings.bitwardenKeepHint" : "settings.bitwardenDeleteHint"));
     setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>

@@ -12,6 +12,25 @@ pub enum TotpAlgo { Sha1, Sha256, Sha512 }
 #[derive(Clone)]
 pub struct TotpParams { secret: Zeroizing<Vec<u8>>, pub digits: u32, pub period: u32, pub algo: TotpAlgo }
 
+impl TotpParams {
+    /// Hash of everything that decides the codes: secret, digits, period and
+    /// algorithm. Equal for two spellings of the same parameters.
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        use sha2::Digest;
+        let algo = match self.algo {
+            TotpAlgo::Sha1 => 1u32,
+            TotpAlgo::Sha256 => 2,
+            TotpAlgo::Sha512 => 3,
+        };
+        let mut h = sha2::Sha256::new();
+        for n in [self.digits, self.period, algo] {
+            h.update(n.to_le_bytes());
+        }
+        h.update(self.secret.as_slice());
+        h.finalize().into()
+    }
+}
+
 impl std::fmt::Debug for TotpParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TotpParams")
