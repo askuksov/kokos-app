@@ -106,7 +106,8 @@ The repository and its signing key are described at
 
 ## Build from source
 
-You need Rust (stable), Node.js 20.19 or later, and the
+You need Rust through [rustup](https://rustup.rs) (it picks the version in
+`rust-toolchain.toml`), Node.js 20.19 or later, and the
 [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform.
 
 ```sh
