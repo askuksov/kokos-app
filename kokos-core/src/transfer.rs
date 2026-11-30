@@ -196,15 +196,24 @@ fn read_entry(conn: &Connection, id: &str) -> Result<BundledEntry> {
 }
 
 /// Bytes the bundle adds to the target's database image: attachment and icon
-/// blobs (row overhead is covered by the budget's headroom).
+/// blobs plus the text of entries, fields and tags. Text counts twice, as the
+/// full-text index stores titles, notes and some values again; row overhead
+/// is covered by the budget's headroom.
 pub fn bundle_size(bundle: &EntryBundle) -> i64 {
     bundle
         .entries
         .iter()
         .map(|e| {
-            let att: usize = e.attachments.iter().map(|a| a.data.len()).sum();
+            let att: usize = e.attachments.iter().map(|a| a.data.len() + a.filename.len()).sum();
             let icon = e.icon.as_ref().map_or(0, |i| i.data.len());
-            (att as i64).saturating_add(icon as i64)
+            let fields: usize = e
+                .fields
+                .iter()
+                .map(|f| f.name.len() + f.value.as_ref().map_or(0, |v| v.len()))
+                .sum();
+            let tags: usize = e.tags.iter().map(|t| t.name.len()).sum();
+            let text = e.title.len() + e.notes.as_ref().map_or(0, |n| n.len()) + fields + tags;
+            (att + icon) as i64 + 2 * text as i64
         })
         .fold(0i64, i64::saturating_add)
 }
@@ -762,7 +771,8 @@ mod tests {
         insert_icon(&src, "icon-1", &[1u8; 20]);
         src.execute("UPDATE entries SET icon_id = 'icon-1' WHERE id = ?1", [&id]).unwrap();
         let bundle = snapshot(&src, &[id]).unwrap();
-        assert_eq!(bundle_size(&bundle), 320, "attachments + icon bytes");
+        let text = "private note".len() + "me@example.com".len() + "s3cr3t-pw".len();
+        assert!(bundle_size(&bundle) >= (320 + 2 * text) as i64, "attachments, icon and text are counted");
 
         let before = count(&dst, "entries");
         assert!(check_budget(&dst, bundle_size(&bundle)).is_ok());

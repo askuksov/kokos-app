@@ -201,7 +201,9 @@ export function VaultProvider({ children, vaultId }: { children: React.ReactNode
         });
     }, 150);
     return () => clearTimeout(handle);
-  }, [search, nav, filters, status?.open, vaultId]);
+    // `entries`: a change from outside this screen (a copy from another vault,
+    // the extension, MCP) reruns the active query.
+  }, [search, nav, filters, status?.open, vaultId, entries]);
 
   useEffect(() => {
     if (!status?.open) return;
