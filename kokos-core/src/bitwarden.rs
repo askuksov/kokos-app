@@ -242,7 +242,7 @@ struct JsonExport {
     items: Option<Vec<JsonItem>>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct JsonFolder {
     #[serde(default)]
     id: Option<String>,
@@ -250,7 +250,7 @@ struct JsonFolder {
     name: Option<String>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct JsonItem {
     #[serde(default)]
@@ -275,7 +275,7 @@ struct JsonItem {
     ssh_key: Option<JsonSshKey>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct JsonField {
     #[serde(default)]
     name: Option<String>,
@@ -286,7 +286,7 @@ struct JsonField {
     kind: Option<i64>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct JsonLogin {
     #[serde(default)]
     uris: Option<Vec<JsonUri>>,
@@ -298,13 +298,13 @@ struct JsonLogin {
     totp: Option<String>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct JsonUri {
     #[serde(default)]
     uri: Option<String>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct JsonCard {
     #[serde(default)]
@@ -321,7 +321,7 @@ struct JsonCard {
     code: Option<String>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct JsonIdentity {
     #[serde(default)]
@@ -362,7 +362,7 @@ struct JsonIdentity {
     license_number: Option<String>,
 }
 
-#[derive(Deserialize, Zeroize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct JsonSshKey {
     #[serde(default)]
@@ -503,7 +503,8 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
 // ---- CSV ----
 
 /// Every column a Bitwarden CSV export writes (`folder` for a personal
-/// export, `collections` for an organization one). A header must use ONLY
+/// export, `collections` for an organization one; `archiveddate` since the
+/// 2026 web vault, not needed here). A header must use ONLY
 /// these, empty names from a trailing comma aside.
 const CSV_COLUMNS: &[&str] = &[
     "folder",
@@ -518,6 +519,7 @@ const CSV_COLUMNS: &[&str] = &[
     "login_username",
     "login_password",
     "login_totp",
+    "archiveddate",
 ];
 const CSV_REQUIRED: &[&str] = &[
     "type",
@@ -541,6 +543,37 @@ struct CsvColumns {
     username: usize,
     password: usize,
     totp: usize,
+}
+
+/// Whether a lowercased, trimmed CSV header is one this importer accepts.
+pub(crate) fn is_csv_header(header: &[String]) -> bool {
+    csv_columns(header).is_ok()
+}
+
+/// The `fields` cell as `(name, value)` pairs, one `name: value` per line. A
+/// value may itself span lines: a line without the separator continues the
+/// value before it. (A continuation that contains `: ` cannot be told from a
+/// new field and becomes one; its text is kept either way.)
+fn csv_custom_fields(cell: &str) -> Vec<(&str, Zeroizing<String>)> {
+    let mut out: Vec<(&str, Zeroizing<String>)> = Vec::new();
+    for line in cell.lines() {
+        if let Some((name, value)) = line.split_once(": ") {
+            // Room for the rest of the cell: growing would leave copies of
+            // the value behind in memory.
+            let mut v = Zeroizing::new(String::with_capacity(cell.len()));
+            v.push_str(value);
+            out.push((name, v));
+        } else if let Some((_, value)) = out.last_mut() {
+            value.push('\n');
+            value.push_str(line);
+        } else if !line.trim().is_empty() {
+            // Text before the first field: keep it rather than lose it.
+            let mut v = Zeroizing::new(String::with_capacity(cell.len()));
+            v.push_str(line);
+            out.push(("", v));
+        }
+    }
+    out
 }
 
 fn csv_columns(header: &[String]) -> Result<CsvColumns> {
@@ -613,14 +646,10 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
                 continue;
             }
         };
-        // `fields` holds one "name: value" per line; the field type is lost
-        // in the CSV export, so every custom field comes back as text.
-        for line in get(Some(cols.fields)).lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let (fname, fvalue) = line.split_once(": ").unwrap_or((line, ""));
-            b.custom(fname, fvalue, false);
+        // The field type is lost in the CSV export, so every custom field
+        // comes back as text.
+        for (fname, fvalue) in csv_custom_fields(get(Some(cols.fields))) {
+            b.custom(fname, fvalue.trim_end_matches('\n'), false);
         }
         items.push(b.finish(entry_type, title, notes, favorite, folder));
     }
@@ -1052,6 +1081,24 @@ mod tests {
         assert_eq!(fav, 1);
         assert_eq!(entry_type(&conn, "Diary"), "secure_note");
         assert_eq!(field(&conn, "Diary", "Note").1, "dear diary");
+    }
+
+    #[test]
+    fn csv_header_with_archived_date_is_accepted() {
+        let export = parse(
+            b"folder,favorite,type,name,notes,fields,reprompt,archivedDate,login_uri,login_username,login_password,login_totp\n\
+              ,,login,A,,,0,,https://a.com,u,p,\n",
+        )
+        .unwrap();
+        assert_eq!(export.items.len(), 1);
+    }
+
+    #[test]
+    fn csv_custom_field_values_keep_their_lines() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &csv(",,login,A,,\"Recovery: first\nsecond\n\nfourth\nPIN: 1\",0,https://a.com,u,p,\n"), 1).unwrap();
+        assert_eq!(field(&conn, "A", "Recovery").1, "first\nsecond\n\nfourth");
+        assert_eq!(field(&conn, "A", "PIN").1, "1");
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn only_known(header: &[String], known: &[&str]) -> bool {
 fn detect(header: &[String]) -> Result<(BrowserFormat, Columns)> {
     let col = |name: &str| header.iter().position(|h| h == name);
     // A Bitwarden CSV has its own importer: name it instead of "unknown".
-    if col("login_uri").is_some() && col("login_password").is_some() {
+    if crate::bitwarden::is_csv_header(header) {
         return Err(VaultError::BrowserCsvBitwarden);
     }
     let (Some(username), Some(password)) = (col("username"), col("password")) else {
@@ -217,7 +217,8 @@ pub(crate) fn dup_key(url: &str, username: &str, password: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Keys of every live entry: each password field (same definition as the
+/// Keys of every live login entry (a note's "Username" field is not an
+/// account): each password field (same definition as the
 /// health report) crossed with each URL field and each login field, so an
 /// entry from KeePass (login in `tpl_email`), the editor (`email`/`url` field
 /// types) or AI import (untemplated fields) is recognised too. An entry with
@@ -234,7 +235,7 @@ pub(crate) fn existing_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
            AND (n.template_id IN ('tpl_username', 'tpl_email') OR n.field_type = 'email'
                 OR (n.template_id IS NULL AND n.field_type = 'text'
                     AND lower(n.name) IN ('username', 'login', 'user', 'user name')))
-         WHERE e.is_deleted = 0",
+         WHERE e.is_deleted = 0 AND e.entry_type = 'login'",
         pw = crate::health::PASSWORD_FIELD_SQL
     ))?;
     let mut keys = HashSet::new();
@@ -399,6 +400,11 @@ mod tests {
                 "{header}"
             );
         }
+    }
+
+    #[test]
+    fn partial_bitwarden_header_is_an_unknown_format() {
+        assert!(matches!(parse(b"login_uri,login_password\n"), Err(VaultError::BrowserCsvUnknownFormat)));
     }
 
     #[test]
