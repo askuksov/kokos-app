@@ -455,6 +455,7 @@ export const uk: Record<string, string> = {
   "settings.bitwardenUnsupported": "Пропущено записів непідтримуваного типу: {count}.",
   "settings.bitwardenPasskeys": "Логінів, чий passkey не перенесено: {count}. Не видаляйте ці passkeys із Bitwarden, доки не з’явиться інший спосіб входу.",
   "settings.bitwardenFieldsDropped": "Не перенесено полів і адрес, бо в записі їх забагато: {count}.",
+  "settings.bitwardenHistories": "Записів, чиї попередні паролі не перенесено: {count}.",
   "settings.bitwardenKeepHint": "У файлі експорту паролі не зашифровані — видаліть його, коли він більше не потрібен.",
   "settings.bitwardenDeleteHint": "У файлі експорту паролі не зашифровані — видаліть його.",
   "settings.bitwardenErrUnknown": "Цей файл не схожий на експорт Bitwarden у JSON або CSV.",

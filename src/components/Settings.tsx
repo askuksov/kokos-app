@@ -995,10 +995,18 @@ export function Settings() {
     if (report.passkeys_not_imported > 0) {
       parts.push(t("settings.bitwardenPasskeys", { count: report.passkeys_not_imported }));
     }
-    // Something stayed behind: the export may be the only other copy, so no
-    // advice to delete it now.
+    if (report.histories_not_imported > 0) {
+      parts.push(t("settings.bitwardenHistories", { count: report.histories_not_imported }));
+    }
+    // Something stayed behind ("empty" items may still have a name and
+    // addresses): the export may be the only other copy, so no advice to
+    // delete it now.
     const leftBehind =
-      report.skipped_unsupported > 0 || report.fields_dropped > 0 || report.passkeys_not_imported > 0;
+      report.skipped_empty > 0 ||
+      report.skipped_unsupported > 0 ||
+      report.fields_dropped > 0 ||
+      report.passkeys_not_imported > 0 ||
+      report.histories_not_imported > 0;
     parts.push(t(leftBehind ? "settings.bitwardenKeepHint" : "settings.bitwardenDeleteHint"));
     setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);

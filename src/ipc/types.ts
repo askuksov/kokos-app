@@ -296,6 +296,8 @@ export interface BitwardenImportReport {
   skipped_unsupported: number;
   /** Logins whose passkey could not be imported. */
   passkeys_not_imported: number;
+  /** Items whose earlier passwords were not imported. */
+  histories_not_imported: number;
   /** Fields and addresses left out because their item has too many. */
   fields_dropped: number;
   folders_new: number;
