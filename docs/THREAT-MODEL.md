@@ -37,7 +37,7 @@ the project).
 |---|---|---|
 | Master password | Never persisted in plaintext; typed by the user or retrieved via keychain/Touch ID | Argon2id-derived key stands in for it everywhere else; the keychain/Touch ID copies are OS-protected (see boundary 7) |
 | Argon2id-derived key | In memory only, while a vault is open (`OpenVault.key`, `kokos-core/src/vault.rs`) | `Zeroizing<[u8; 32]>` — wiped on drop/lock/close (`kokos-core/src/session.rs`); redacted in `Debug` (`OpenVault`'s hand-written `impl Debug`) |
-| Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext; re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`) |
+| Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext; re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`). SQLite's heap blocks are zeroed before they are freed (`kokos-core/src/db/wipe_alloc.rs`); for the limits see "Memory remnants after lock" under "Accepted / deferred risks" |
 | Optional key file | User-supplied file on disk; only its SHA-256 digest is mixed into the KDF input (`kokos-core/src/keyfile.rs`) | The file's raw bytes are read into a `Zeroizing<Vec<u8>>` and never stored by Kokos |
 | TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | Display uses `totp_code`, which returns only the current 6/8-digit code, the remaining seconds and the period. The seed itself crosses the Rust↔JS IPC boundary when the user enters or saves it, and on an explicit "Reveal to edit" through `reveal_field` (protected fields of an unlocked vault only; see "Frontend XSS surface" under "Accepted / deferred risks") |
 | Keychain-stored master password (macOS fast unlock) | macOS Keychain, service `Kokos` (`src-tauri/src/keyring_store.rs`) | OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7) |
@@ -566,6 +566,20 @@ it inherits the ACL of the user profile directory) checks.
   the tray menu, or Quit. Accepted residual of that opt-out. On Linux without a
   tray host (or without the appindicator library) the window is never hidden:
   closing quits as before.
+- **Memory remnants after lock:** locking or closing a vault wipes the key and,
+  through a wrapper around SQLite's allocator
+  (`kokos-core/src/db/wipe_alloc.rs`), every heap block SQLite frees: the
+  database image, its earlier reallocated copies, page cache and journals. Not
+  covered: values already copied out of SQLite into ordinary Rust strings, IPC
+  messages or the WebView; memory SQLite recycles internally (lookaside slots,
+  page-cache slots), which is wiped only when the connection closes; stack
+  copies; and anything the OS swapped out while the vault was open. The wrapper
+  can only be installed before SQLite is first used in the process, so it goes
+  in first thing at startup. If other code still initialises the same SQLite
+  library earlier (on Linux the system
+  WebKitGTK can resolve its SQLite calls to the copy bundled in the Kokos
+  executable), the default allocator stays and freed blocks keep their content
+  until reused, as before.
 - **Frontend XSS surface:** limited — no remote content is loaded; CSP is
   `default-src 'self'; script-src 'self'; ...; img-src 'self' data:; ...;
   object-src 'none'; form-action 'none'` (`src-tauri/tauri.conf.json`). Code
