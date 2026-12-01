@@ -17,6 +17,7 @@ use kokos_ai::text_import::preparse::split_blocks;
 use kokos_ai::AiError;
 use zeroize::Zeroize;
 
+use crate::paths::PickedPath;
 use crate::state::AppState;
 
 /// The only generative model shipped in v1 (dev-facing, like `ai_model`).
@@ -682,7 +683,8 @@ const IMPORT_CANCELLED: &str = "import_cancelled";
 /// Shared per-file analyze loop (runs inside `spawn_blocking`). Reads each
 /// ALREADY-VALIDATED path, size-caps, analyzes, zeroizes the plaintext, merges.
 /// Callers guarantee every path is safe (allowlisted, or walked under a
-/// canonical root) — there is deliberately no `is_allowed` here. Returns the
+/// canonical root) — there is deliberately no `is_allowed` here; the open only
+/// refuses a path that was redirected since. Returns the
 /// merged proposal + count of files that produced entries. Emits progress
 /// tagged with the run id (every vault tab hears the event) and polls the
 /// run's cancel flag between files.
@@ -690,7 +692,7 @@ fn analyze_paths(
     app: &AppHandle,
     engine: &GenExtractor,
     run: &AnalyzeGuard,
-    files: Vec<PathBuf>,
+    files: Vec<PickedPath>,
     files_total: u32,
 ) -> (ImportProposal, u32, usize) {
     let heartbeat = ActivityHeartbeat::start(app);
@@ -701,14 +703,15 @@ fn analyze_paths(
     // Sizes drive the UI's ETA (remaining bytes); unreadable files count as 0.
     let sizes: Vec<u64> = files
         .iter()
-        .map(|p| std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() <= MAX_TEXT_IMPORT_SIZE).map_or(0, |m| m.len()))
+        .map(|p| std::fs::metadata(&p.canonical).ok().filter(|m| m.is_file() && m.len() <= MAX_TEXT_IMPORT_SIZE).map_or(0, |m| m.len()))
         .collect();
     let bytes_total: u64 = sizes.iter().sum();
     let mut bytes_done = 0u64;
-    for (i, path) in files.iter().enumerate() {
+    for (i, picked) in files.iter().enumerate() {
         if run.cancelled() {
             break;
         }
+        let path = picked.raw.as_path();
         // Base name only; the event stays in-process (webview), never logged.
         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let file_bytes = sizes[i];
@@ -729,8 +732,9 @@ fn analyze_paths(
         emit("read", 0, 0);
         let per_file: Option<ImportProposal> = (|| {
             // Type and size are checked on the opened handle, so a file
-            // swapped after the walk cannot bypass the cap.
-            let bytes = crate::paths::safe_io::read_regular_capped_path(path, MAX_TEXT_IMPORT_SIZE).ok()??;
+            // swapped after the walk can neither bypass the cap nor redirect
+            // the read out of the authorised path.
+            let bytes = crate::paths::safe_io::read_picked_capped(picked, MAX_TEXT_IMPORT_SIZE).ok()??;
             let mut text = match String::from_utf8(bytes) {
                 Ok(t) => normalize_newlines(t),
                 Err(e) => {
@@ -797,15 +801,14 @@ pub async fn ai_text_import_analyze(
     let engine = { state.gen_engine.lock().map_err(|e| e.to_string())?.clone() };
     let engine = engine.ok_or("gen_model_not_ready")?;
 
-    for p in &paths {
-        if !crate::paths::is_allowed(&state.allowed_paths, p) {
-            return Err(kokos_core::error::VaultError::PathNotAllowed.to_string());
-        }
-    }
+    let files: Vec<PickedPath> = paths
+        .iter()
+        .map(|p| crate::paths::resolve_allowed(&state.allowed_paths, p))
+        .collect::<Option<_>>()
+        .ok_or_else(|| kokos_core::error::VaultError::PathNotAllowed.to_string())?;
 
     let guard = AnalyzeGuard::claim(&state.gen_import_run, &run_id).ok_or("import_in_progress")?;
     let cancel = guard.cancel_flag();
-    let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let files_total = files.len() as u32;
     let app2 = app.clone();
 
@@ -852,23 +855,26 @@ pub async fn ai_text_import_analyze_folder(
     let engine = { state.gen_engine.lock().map_err(|e| e.to_string())?.clone() };
     let engine = engine.ok_or("gen_model_not_ready")?;
 
-    if !crate::paths::is_allowed(&state.allowed_paths, &dir) {
-        return Err(kokos_core::error::VaultError::PathNotAllowed.to_string());
-    }
+    let root = crate::paths::resolve_allowed(&state.allowed_paths, &dir)
+        .ok_or_else(|| kokos_core::error::VaultError::PathNotAllowed.to_string())?
+        .canonical;
 
     let guard = AnalyzeGuard::claim(&state.gen_import_run, &run_id).ok_or("import_in_progress")?;
     let cancel = guard.cancel_flag();
 
-    let dir_for_walk = dir.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        walk_import_dir(Path::new(&dir_for_walk), &WalkCaps::balanced())
+        let mut outcome = walk_import_dir(&root, &WalkCaps::balanced());
+        // The walk resolves its root again: one swapped for a symlink since
+        // the check above yields files outside the authorised root.
+        outcome.files.retain(|f| f.starts_with(&root));
+        outcome
     })
     .await
     .map_err(|e| e.to_string())?;
 
     let dropped_total = outcome.dropped.total();
     let truncated = outcome.dropped.truncated;
-    let files = outcome.files;
+    let files: Vec<PickedPath> = outcome.files.into_iter().map(PickedPath::from_canonical).collect();
     let files_total = files.len() as u32;
     let app2 = app.clone();
 
@@ -1256,6 +1262,20 @@ mod tests {
         assert_eq!(out.files.len(), 1);
         assert!(out.files[0].ends_with("small.txt"));
         assert_eq!(out.dropped.over_file_size, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_file_inside_the_tree_is_still_read() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/real.dat"), b"user: a").unwrap();
+        std::os::unix::fs::symlink(root.path().join("sub/real.dat"), root.path().join("link.txt")).unwrap();
+        let out = walk_import_dir(root.path(), &small_caps());
+        assert_eq!(out.files.len(), 1);
+        let picked = PickedPath::from_canonical(out.files[0].clone());
+        let bytes = crate::paths::safe_io::read_picked_capped(&picked, 100).unwrap();
+        assert_eq!(bytes.as_deref(), Some(&b"user: a"[..]));
     }
 
     #[cfg(unix)]

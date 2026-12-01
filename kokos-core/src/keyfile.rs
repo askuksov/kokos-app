@@ -22,7 +22,15 @@ fn hash_capped(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     if !std::fs::metadata(path).map(is_file).unwrap_or(false) {
         return Err(VaultError::KeyfileUnreadable);
     }
-    let mut f = std::fs::File::open(path).map_err(|_| VaultError::KeyfileUnreadable)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO swapped in since the stat would block in open() itself.
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut f = opts.open(path).map_err(|_| VaultError::KeyfileUnreadable)?;
     // Re-check on the handle: the path may have been swapped since the stat.
     if !f.metadata().map(is_file).unwrap_or(false) {
         return Err(VaultError::KeyfileUnreadable);

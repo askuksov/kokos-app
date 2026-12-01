@@ -55,6 +55,24 @@ than trusting anything the caller claims. All decryption, KDF, and session
 state live in Rust; the frontend only ever sees derived data (`VaultInfo`,
 decrypted field values it's authorized to read, etc.).
 
+The allowlist authorises a pathname, so the I/O behind it is bound to what was
+authorised (`src-tauri/src/safe_io.rs`). A save destination keeps its directory
+open from the moment it is picked, and the write (temp file, fsync, rename)
+happens relative to that handle: a parent swapped for a symlink afterwards, for
+example during a Drive download, cannot redirect it. A symlink at the file name
+is replaced, not followed. On Windows the held handle stops the directory and
+its parents from being renamed and the write itself goes by path. A picked file
+(import, attachment, AI text import) is opened as the exact path that was
+checked, refusing a symlink in any component; on Windows the final path of the
+open handle must equal it. Residual, accepted: opening, creating and syncing a
+vault, and reading a key file, go by pathname after the check; a regular file,
+a hard link or a whole directory put in place of the picked one is taken for it
+on a read; a directory that cannot be held open (no read permission, or on
+Windows another process holding it for deletion) is written by path after a
+check that it still resolves to itself; and on Windows an empty
+destination directory can still be turned into a junction between that check
+and the write. All of these need write access to a directory on the path.
+
 Tauri v2's IPC layer does auto-convert a command's **outer argument keys**
 from JS camelCase to the Rust parameter's snake_case name. For example, the
 frontend calls
