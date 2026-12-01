@@ -158,6 +158,8 @@ pub enum VaultError {
     BrowserCsvTooLarge,
     #[error("browser_csv_invalid")]
     BrowserCsvInvalid,
+    #[error("browser_csv_too_many_items")]
+    BrowserCsvTooManyItems,
     /// A Bitwarden CSV handed to the browser import.
     #[error("browser_csv_bitwarden")]
     BrowserCsvBitwarden,
@@ -169,6 +171,8 @@ pub enum VaultError {
     BitwardenEncrypted,
     #[error("bitwarden_too_large")]
     BitwardenTooLarge,
+    #[error("bitwarden_too_many_items")]
+    BitwardenTooManyItems,
     #[error("bitwarden_invalid")]
     BitwardenInvalid,
 }

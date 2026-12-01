@@ -250,6 +250,46 @@ fn save_within(v: &mut OpenVault, max: u64) -> Result<()> {
     Ok(())
 }
 
+/// Runs `f`, a bulk change (an import, a copy from another vault), and saves.
+/// When either fails, the in-memory database goes back to exactly what it was
+/// before `f`: rows, audit log, revision and the unsaved-changes mark. Without
+/// that the rows would wait in memory for the next unrelated save, and a retry
+/// would add them twice. Edits that were unsaved before `f` stay, unsaved.
+///
+/// The state is kept as an image, not as an open transaction: `f` opens its
+/// own transactions, and serializing a database loaded with `deserialize` does
+/// not see rows that are not committed yet. So the vault is in memory twice
+/// while this runs, which is accepted: it is bounded by
+/// `MAX_VAULT_FILE_SIZE`, imports are rare, and a smaller record of the change
+/// could not bring back pruned audit rows or schema objects.
+///
+/// `migrated` only changes on success. `backup_taken` is kept after a failure:
+/// the `.bak` is on disk either way, and a retry must not overwrite it.
+pub fn save_or_restore<T>(v: &mut OpenVault, f: impl FnOnce(&OpenVault) -> Result<T>) -> Result<T> {
+    save_or_restore_within(v, f, MAX_VAULT_FILE_SIZE)
+}
+
+fn save_or_restore_within<T>(v: &mut OpenVault, f: impl FnOnce(&OpenVault) -> Result<T>, max: u64) -> Result<T> {
+    let total = v.conn.total_changes();
+    let unsaved = total.wrapping_sub(v.saved_changes);
+    let audit_changes = v.audit_changes.get();
+    let image = db::serialize(&mut v.conn)?;
+
+    let result = f(v).and_then(|out| save_within(v, max).map(|()| out));
+    // `total_changes` also counts rolled back rows: unchanged means untouched.
+    if result.is_err() && v.conn.total_changes() != total {
+        // Only an allocation failure lands in `Err`; the change then stays in
+        // memory, unsaved, and the caller still gets the original error.
+        if let Ok(conn) = db::open_in_memory(&image) {
+            // The new connection counts its changes from its own start.
+            v.saved_changes = conn.total_changes().wrapping_sub(unsaved);
+            v.audit_changes.set(audit_changes);
+            v.conn = conn;
+        }
+    }
+    result
+}
+
 /// Refuses a container `open` would not read back. The limit counts the whole
 /// file: header, database image and AEAD tag.
 fn check_container_size(header_len: usize, image_len: u64, max: u64) -> Result<()> {
@@ -519,6 +559,207 @@ mod tests {
         assert!(v.has_unsaved_changes(), "the edit is still unsaved");
         save(&mut v).unwrap();
         assert!(!v.has_unsaved_changes());
+    }
+
+    /// Every table's rows and the schema, to compare two states.
+    fn dump(conn: &Connection) -> Vec<String> {
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut out: Vec<String> = Vec::new();
+        for name in names.iter().map(String::as_str).chain(["sqlite_master"]) {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let cells: Vec<String> =
+                    (0..cols).map(|i| format!("{:?}", r.get::<_, rusqlite::types::Value>(i).unwrap())).collect();
+                out.push(format!("{name}: {}", cells.join("|")));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Makes the next save fail: the final rename cannot replace a directory.
+    fn block_saves(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+    }
+
+    fn unblock_saves(path: &Path) {
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    fn json_import(v: &OpenVault) -> Result<u32> {
+        let bundle = crate::portable::parse(
+            r##"{"format":"kokos-export","version":1,"exported_at":1,"app_version":"0","fidelity":"mid","data":{
+                "folders":[{"id":"f1","parent_id":"root","name":"Imported","sort_order":0,"created_at":1,"updated_at":1}],
+                "tags":[{"id":"t1","name":"new-tag","color":"#ff0000"}],
+                "templates":[],"relations":[],
+                "entries":[{"id":"e1","folder_id":"f1","title":"Imported","entry_type":"login","notes":null,
+                    "is_favorite":true,"created_at":1,"updated_at":1,"fields":[],"tags":["t1"],"history":[]}]}}"##,
+        )?;
+        let report = crate::portable::import(&v.conn, &bundle, 2)?;
+        v.audit("imported", Some("json:1"))?;
+        Ok(report.entries)
+    }
+
+    fn count(v: &OpenVault, sql: &str) -> i64 {
+        v.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn failed_save_undoes_the_import_and_a_retry_imports_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        save(&mut v).unwrap();
+        v.audit("unlock", None).unwrap();
+        let (before, meta) = (dump(&v.conn), v.sync_meta().unwrap());
+
+        block_saves(&path);
+        assert!(save_or_restore(&mut v, json_import).is_err());
+        assert_eq!(dump(&v.conn), before, "entries, folders, tags, audit and metadata are as before");
+        assert_eq!(v.sync_meta().unwrap(), meta, "the revision is as before");
+        assert!(!v.has_unsaved_changes(), "only the audit row from before is unsaved");
+        let fk = v.conn.execute("INSERT INTO entry_fields (id, entry_id, name) VALUES ('f', 'no-such', 'n')", []);
+        assert!(fk.is_err(), "foreign keys stay enforced on the restored database");
+
+        unblock_saves(&path);
+        assert_eq!(save_or_restore(&mut v, json_import).unwrap(), 1);
+        assert_eq!(v.sync_meta().unwrap().rev, meta.rev + 1);
+        assert!(!v.has_unsaved_changes());
+        drop(v);
+        let v = open(&path, b"pw", None).unwrap();
+        assert_eq!(count(&v, "SELECT count(*) FROM entries WHERE title = 'Imported'"), 1);
+        assert_eq!(count(&v, "SELECT count(*) FROM audit_log WHERE event = 'imported'"), 1);
+    }
+
+    #[test]
+    fn failed_import_save_keeps_an_earlier_unsaved_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        block_saves(&path);
+        crate::folders::create(&v.conn, "Edited", None, 1).unwrap();
+        assert!(save(&mut v).is_err());
+        let before = dump(&v.conn);
+        assert!(v.has_unsaved_changes());
+
+        assert!(save_or_restore(&mut v, json_import).is_err());
+        assert_eq!(dump(&v.conn), before);
+        assert!(v.has_unsaved_changes(), "the edit still waits for a save");
+
+        // Again on the restored connection, whose change counter restarted.
+        assert!(save_or_restore(&mut v, json_import).is_err());
+        assert_eq!(dump(&v.conn), before);
+        assert!(v.has_unsaved_changes());
+
+        unblock_saves(&path);
+        let rev = v.sync_meta().unwrap().rev;
+        save_with_audit(&mut v, "lock", None).unwrap();
+        assert_eq!(v.sync_meta().unwrap().rev, rev + 1, "the edit gets its own revision");
+        drop(v);
+        let v = open(&path, b"pw", None).unwrap();
+        assert_eq!(count(&v, "SELECT count(*) FROM folders WHERE name = 'Edited'"), 1);
+        assert_eq!(count(&v, "SELECT count(*) FROM entries"), 0);
+    }
+
+    #[test]
+    fn import_that_fails_halfway_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        let before = dump(&v.conn);
+        let on_disk = std::fs::read(&path).unwrap();
+        let result = save_or_restore(&mut v, |v| {
+            crate::folders::create(&v.conn, "Half", None, 1)?;
+            Err::<(), _>(VaultError::ImportUnsupported)
+        });
+        assert!(matches!(result, Err(VaultError::ImportUnsupported)));
+        assert_eq!(dump(&v.conn), before);
+        assert!(!v.has_unsaved_changes());
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk, "nothing was written");
+    }
+
+    #[test]
+    fn import_that_makes_the_vault_too_large_is_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        save(&mut v).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        let (before, meta) = (dump(&v.conn), v.sync_meta().unwrap());
+        let big = |v: &OpenVault| {
+            crate::db::set_meta(&v.conn, "blob", &"x".repeat(300_000))?;
+            v.audit("imported", None)
+        };
+
+        let max = on_disk.len() as u64 + 100_000;
+        assert!(matches!(save_or_restore_within(&mut v, big, max), Err(VaultError::VaultTooLarge)));
+        assert_eq!(dump(&v.conn), before);
+        assert_eq!(v.sync_meta().unwrap(), meta);
+        assert!(!v.has_unsaved_changes());
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+
+        // Room again: the next save is not held back by what was undone.
+        save_or_restore_within(&mut v, json_import, max).unwrap();
+        assert_eq!(v.sync_meta().unwrap().rev, meta.rev + 1);
+    }
+
+    #[test]
+    fn failed_copy_save_takes_back_entries_tags_icons_and_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let src = db::create_fresh().unwrap();
+        let new = crate::entries::NewEntry {
+            title: "Mail".into(),
+            folder_id: None,
+            notes: None,
+            entry_type: "login".into(),
+            fields: vec![],
+        };
+        let id = crate::entries::create(&src, new, 1).unwrap().id;
+        let tag = crate::tags::create(&src, "Work", None).unwrap();
+        crate::tags::set_entry_tags(&src, &id, &[tag.id], 1).unwrap();
+        crate::attachments::add(&src, &id, "a.bin", None, b"blob", 1).unwrap();
+        src.execute("INSERT INTO icons (id, name, data) VALUES ('ic', 'logo', x'01')", []).unwrap();
+        src.execute("UPDATE entries SET icon_id = 'ic'", []).unwrap();
+        let bundle = crate::transfer::snapshot(&src, &[id]).unwrap();
+
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        let before = dump(&v.conn);
+        block_saves(&path);
+        let copy = |v: &OpenVault| {
+            let report = crate::transfer::import_bundle(&v.conn, &bundle, None, 2)?;
+            v.audit("entries_copied_in", Some("count=1"))?;
+            Ok(report.copied.len())
+        };
+        assert!(save_or_restore(&mut v, copy).is_err());
+        assert_eq!(dump(&v.conn), before);
+        assert!(!v.has_unsaved_changes());
+    }
+
+    /// The `.bak` of a failed first save is on disk: the flags that keep the
+    /// retry from overwriting it survive the restore.
+    #[test]
+    fn failed_import_on_a_migrated_vault_stays_migrated_and_backed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1_favorite.vault");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("v1_favorite.vault");
+        std::fs::copy(&fixture, &path).unwrap();
+        let mut v = open(&path, b"fixture-password", None).unwrap();
+        let before = dump(&v.conn);
+        backup_before_first_migrated_save(&mut v).unwrap();
+        block_saves(&path);
+        assert!(save_or_restore(&mut v, json_import).is_err());
+        assert_eq!(dump(&v.conn), before);
+        assert!(v.migrated && v.backup_taken && v.has_unsaved_changes());
     }
 
     #[test]

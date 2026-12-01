@@ -5,9 +5,11 @@
 //! detected from the header row by column name; an unknown header fails with
 //! a typed error instead of guessing columns.
 //!
-//! A row is skipped as a duplicate when its site + username + password already
-//! exist in a live entry of the vault or in an earlier row of the same file,
-//! so re-importing the same export adds nothing.
+//! A row is skipped as a duplicate when a live entry of the vault, or an
+//! earlier row of the same file, has the same site + username + password and
+//! already holds the row's note and one-time code, so re-importing the same
+//! export adds nothing. Without a URL the title counts as the site. A row that would add either is imported: a second
+//! entry is better than lost data.
 
 use std::collections::HashSet;
 
@@ -17,9 +19,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Result, VaultError};
 use crate::kdbx::{insert_field, totp_uri};
+use crate::login_match::{field_detail, notes_detail, titled_key, Detail, KnownLogins};
 
 /// Largest export accepted (a CSV of tens of thousands of logins is ~1-2 MB).
 pub const MAX_BROWSER_CSV_SIZE: usize = 10 * 1024 * 1024;
+
+/// Most rows accepted: a two-byte row costs far more than two bytes in memory.
+pub const MAX_BROWSER_CSV_ROWS: usize = 50_000;
 
 /// Title used when a row has no title, no parseable host and no URL.
 const FALLBACK_TITLE: &str = "Imported login";
@@ -177,6 +183,9 @@ pub fn parse(bytes: &[u8]) -> Result<BrowserCsv> {
     let mut rows = Vec::new();
     for rec in rdr.records() {
         let rec = rec.map_err(|_| VaultError::BrowserCsvInvalid)?;
+        if rows.len() >= MAX_BROWSER_CSV_ROWS {
+            return Err(VaultError::BrowserCsvTooManyItems);
+        }
         let get = |i: Option<usize>| i.and_then(|i| rec.get(i)).unwrap_or("");
         let url = get(cols.url).trim().to_string();
         // Kept verbatim like the password (and like KeePass import and the
@@ -196,80 +205,54 @@ pub fn parse(bytes: &[u8]) -> Result<BrowserCsv> {
     Ok(BrowserCsv { format, rows })
 }
 
-/// The duplicate key: SHA-256 of site, username and password. Site is the
-/// registrable domain (eTLD+1) of the URL's host — browsers save one login per
-/// origin, so `www.example.com` and `example.com` with the same credentials
-/// are one account — or the trimmed lowercased URL when it has no http(s)
-/// host (`android://...`). Hashed so the set never holds passwords in clear.
-pub(crate) fn dup_key(url: &str, username: &str, password: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    use crate::url_match::{etld_plus_one, host_of};
-    let site = Zeroizing::new(match host_of(url) {
-        Some(h) => etld_plus_one(&h).unwrap_or(h),
-        None => url.trim().to_lowercase(),
-    });
-    let mut h = Sha256::new();
-    // Length prefixes keep the parts apart whatever they contain.
-    for part in [site.as_str(), username, password] {
-        h.update((part.len() as u64).to_le_bytes());
-        h.update(part.as_bytes());
-    }
-    h.finalize().into()
-}
-
-/// Keys of every live login entry (a note's "Username" field is not an
-/// account): each password field (same definition as the
-/// health report) crossed with each URL field and each login field, so an
-/// entry from KeePass (login in `tpl_email`), the editor (`email`/`url` field
-/// types) or AI import (untemplated fields) is recognised too. An entry with
-/// no password field keys on an empty password, which is what a passwordless
-/// CSV row (imported or not) produces. Extra combinations are harmless: the
-/// result is a set.
-pub(crate) fn existing_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT u.value, n.value, ef.value FROM entries e
-         LEFT JOIN entry_fields ef ON ef.entry_id = e.id AND {pw}
-         LEFT JOIN entry_fields u ON u.entry_id = e.id
-           AND (u.template_id = 'tpl_url' OR u.field_type = 'url')
-         LEFT JOIN entry_fields n ON n.entry_id = e.id AND n.is_protected = 0
-           AND (n.template_id IN ('tpl_username', 'tpl_email') OR n.field_type = 'email'
-                OR (n.template_id IS NULL AND n.field_type = 'text'
-                    AND lower(n.name) IN ('username', 'login', 'user', 'user name')))
-         WHERE e.is_deleted = 0 AND e.entry_type = 'login'",
-        pw = crate::health::PASSWORD_FIELD_SQL
-    ))?;
-    let mut keys = HashSet::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let url = Zeroizing::new(r.get::<_, Option<String>>(0)?.unwrap_or_default());
-        let user = Zeroizing::new(r.get::<_, Option<String>>(1)?.unwrap_or_default());
-        let pw = Zeroizing::new(r.get::<_, Option<String>>(2)?.unwrap_or_default());
-        keys.insert(dup_key(&url, &user, &pw));
-    }
-    Ok(keys)
-}
-
 /// Imports the parsed rows into the root folder in one transaction.
 pub fn import(conn: &Connection, csv: &BrowserCsv, now: i64) -> Result<BrowserImportReport> {
     let mut rep = BrowserImportReport { format: csv.format.as_str().to_string(), ..Default::default() };
     let tx = conn.unchecked_transaction()?;
-    let mut seen = existing_keys(&tx)?;
+    let key_of = |row: &BrowserRow| titled_key(&row.url, &row.title, &row.username, &row.password);
+    let wanted: HashSet<[u8; 32]> = csv.rows.iter().map(key_of).collect();
+    let mut known = KnownLogins::load(&tx, &wanted)?;
+    // An entry and at least two fields per row.
+    let fts = crate::db::fts::suspend(&tx, csv.rows.len().saturating_mul(3))?;
     for row in &csv.rows {
         if row.username.is_empty() && row.password.is_empty() {
             rep.skipped_empty += 1;
             continue;
         }
-        let key = dup_key(&row.url, &row.username, &row.password);
-        if seen.contains(&key) {
+        let key = key_of(row);
+        let details = row_details(row);
+        if known.covers(&[key], &details) {
             rep.skipped_duplicates += 1;
             continue;
         }
         import_row(&tx, row, now)?;
-        seen.insert(key);
+        known.add([key], details);
         rep.entries += 1;
     }
+    fts.resume(&tx)?;
     tx.commit()?;
     Ok(rep)
+}
+
+/// The one-time code field of a row: template, name, value, field type. An
+/// unparseable seed is kept verbatim rather than dropped.
+fn row_totp(row: &BrowserRow) -> Option<(Option<&'static str>, &'static str, Zeroizing<String>, &'static str)> {
+    if row.otpauth.is_empty() {
+        return None;
+    }
+    Some(match totp_uri(&row.title, &row.otpauth) {
+        Some(uri) => (Some("tpl_totp"), "TOTP", Zeroizing::new(uri), "otp"),
+        None => (None, "TOTP Seed", Zeroizing::new(row.otpauth.clone()), "secret"),
+    })
+}
+
+/// What a row holds besides its site, username and password.
+fn row_details(row: &BrowserRow) -> HashSet<Detail> {
+    row_totp(row)
+        .and_then(|(template_id, name, value, field_type)| field_detail(template_id, field_type, name, &value))
+        .into_iter()
+        .chain(notes_detail(&row.notes))
+        .collect()
 }
 
 fn import_row(tx: &Connection, row: &BrowserRow, now: i64) -> Result<()> {
@@ -290,15 +273,8 @@ fn import_row(tx: &Connection, row: &BrowserRow, now: i64) -> Result<()> {
     if !row.url.is_empty() {
         insert_field(tx, &entry_id, Some("tpl_url"), "URL", &row.url, false, "url", &mut sort)?;
     }
-    if !row.otpauth.is_empty() {
-        match totp_uri(&row.title, &row.otpauth) {
-            Some(uri) => {
-                let uri = Zeroizing::new(uri);
-                insert_field(tx, &entry_id, Some("tpl_totp"), "TOTP", &uri, true, "otp", &mut sort)?;
-            }
-            // Unparseable seed: keep it verbatim rather than drop it.
-            None => insert_field(tx, &entry_id, None, "TOTP Seed", &row.otpauth, true, "secret", &mut sort)?,
-        }
+    if let Some((template_id, name, value, field_type)) = row_totp(row) {
+        insert_field(tx, &entry_id, template_id, name, &value, true, field_type, &mut sort)?;
     }
     Ok(())
 }
@@ -529,6 +505,121 @@ mod tests {
         assert_eq!(import(&conn, &csv, 1).unwrap().entries, 3);
         let rep = import(&conn, &csv, 2).unwrap();
         assert_eq!((rep.entries, rep.skipped_duplicates), (0, 3));
+    }
+
+    #[test]
+    fn row_with_a_new_note_or_code_is_not_a_duplicate() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &chromium("A,https://a.com,u,p,\n"), 1).unwrap();
+        let noted = chromium("A,https://a.com,u,p,remember me\n");
+        assert_eq!(import(&conn, &noted, 2).unwrap().entries, 1);
+        let rep = import(&conn, &noted, 3).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 1));
+        // The row without a note adds nothing to either entry.
+        assert_eq!(import(&conn, &chromium("A,https://a.com,u,p,\n"), 4).unwrap().skipped_duplicates, 1);
+
+        let safari = |otp: &str| {
+            parse(format!("Title,URL,Username,Password,Notes,OTPAuth\nA,https://a.com,u,p,,{otp}\n").as_bytes()).unwrap()
+        };
+        for otp in ["otpauth://totp/A?secret=JBSWY3DPEHPK3PXP", "not a seed!"] {
+            assert_eq!(import(&conn, &safari(otp), 5).unwrap().entries, 1, "{otp}");
+            assert_eq!(import(&conn, &safari(otp), 6).unwrap().skipped_duplicates, 1, "{otp}");
+        }
+    }
+
+    #[test]
+    fn login_like_field_does_not_hide_another_account() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &chromium("A,https://a.com,alice,p,\n"), 1).unwrap();
+        let id: String = conn.query_row("SELECT id FROM entries", [], |r| r.get(0)).unwrap();
+        let mut sort = 9;
+        insert_field(&conn, &id, Some("tpl_email"), "Email", "bob", false, "email", &mut sort).unwrap();
+        let rep = import(&conn, &chromium("A,https://a.com,bob,p,\nA,https://a.com,alice,p,\n"), 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (1, 1));
+    }
+
+    #[test]
+    fn rows_without_a_site_match_on_their_title() {
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &chromium("Router,,admin,pw,\nNAS,,admin,pw,\n router ,,admin,pw,\n"), 1).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (2, 1));
+        // Against the vault: a new title is another service, a known one is not.
+        let rep = import(&conn, &chromium("Printer,,admin,pw,\nNas,,admin,pw,\n"), 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (1, 1));
+        // A login with a site is not the one without.
+        assert_eq!(import(&conn, &chromium("Router,https://r.com,admin,pw,\n"), 3).unwrap().entries, 1);
+        assert_eq!(import(&conn, &chromium("R,https://r.com,admin,pw,\n"), 4).unwrap().skipped_duplicates, 1);
+        // Same title, but a note the vault does not have.
+        assert_eq!(import(&conn, &chromium("Router,,admin,pw,second floor\n"), 5).unwrap().entries, 1);
+    }
+
+    #[test]
+    fn more_devices_than_candidates_reimport_without_doubles() {
+        let conn = db::create_fresh().unwrap();
+        let rows: String = (0..100).map(|i| format!("Device {i},,admin,pw,\n")).collect();
+        assert_eq!(import(&conn, &chromium(&rows), 1).unwrap().entries, 100);
+        assert_eq!(import(&conn, &chromium(&rows), 2).unwrap().skipped_duplicates, 100);
+    }
+
+    #[test]
+    fn entry_with_a_blank_url_field_counts_as_without_a_site() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &chromium("Router,,admin,pw,\n"), 1).unwrap();
+        let id: String = conn.query_row("SELECT id FROM entries", [], |r| r.get(0)).unwrap();
+        let mut sort = 9;
+        insert_field(&conn, &id, Some("tpl_url"), "URL", " ", false, "url", &mut sort).unwrap();
+        assert_eq!(import(&conn, &chromium("Router,,admin,pw,\n"), 2).unwrap().skipped_duplicates, 1);
+        insert_field(&conn, &id, None, "URL 2", "https://r.com", false, "url", &mut sort).unwrap();
+        assert_eq!(import(&conn, &chromium("Router,,admin,pw,\n"), 3).unwrap().entries, 1);
+    }
+
+    #[test]
+    fn entry_with_a_huge_product_of_fields_still_matches() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &chromium("A,https://a.com,u,p,\n"), 1).unwrap();
+        let id: String = conn.query_row("SELECT id FROM entries", [], |r| r.get(0)).unwrap();
+        let mut sort = 9;
+        for i in 0..150 {
+            insert_field(&conn, &id, None, "URL", &format!("https://h{i}.com"), false, "url", &mut sort).unwrap();
+            insert_field(&conn, &id, None, "S", &format!("s{i}"), true, "secret", &mut sort).unwrap();
+        }
+        let rep = import(&conn, &chromium("A,https://a.com,u,p,\nH,https://h5.com,u,p,\n"), 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 2));
+    }
+
+    #[test]
+    fn too_many_rows_are_rejected() {
+        let csv = |rows: usize| format!("name,url,username,password\n{}", "a\n".repeat(rows));
+        assert_eq!(parse(csv(MAX_BROWSER_CSV_ROWS).as_bytes()).unwrap().rows.len(), MAX_BROWSER_CSV_ROWS);
+        assert!(matches!(
+            parse(csv(MAX_BROWSER_CSV_ROWS + 1).as_bytes()),
+            Err(VaultError::BrowserCsvTooManyItems)
+        ));
+    }
+
+    /// A large import goes around the index triggers; the index and the
+    /// schema must end up as with them.
+    #[test]
+    fn large_import_keeps_the_search_index_and_schema() {
+        let conn = db::create_fresh().unwrap();
+        let schema = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT type || name || rootpage || COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = schema(&conn);
+        let rows: String = (0..200).map(|i| format!("Site{i},https://s{i}.com,user{i},p,\n")).collect();
+        assert_eq!(import(&conn, &chromium(&rows), 1).unwrap().entries, 200);
+        assert_eq!(schema(&conn), before);
+        for (word, hits) in [("user7", 1), ("Site199", 1), ("Username", 200)] {
+            let n: i64 = conn
+                .query_row("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH ?1", [word], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, hits, "{word}");
+        }
     }
 
     #[test]

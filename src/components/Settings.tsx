@@ -934,6 +934,7 @@ export function Settings() {
     browser_csv_unknown_format: "settings.browserCsvErrUnknown",
     browser_csv_invalid: "settings.browserCsvErrInvalid",
     browser_csv_too_large: "settings.browserCsvErrTooLarge",
+    browser_csv_too_many_items: "settings.importErrTooManyItems",
     browser_csv_bitwarden: "settings.browserCsvErrBitwarden",
     vault_too_large: "errors.vaultTooLarge",
   };
@@ -971,6 +972,7 @@ export function Settings() {
     bitwarden_encrypted: "settings.bitwardenErrEncrypted",
     bitwarden_invalid: "settings.bitwardenErrInvalid",
     bitwarden_too_large: "settings.bitwardenErrTooLarge",
+    bitwarden_too_many_items: "settings.importErrTooManyItems",
     vault_too_large: "errors.vaultTooLarge",
   };
   const [bitwardenBusy, setBitwardenBusy] = useState(false);

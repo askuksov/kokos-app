@@ -386,6 +386,7 @@ pub fn import(conn: &Connection, b: &ExportBundle, now: i64) -> Result<ImportRep
     use std::collections::HashMap;
     let mut rep = ImportReport::default();
     let tx = conn.unchecked_transaction()?;
+    let fts = crate::db::fts::suspend(&tx, b.data.entries.iter().map(|e| 1 + e.fields.len()).sum())?;
 
     let mut folder_map: HashMap<String, String> = HashMap::new();
     // Bundle id -> (depth below root, new parent id); top-level folders are depth 1.
@@ -563,6 +564,7 @@ pub fn import(conn: &Connection, b: &ExportBundle, now: i64) -> Result<ImportRep
         }
     }
 
+    fts.resume(&tx)?;
     tx.commit()?;
     Ok(rep)
 }
