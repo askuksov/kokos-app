@@ -12,7 +12,7 @@ pub const MAX_ATTACHMENT_SIZE: usize = 10 * 1024 * 1024;
 /// Largest database image an `add` may grow to: the saved file must stay
 /// under `vault::MAX_VAULT_FILE_SIZE` or `open()` rejects it, so leave
 /// 64 MiB of headroom for row/page overhead and the container overhead.
-const MAX_DB_IMAGE_BYTES: i64 =
+pub(crate) const MAX_DB_IMAGE_BYTES: i64 =
     crate::vault::MAX_VAULT_FILE_SIZE as i64 - 64 * 1024 * 1024;
 
 /// Current size of the serialized database image (what the vault saves),

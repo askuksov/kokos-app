@@ -4138,13 +4138,14 @@ pub async fn import_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
                 .ok_or(kokos_core::error::VaultError::ImportUnsupported)?;
             let raw = String::from_utf8(raw_bytes).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
             let bundle = kokos_core::portable::parse(&raw)?;
-            let report = kokos_core::portable::import(&v.conn, &bundle, now)?;
             // Audit first: the save then writes the row with the import. A
             // row appended after it would live only in memory until the
             // next save, and `close_vault` drops the vault without one.
-            let _ = v.audit("imported", Some(&format!("json:{}", report.entries)));
-            vault::save(&mut v)?;
-            Ok(report)
+            vault::save_or_restore(&mut v, |v| {
+                let report = kokos_core::portable::import(&v.conn, &bundle, now)?;
+                let _ = v.audit("imported", Some(&format!("json:{}", report.entries)));
+                Ok(report)
+            })
         })();
         (v, outcome)
     })
@@ -4193,13 +4194,14 @@ pub async fn import_kdbx(app: tauri::AppHandle, state: State<'_, AppState>, vaul
                 .map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?
                 .ok_or(kokos_core::error::VaultError::KdbxTooLarge)?;
             let tree = kokos_core::kdbx::open(&bytes, &password)?;
-            let report = kokos_core::kdbx::import(&v.conn, &tree, now)?;
             // Audit first: the save then writes the row with the import. A
             // row appended after it would live only in memory until the
             // next save, and `close_vault` drops the vault without one.
-            let _ = v.audit("imported", Some(&format!("kdbx:{}", report.entries)));
-            vault::save(&mut v)?;
-            Ok(report)
+            vault::save_or_restore(&mut v, |v| {
+                let report = kokos_core::kdbx::import(&v.conn, &tree, now)?;
+                let _ = v.audit("imported", Some(&format!("kdbx:{}", report.entries)));
+                Ok(report)
+            })
         })();
         (v, outcome)
     })
@@ -4254,13 +4256,14 @@ pub async fn import_browser_csv(
                     .ok_or(VaultError::BrowserCsvTooLarge)?,
             );
             let parsed = kokos_core::browser_csv::parse(&bytes)?;
-            let report = kokos_core::browser_csv::import(&v.conn, &parsed, now)?;
             // Audit first: the save then writes the row with the import. A
             // row appended after it would live only in memory until the
             // next save, and `close_vault` drops the vault without one.
-            let _ = v.audit("imported", Some(&format!("browser_csv:{}:{}", report.format, report.entries)));
-            vault::save(&mut v)?;
-            Ok(report)
+            vault::save_or_restore(&mut v, |v| {
+                let report = kokos_core::browser_csv::import(&v.conn, &parsed, now)?;
+                let _ = v.audit("imported", Some(&format!("browser_csv:{}:{}", report.format, report.entries)));
+                Ok(report)
+            })
         })();
         (v, outcome)
     })
@@ -4315,13 +4318,14 @@ pub async fn import_bitwarden(
                     .ok_or(VaultError::BitwardenTooLarge)?,
             );
             let parsed = kokos_core::bitwarden::parse(&bytes)?;
-            let report = kokos_core::bitwarden::import(&v.conn, &parsed, now)?;
             // Audit first: the save then writes the row with the import. A
             // row appended after it would live only in memory until the
             // next save, and `close_vault` drops the vault without one.
-            let _ = v.audit("imported", Some(&format!("bitwarden:{}:{}", report.format, report.entries)));
-            vault::save(&mut v)?;
-            Ok(report)
+            vault::save_or_restore(&mut v, |v| {
+                let report = kokos_core::bitwarden::import(&v.conn, &parsed, now)?;
+                let _ = v.audit("imported", Some(&format!("bitwarden:{}:{}", report.format, report.entries)));
+                Ok(report)
+            })
         })();
         (v, outcome)
     })
@@ -4364,22 +4368,16 @@ pub async fn ai_text_import_commit(
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<TextImportReport, VaultError> {
             validate_commit_types(&proposal)?;
-            let folder_ids = resolve_commit_folders(&v.conn, &proposal, now)?;
-            let entries = build_new_entries(&proposal, &folder_ids)?;
-            let mut imported = 0u32;
-            let mut failed = 0u32;
-            for ne in entries {
-                match kokos_core::entries::create(&v.conn, ne, now) {
-                    Ok(_) => imported += 1,
-                    Err(_) => failed += 1,
-                }
-            }
             // Audit first: the save then writes the row with the import. A
             // row appended after it would live only in memory until the
             // next save, and `close_vault` drops the vault without one.
-            let _ = v.audit("imported", Some(&format!("text:{}", imported)));
-            vault::save(&mut v)?;
-            Ok(TextImportReport { imported, failed })
+            vault::save_or_restore(&mut v, |v| {
+                let folder_ids = resolve_commit_folders(&v.conn, &proposal, now)?;
+                let entries = build_new_entries(&proposal, &folder_ids)?;
+                let report = kokos_core::entries::create_batch(&v.conn, entries, now)?;
+                let _ = v.audit("imported", Some(&format!("text:{}", report.created)));
+                Ok(TextImportReport { imported: report.created, failed: report.failed })
+            })
         })();
         for e in &mut proposal.entries {
             for f in &mut e.fields {
@@ -6284,6 +6282,9 @@ pub async fn copy_entries_to_vault(
             None if s.is_locked() => return Err("copy_source_locked".to_string()),
             None => return Err("vault_busy".to_string()),
         };
+        // Sizes first: what cannot fit the target must not be loaded at all.
+        let target = reg.get(&target_vault_id).and_then(|s| s.vault.as_ref()).map(|t| &t.conn);
+        kokos_core::transfer::check_copy_fits(&v.conn, &ids, target).map_err(copy_error)?;
         let bundle = kokos_core::transfer::snapshot(&v.conn, &ids).map_err(copy_error)?;
         (bundle, vault_file_stem(&v.path))
     };
@@ -6299,19 +6300,15 @@ pub async fn copy_entries_to_vault(
     let (v, result) = tauri::async_runtime::spawn_blocking(move || {
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<kokos_core::transfer::CopyReport, VaultError> {
-            let report = kokos_core::transfer::import_bundle(&v.conn, &bundle, target_folder_id.as_deref(), now)?;
-            // Audit first: the save then writes the row with the copy.
-            let _ = v.audit(
-                "entries_copied_in",
-                Some(&format!("count={} source={}", report.copied.len(), source_stem)),
-            );
-            if let Err(e) = vault::save(&mut v) {
-                // Not on disk: take the copies back out of memory too, so the
-                // next save does not persist them and a retry does not double them.
-                let _ = kokos_core::transfer::discard_copies(&v.conn, &report.copied);
-                return Err(e);
-            }
-            Ok(report)
+            vault::save_or_restore(&mut v, |v| {
+                let report = kokos_core::transfer::import_bundle(&v.conn, &bundle, target_folder_id.as_deref(), now)?;
+                // Audit first: the save then writes the row with the copy.
+                let _ = v.audit(
+                    "entries_copied_in",
+                    Some(&format!("count={} source={}", report.copied.len(), source_stem)),
+                );
+                Ok(report)
+            })
         })();
         drop(bundle);
         (v, outcome)

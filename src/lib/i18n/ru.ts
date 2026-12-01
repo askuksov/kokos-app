@@ -460,6 +460,7 @@ export const ru: Record<string, string> = {
   "settings.browserCsvErrTooLarge": "Файл слишком большой для импорта.",
   "settings.browserCsvErrGeneric": "Импорт не удался.",
   "settings.browserCsvErrBitwarden": "Это экспорт из Bitwarden — воспользуйтесь «Импортом из Bitwarden».",
+  "settings.importErrTooManyItems": "В файле слишком много записей для импорта (больше 50 000).",
   "settings.importBitwardenLabel": "Импорт из Bitwarden",
   "settings.importBitwardenHint": "Незашифрованный экспорт Bitwarden в .json или .csv: логины, заметки, карты, личные данные и папки. Записи, которые уже есть в хранилище, пропускаются. Passkeys и коллекции организаций не переносятся.",
   "settings.importBitwardenBtn": "Выбрать файл…",

@@ -218,6 +218,47 @@ pub fn bundle_size(bundle: &EntryBundle) -> i64 {
         .fold(0i64, i64::saturating_add)
 }
 
+/// What `bundle_size` will be for `ids`, from lengths alone: no blob or value
+/// is read, so it is cheap however much the selection holds. Unknown ids add
+/// nothing; `snapshot` is what rejects them.
+fn selection_size(conn: &Connection, ids: &[String]) -> Result<i64> {
+    let mut stmt = conn.prepare(
+        "SELECT (SELECT COALESCE(SUM(octet_length(a.data) + octet_length(a.filename)), 0)
+                 FROM attachments a WHERE a.entry_id = e.id)
+              + COALESCE((SELECT octet_length(i.data) FROM icons i WHERE i.id = e.icon_id), 0)
+              + 2 * (octet_length(e.title) + COALESCE(octet_length(e.notes), 0)
+                     + (SELECT COALESCE(SUM(octet_length(f.name) + COALESCE(octet_length(f.value), 0)), 0)
+                        FROM entry_fields f WHERE f.entry_id = e.id)
+                     + (SELECT COALESCE(SUM(octet_length(t.name)), 0)
+                        FROM entry_tags et JOIN tags t ON t.id = et.tag_id
+                        WHERE et.entry_id = e.id AND t.name != ?2))
+         FROM entries e WHERE e.id = ?1 AND e.is_deleted = 0",
+    )?;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut total = 0i64;
+    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+        let size: Option<i64> =
+            stmt.query_row(params![id, crate::tags::FAVORITE_TAG], |r| r.get(0)).optional()?;
+        total = total.saturating_add(size.unwrap_or(0));
+    }
+    Ok(total)
+}
+
+/// `CopyTooLarge` when copying `ids` would break the budget `import_bundle`
+/// enforces, before `snapshot` loads anything. Without a `target` (it is on
+/// loan) only the selection itself is measured.
+pub fn check_copy_fits(source: &Connection, ids: &[String], target: Option<&Connection>) -> Result<()> {
+    check_copy_fits_within(source, ids, target, crate::attachments::MAX_DB_IMAGE_BYTES)
+}
+
+fn check_copy_fits_within(source: &Connection, ids: &[String], target: Option<&Connection>, budget: i64) -> Result<()> {
+    let image = target.map_or(Ok(0), crate::attachments::db_image_bytes)?;
+    if image.saturating_add(selection_size(source, ids)?) > budget {
+        return Err(VaultError::CopyTooLarge);
+    }
+    Ok(())
+}
+
 /// `CopyTooLarge` when adding `add` bytes would grow the target past the
 /// database budget that `attachments::add` enforces.
 pub(crate) fn check_budget(conn: &Connection, add: i64) -> Result<()> {
@@ -242,6 +283,7 @@ pub fn import_bundle(
     check_budget(conn, bundle_size(bundle))?;
 
     let tx = conn.unchecked_transaction()?;
+    let fts = crate::db::fts::suspend(&tx, bundle.entries.iter().map(|e| 1 + e.fields.len()).sum())?;
     let mut report = CopyReport::default();
     let mut tag_ids: HashMap<String, Option<String>> = HashMap::new();
     let mut tpl_ids: HashMap<(String, String), Option<String>> = HashMap::new();
@@ -253,6 +295,7 @@ pub fn import_bundle(
             report.relations_dropped += 1;
         }
     }
+    fts.resume(&tx)?;
     tx.commit()?;
     Ok(report)
 }
@@ -401,33 +444,6 @@ fn resolve_tag(tx: &Connection, t: &BundledTag) -> Result<Option<String>> {
     }
     let color = t.color.as_deref().filter(|c| crate::tags::is_valid_color(c));
     Ok(Some(crate::tags::create(tx, &t.name, color)?.id))
-}
-
-/// Removes the entries an `import_bundle` just added, with the icons it made
-/// for them, when the save that should have persisted them failed: the copy
-/// then leaves the target exactly as before, instead of waiting in memory for
-/// the next save (and turning a retry into a duplicate). Tags it created stay;
-/// an unused tag is harmless. Field rows, tag links and attachments go with
-/// the entries (`ON DELETE CASCADE`).
-pub fn discard_copies(conn: &Connection, copied: &[String]) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    for id in copied {
-        let icon: Option<String> = tx
-            .query_row("SELECT icon_id FROM entries WHERE id = ?1", [id], |r| r.get(0))
-            .optional()?
-            .flatten();
-        tx.execute("DELETE FROM entries WHERE id = ?1", [id])?;
-        if let Some(icon) = icon {
-            tx.execute(
-                "DELETE FROM icons WHERE id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM entries WHERE icon_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM folders WHERE icon_id = ?1)",
-                [&icon],
-            )?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -781,6 +797,35 @@ mod tests {
     }
 
     #[test]
+    fn size_precheck_agrees_with_the_bundle() {
+        let (src, dst) = vaults();
+        let id = seed_login(&src, "Почта", None);
+        let other = seed_login(&src, "Other", None);
+        crate::attachments::add(&src, &id, "файл.bin", None, &[0u8; 300], NOW).unwrap();
+        insert_icon(&src, "icon-1", &[1u8; 20]);
+        src.execute("UPDATE entries SET icon_id = 'icon-1' WHERE id = ?1", [&id]).unwrap();
+        let tag = crate::tags::create(&src, "Work", None).unwrap();
+        crate::tags::set_entry_tags(&src, &id, &[tag.id], NOW).unwrap();
+        crate::tags::toggle_favorite(&src, &id, NOW).unwrap();
+
+        let ids = [id.clone(), other, id];
+        let size = selection_size(&src, &ids).unwrap();
+        assert_eq!(size, bundle_size(&snapshot(&src, &ids).unwrap()));
+        assert!(check_copy_fits(&src, &ids, Some(&dst)).is_ok());
+        assert!(check_copy_fits(&src, &ids, None).is_ok());
+
+        let image = crate::attachments::db_image_bytes(&dst).unwrap();
+        let too_large = |target, budget| {
+            matches!(check_copy_fits_within(&src, &ids, target, budget), Err(VaultError::CopyTooLarge))
+        };
+        assert!(!too_large(Some(&dst), image + size));
+        assert!(too_large(Some(&dst), image + size - 1), "the target's own size counts");
+        assert!(!too_large(None, size));
+        assert!(too_large(None, size - 1));
+        assert_eq!(selection_size(&src, &["no-such-id".into()]).unwrap(), 0);
+    }
+
+    #[test]
     fn target_folder_is_used() {
         let (src, dst) = vaults();
         let src_folder = crate::folders::create(&src, "Source only", None, NOW).unwrap();
@@ -805,21 +850,5 @@ mod tests {
             .query_row("SELECT id FROM entries_fts WHERE entries_fts MATCH 'Searchable'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(hit, report.copied[0]);
-    }
-
-    #[test]
-    fn discard_copies_leaves_the_target_as_before() {
-        let (src, dst) = vaults();
-        let id = seed_login(&src, "Mail", None);
-        insert_icon(&src, "ic1", b"png");
-        src.execute("UPDATE entries SET icon_id = 'ic1' WHERE id = ?1", [&id]).unwrap();
-        let (entries, fields, icons) = (count(&dst, "entries"), count(&dst, "entry_fields"), count(&dst, "icons"));
-        let bundle = snapshot(&src, &[id]).unwrap();
-        let report = import_bundle(&dst, &bundle, None, NOW).unwrap();
-        assert_eq!(count(&dst, "entries"), entries + 1);
-        discard_copies(&dst, &report.copied).unwrap();
-        assert_eq!(count(&dst, "entries"), entries);
-        assert_eq!(count(&dst, "entry_fields"), fields, "field rows go with the entry");
-        assert_eq!(count(&dst, "icons"), icons, "the icon made for the copy goes too");
     }
 }

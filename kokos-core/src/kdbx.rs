@@ -233,9 +233,16 @@ fn lower_binaries(_e: &keepass::db::Entry) -> Vec<KdbxBinary> {
 pub fn import(conn: &Connection, tree: &KdbxTree, now: i64) -> Result<ImportReport> {
     let mut rep = ImportReport::default();
     let tx = conn.unchecked_transaction()?;
+    let fts = crate::db::fts::suspend(&tx, row_count(&tree.root))?;
     import_group(&tx, &tree.root, Some("root"), Some("root"), now, &mut rep)?;
+    fts.resume(&tx)?;
     tx.commit()?;
     Ok(rep)
+}
+
+/// Entries plus at least the fields they bring (a login has about three more).
+fn row_count(g: &KdbxGroup) -> usize {
+    g.entries.iter().map(|e| 4 + e.custom.len()).sum::<usize>() + g.groups.iter().map(row_count).sum::<usize>()
 }
 
 fn import_group(

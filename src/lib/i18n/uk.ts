@@ -460,6 +460,7 @@ export const uk: Record<string, string> = {
   "settings.browserCsvErrTooLarge": "Файл завеликий для імпорту.",
   "settings.browserCsvErrGeneric": "Імпорт не вдався.",
   "settings.browserCsvErrBitwarden": "Це експорт із Bitwarden — скористайтеся «Імпортом із Bitwarden».",
+  "settings.importErrTooManyItems": "У файлі забагато записів для імпорту (понад 50 000).",
   "settings.importBitwardenLabel": "Імпорт із Bitwarden",
   "settings.importBitwardenHint": "Незашифрований експорт Bitwarden у .json або .csv: логіни, нотатки, картки, особисті дані й папки. Записи, які вже є в сховищі, пропускаються. Passkeys і колекції організацій не переносяться.",
   "settings.importBitwardenBtn": "Вибрати файл…",

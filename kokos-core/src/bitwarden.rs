@@ -16,14 +16,14 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection};
-use serde::de::IgnoredAny;
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::browser_csv::dup_key;
 use crate::error::{Result, VaultError};
 use crate::kdbx::{insert_field, totp_uri};
+use crate::login_match::{dup_key, feed, field_detail, notes_detail, Detail, KnownLogins};
 
 /// Largest export accepted. JSON is verbose, so the cap is above the browser
 /// CSV one; an export never carries attachments.
@@ -36,22 +36,19 @@ const FALLBACK_TITLE: &str = "Imported item";
 /// segments stay joined in the last folder's name.
 const MAX_FOLDER_DEPTH: usize = 32;
 
-/// Most fields one item keeps, URIs included. Every field insert rebuilds the
-/// entry's search row, so the cost grows with the square of the count, and the
-/// vault is on loan meanwhile. What is over the limit is counted in the report.
+/// Most items, and most folders, accepted: a three-byte `{},` costs hundreds
+/// of bytes in memory.
+pub const MAX_BITWARDEN_ITEMS: usize = 50_000;
+
+/// Most fields one item keeps, URIs included. Every later field edit rebuilds
+/// the entry's search row from all of them. What is over the limit is counted
+/// in the report.
 const MAX_ITEM_FIELDS: usize = 200;
 /// Most URIs one login keeps, so they cannot crowd out its TOTP.
 const MAX_ITEM_URIS: usize = 100;
 
 /// Longest folder path kept, in characters: every item carries a copy.
 const MAX_FOLDER_CHARS: usize = 512;
-
-/// Most entries with the same site, username and password one login is
-/// compared with; beyond that it is imported.
-const MAX_LOGIN_CANDIDATES: usize = 64;
-
-/// Most site, username and password combinations read from one entry.
-const MAX_ENTRY_KEYS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitwardenFormat {
@@ -263,6 +260,7 @@ pub fn parse(bytes: &[u8]) -> Result<BitwardenExport> {
 
 /// Only the top-level flags and whether `items` exists: read first, so an
 /// encrypted export is named as such whatever its other values look like.
+/// `IgnoredAny` stores nothing, so this pass costs no memory per item.
 #[derive(Deserialize)]
 struct JsonProbe {
     #[serde(default)]
@@ -273,12 +271,120 @@ struct JsonProbe {
     items: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+/// Holds no secrets itself: folders and items wipe themselves when dropped.
+#[derive(Deserialize)]
 struct JsonExport {
     #[serde(default)]
-    folders: Option<Vec<JsonFolder>>,
+    folders: Option<CappedList<JsonFolder>>,
     #[serde(default)]
-    items: Option<Vec<JsonItem>>,
+    items: Option<CappedList<JsonItem>>,
+}
+
+/// An array read up to `MAX_BITWARDEN_ITEMS` elements. The rest is skipped
+/// without being stored, and only `over` tells that there was more.
+struct CappedList<T> {
+    list: Vec<T>,
+    over: bool,
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CappedList<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct ListVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ListVisitor<T> {
+            type Value = CappedList<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = CappedList { list: Vec::new(), over: false };
+                while out.list.len() < MAX_BITWARDEN_ITEMS {
+                    match seq.next_element()? {
+                        Some(v) => out.list.push(v),
+                        None => return Ok(out),
+                    }
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    out.over = true;
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_seq(ListVisitor(std::marker::PhantomData))
+    }
+}
+
+/// The custom fields of one item that can be imported: one with a value, and
+/// not a linked one (an alias of the login's own username or password). An
+/// item keeps at most `MAX_ITEM_FIELDS`, so more are counted, not stored.
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct JsonFields {
+    list: Vec<JsonField>,
+    over: u32,
+}
+
+impl<'de> Deserialize<'de> for JsonFields {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = JsonFields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of fields")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<JsonFields, A::Error> {
+                let mut out = JsonFields { list: Vec::new(), over: 0 };
+                while let Some(field) = seq.next_element::<JsonField>()? {
+                    if field.kind == Some(3) || s(&field.value).is_empty() {
+                        continue;
+                    }
+                    if out.list.len() < MAX_ITEM_FIELDS {
+                        out.list.push(field);
+                    } else {
+                        out.over = out.over.saturating_add(1);
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_seq(FieldsVisitor)
+    }
+}
+
+/// The non-blank addresses of one login.
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct JsonUris(Vec<String>);
+
+impl<'de> Deserialize<'de> for JsonUris {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct UrisVisitor;
+
+        impl<'de> Visitor<'de> for UrisVisitor {
+            type Value = JsonUris;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of addresses")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<JsonUris, A::Error> {
+                let mut out = JsonUris(Vec::new());
+                while let Some(mut u) = seq.next_element::<JsonUri>()? {
+                    if let Some(uri) = u.uri.take().filter(|u| !u.trim().is_empty()) {
+                        out.0.push(uri);
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_seq(UrisVisitor)
+    }
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -303,15 +409,21 @@ struct JsonItem {
     #[serde(default)]
     favorite: Option<bool>,
     #[serde(default)]
-    fields: Option<Vec<JsonField>>,
+    fields: Option<JsonFields>,
+    // Boxed: an item has one of these at most, and an empty item should not
+    // pay for all of them. Each wipes itself when dropped.
     #[serde(default)]
-    login: Option<JsonLogin>,
+    #[zeroize(skip)]
+    login: Option<Box<JsonLogin>>,
     #[serde(default)]
-    card: Option<JsonCard>,
+    #[zeroize(skip)]
+    card: Option<Box<JsonCard>>,
     #[serde(default)]
-    identity: Option<JsonIdentity>,
+    #[zeroize(skip)]
+    identity: Option<Box<JsonIdentity>>,
     #[serde(default)]
-    ssh_key: Option<JsonSshKey>,
+    #[zeroize(skip)]
+    ssh_key: Option<Box<JsonSshKey>>,
     /// Only counted; the old passwords are never read.
     #[serde(default)]
     #[zeroize(skip)]
@@ -332,7 +444,7 @@ struct JsonField {
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct JsonLogin {
     #[serde(default)]
-    uris: Option<Vec<JsonUri>>,
+    uris: Option<JsonUris>,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
@@ -433,34 +545,34 @@ fn parse_json(text: &str) -> Result<BitwardenExport> {
         return Err(VaultError::BitwardenUnknownFormat);
     }
     let export: JsonExport = serde_json::from_str(text).map_err(|_| VaultError::BitwardenInvalid)?;
+    if export.items.as_ref().is_some_and(|l| l.over) || export.folders.as_ref().is_some_and(|l| l.over) {
+        return Err(VaultError::BitwardenTooManyItems);
+    }
+    let json_items: &[JsonItem] = export.items.as_ref().map_or(&[], |l| &l.list);
 
     let folder_names: HashMap<&str, &str> = export
         .folders
         .iter()
-        .flatten()
+        .flat_map(|l| &l.list)
         .filter_map(|f| Some((f.id.as_deref()?, f.name.as_deref()?)))
         .collect();
 
     let mut items = Vec::new();
     let mut skipped_unsupported = 0;
-    for it in export.items.iter().flatten() {
+    for it in json_items {
         let folder = it.folder_id.as_deref().and_then(|id| folder_names.get(id)).copied().unwrap_or("");
         match json_item(it, folder) {
             Some(item) => items.push(item),
             None => skipped_unsupported += 1,
         }
     }
-    let passkeys_not_imported = export
-        .items
+    let passkeys_not_imported = json_items
         .iter()
-        .flatten()
         .filter(|it| it.kind == Some(1))
         .filter(|it| it.login.as_ref().and_then(|l| l.passkeys.as_ref()).is_some_and(|p| !p.is_empty()))
         .count();
-    let histories_not_imported = export
-        .items
+    let histories_not_imported = json_items
         .iter()
-        .flatten()
         .filter(|it| it.password_history.as_ref().is_some_and(|h| !h.is_empty()))
         .count();
     Ok(BitwardenExport {
@@ -486,8 +598,8 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
                 login
                     .and_then(|l| l.uris.as_ref())
                     .into_iter()
-                    .flatten()
-                    .map(|u| s(&u.uri)),
+                    .flat_map(|u| &u.0)
+                    .map(String::as_str),
             );
             let title = title_for(name, uris.first().copied());
             b.login(
@@ -506,7 +618,7 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
         }
         // Card: field names match the card template of a new entry.
         3 => {
-            let c = it.card.as_ref();
+            let c = it.card.as_deref();
             let get = |f: fn(&JsonCard) -> &Option<String>| c.map(|c| s(f(c))).unwrap_or("");
             b.push(None, "Cardholder name", get(|c| &c.cardholder_name), false, "text");
             b.push(None, "Card number", get(|c| &c.number), false, "text");
@@ -554,14 +666,11 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
         }
         _ => return None,
     };
-    for f in it.fields.iter().flatten() {
-        match f.kind.unwrap_or(0) {
-            // Linked: an alias of the login's own username/password, which
-            // is already imported; it has no value of its own.
-            3 => continue,
-            1 => b.custom(s(&f.name), s(&f.value), true),
-            _ => b.custom(s(&f.name), s(&f.value), false),
+    if let Some(fields) = it.fields.as_ref() {
+        for f in &fields.list {
+            b.custom(s(&f.name), s(&f.value), f.kind == Some(1));
         }
+        b.dropped = b.dropped.saturating_add(fields.over);
     }
     Some(b.finish(entry_type, title, notes, favorite, folder))
 }
@@ -620,29 +729,29 @@ pub(crate) fn is_csv_header(header: &[String]) -> bool {
 /// value may itself span lines: a line without the separator continues the
 /// value before it. (A continuation that contains `: ` cannot be told from a
 /// new field and becomes one; its text is kept either way.) Text before the
-/// first field is kept under an empty name. Slices of the cell: the file is
-/// untrusted, so no buffer is sized per field.
-fn csv_custom_fields(cell: &str) -> Vec<(&str, &str)> {
-    // (start of the line, name, start of the value)
-    let mut starts: Vec<(usize, &str, usize)> = Vec::new();
+/// first field is kept under an empty name. Slices of the cell, one at a time:
+/// the file is untrusted, so nothing is stored per field.
+fn csv_custom_fields<'a>(cell: &'a str, mut each: impl FnMut(&'a str, &'a str)) {
+    let mut emit = |name: &'a str, value: &'a str| match name {
+        "" => {
+            let loose = value.trim_matches(['\r', '\n']);
+            if !loose.trim().is_empty() {
+                each("", loose);
+            }
+        }
+        _ => each(name, value.trim_end_matches(['\r', '\n'])),
+    };
+    // Name and start of the field being read.
+    let mut current = ("", 0);
     let mut pos = 0;
     for line in cell.split_inclusive('\n') {
         if let Some((name, _)) = line.split_once(": ") {
-            starts.push((pos, name, pos + name.len() + 2));
+            emit(current.0, &cell[current.1..pos]);
+            current = (name, pos + name.len() + 2);
         }
         pos += line.len();
     }
-    let first = starts.first().map_or(cell.len(), |s| s.0);
-    let mut out = Vec::with_capacity(starts.len() + 1);
-    let loose = cell[..first].trim_matches(['\r', '\n']);
-    if !loose.trim().is_empty() {
-        out.push(("", loose));
-    }
-    for (i, &(_, name, from)) in starts.iter().enumerate() {
-        let to = starts.get(i + 1).map_or(cell.len(), |s| s.0);
-        out.push((name, cell[from..to].trim_end_matches(['\r', '\n'])));
-    }
-    out
+    emit(current.0, &cell[current.1..]);
 }
 
 fn csv_columns(header: &[String]) -> Result<CsvColumns> {
@@ -717,8 +826,9 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         };
         // The field type is lost in the CSV export, so every custom field
         // comes back as text.
-        for (fname, fvalue) in csv_custom_fields(get(Some(cols.fields))) {
-            b.custom(fname, fvalue, false);
+        csv_custom_fields(get(Some(cols.fields)), |fname, fvalue| b.custom(fname, fvalue, false));
+        if items.len() >= MAX_BITWARDEN_ITEMS {
+            return Err(VaultError::BitwardenTooManyItems);
         }
         items.push(b.finish(entry_type, title, notes, favorite, folder));
     }
@@ -726,12 +836,6 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
 }
 
 // ---- import ----
-
-/// Length-prefixed so the hashed parts stay apart whatever they contain.
-fn feed(h: &mut Sha256, part: &str) {
-    h.update((part.len() as u64).to_le_bytes());
-    h.update(part.as_bytes());
-}
 
 fn content_hasher(entry_type: &str, title: &str, notes: &str) -> Sha256 {
     let mut h = Sha256::new();
@@ -818,203 +922,12 @@ fn login_keys(item: &BitwardenItem) -> Option<Vec<[u8; 32]>> {
     (!keys.is_empty()).then_some(keys)
 }
 
-type Detail = [u8; 32];
-
-fn detail(kind: &str, name: &str, value: &str) -> Detail {
-    let mut h = Sha256::new();
-    feed(&mut h, kind);
-    feed(&mut h, name);
-    feed(&mut h, value);
-    h.finalize().into()
-}
-
-/// The service a URL points at: userinfo, host without `www.`, port unless it
-/// is the scheme's default, query and fragment (either may name a tenant).
-/// Scheme and path are left out, they differ between exporters. A URL with no
-/// http(s) host counts verbatim.
-fn url_service(url: &str) -> Zeroizing<String> {
-    let url = url.trim();
-    let Some(host) = crate::url_match::host_of(url) else {
-        return Zeroizing::new(url.to_string());
-    };
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-    let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
-    let port = match host_port.rsplit_once(']') {
-        Some((_, after)) => after.strip_prefix(':').unwrap_or(""),
-        None => host_port.split_once(':').map_or("", |(_, p)| p),
-    };
-    let secure = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss");
-    let plain = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws");
-    let port = if (port == "443" && secure) || (port == "80" && plain) { "" } else { port };
-    let host = host.strip_prefix("www.").unwrap_or(&host);
-    let extra = rest.find(['?', '#']).map_or("", |i| &rest[i..]);
-    Zeroizing::new(format!("{userinfo}@{host}:{port}{extra}"))
-}
-
-/// What a field adds to a login besides its username and password, hashed.
-fn field_detail(template_id: Option<&str>, field_type: &str, name: &str, value: &str) -> Option<Detail> {
-    if value.is_empty() || matches!(template_id, Some("tpl_username" | "tpl_password")) {
-        return None;
-    }
-    if template_id == Some("tpl_url") || field_type == "url" {
-        return Some(detail("url", "", &url_service(value)));
-    }
-    if template_id == Some("tpl_totp") || field_type == "otp" {
-        return Some(match crate::totp::parse(value) {
-            Ok(p) => p.fingerprint(),
-            Err(_) => detail("totp", "", value),
-        });
-    }
-    Some(detail("field", name, value))
-}
-
-fn notes_detail(notes: &str) -> Option<Detail> {
-    let notes = notes.trim();
-    (!notes.is_empty()).then(|| detail("notes", "", notes))
-}
-
 fn item_details(item: &BitwardenItem) -> HashSet<Detail> {
     item.fields
         .iter()
         .filter_map(|f| field_detail(f.template_id, f.field_type, &f.name, &f.value))
         .chain(notes_detail(&item.notes))
         .collect()
-}
-
-/// Logins to compare with: those in the vault, then those just imported.
-struct KnownLogins {
-    details: Vec<HashSet<Detail>>,
-    by_key: HashMap<[u8; 32], Vec<usize>>,
-}
-
-/// The parts of a vault login its duplicate keys are made of.
-#[derive(Default)]
-struct LoginParts {
-    urls: Vec<Zeroizing<String>>,
-    usernames: Vec<Zeroizing<String>>,
-    passwords: Vec<Zeroizing<String>>,
-    username: Zeroizing<String>,
-    password: Zeroizing<String>,
-}
-
-impl LoginParts {
-    fn add(&mut self, template_id: Option<&str>, field_type: &str, name: &str, protected: bool, value: Zeroizing<String>) {
-        if template_id == Some("tpl_username") && self.username.is_empty() {
-            self.username = value.clone();
-        }
-        if template_id == Some("tpl_password") && self.password.is_empty() {
-            self.password = value.clone();
-        }
-        if template_id == Some("tpl_url") || field_type == "url" {
-            self.urls.push(value);
-        } else if crate::health::is_password_field("login", field_type, template_id) {
-            self.passwords.push(value);
-        } else if !protected
-            && (matches!(template_id, Some("tpl_username" | "tpl_email"))
-                || field_type == "email"
-                || (template_id.is_none()
-                    && field_type == "text"
-                    && matches!(name.to_lowercase().as_str(), "username" | "login" | "user" | "user name")))
-        {
-            self.usernames.push(value);
-        }
-    }
-
-    /// Every key the browser import would give this entry (same fields as
-    /// `browser_csv::existing_keys`), plus the one `login_keys` gives it, which
-    /// ignores other secrets and login-like fields. Too many combinations, and
-    /// only the latter remain.
-    fn for_each_key(&self, mut f: impl FnMut([u8; 32])) {
-        for u in &self.urls {
-            f(dup_key(u, &self.username, &self.password));
-        }
-        let total = self
-            .urls
-            .len()
-            .saturating_mul(self.usernames.len().max(1))
-            .saturating_mul(self.passwords.len().max(1));
-        if total > MAX_ENTRY_KEYS {
-            return;
-        }
-        let none = [Zeroizing::new(String::new())];
-        let names = if self.usernames.is_empty() { &none[..] } else { &self.usernames };
-        let words = if self.passwords.is_empty() { &none[..] } else { &self.passwords };
-        for u in &self.urls {
-            for n in names {
-                for p in words {
-                    f(dup_key(u, n, p));
-                }
-            }
-        }
-    }
-}
-
-impl KnownLogins {
-    /// Reads the live logins; only keys in `wanted` (the export's own) are kept.
-    fn load(conn: &Connection, wanted: &HashSet<[u8; 32]>) -> Result<Self> {
-        let mut known = KnownLogins { details: Vec::new(), by_key: HashMap::new() };
-        let mut stmt = conn.prepare(
-            "SELECT e.id, e.notes, f.template_id, f.field_type, f.name, f.value, f.is_protected
-             FROM entries e LEFT JOIN entry_fields f ON f.entry_id = e.id
-             WHERE e.is_deleted = 0 AND e.entry_type = 'login'
-             ORDER BY e.id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut current: Option<String> = None;
-        let mut parts = LoginParts::default();
-        let mut details = HashSet::new();
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            if current.as_deref() != Some(id.as_str()) {
-                if current.is_some() {
-                    known.add_parts(std::mem::take(&mut parts), std::mem::take(&mut details), wanted);
-                }
-                let notes = Zeroizing::new(r.get::<_, Option<String>>(1)?.unwrap_or_default());
-                details.extend(notes_detail(&notes));
-                current = Some(id);
-            }
-            let Some(name) = r.get::<_, Option<String>>(4)?.map(Zeroizing::new) else { continue };
-            let template_id: Option<String> = r.get(2)?;
-            let field_type = r.get::<_, Option<String>>(3)?.unwrap_or_default();
-            let value = Zeroizing::new(r.get::<_, Option<String>>(5)?.unwrap_or_default());
-            let protected = r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
-            details.extend(field_detail(template_id.as_deref(), &field_type, &name, &value));
-            parts.add(template_id.as_deref(), &field_type, &name, protected, value);
-        }
-        if current.is_some() {
-            known.add_parts(parts, details, wanted);
-        }
-        Ok(known)
-    }
-
-    fn add_parts(&mut self, parts: LoginParts, details: HashSet<Detail>, wanted: &HashSet<[u8; 32]>) {
-        let mut keys: HashSet<[u8; 32]> = HashSet::new();
-        parts.for_each_key(|k| {
-            if wanted.contains(&k) {
-                keys.insert(k);
-            }
-        });
-        if !keys.is_empty() {
-            self.add(keys, details);
-        }
-    }
-
-    /// Whether a known login with one of `keys` already holds all of `details`.
-    fn covers(&self, keys: &[[u8; 32]], details: &HashSet<Detail>) -> bool {
-        keys.iter()
-            .filter_map(|k| self.by_key.get(k))
-            .any(|list| list.iter().take(MAX_LOGIN_CANDIDATES).any(|&i| details.is_subset(&self.details[i])))
-    }
-
-    /// `keys` are distinct.
-    fn add(&mut self, keys: impl IntoIterator<Item = [u8; 32]>, details: HashSet<Detail>) {
-        let i = self.details.len();
-        self.details.push(details);
-        for k in keys {
-            self.by_key.entry(k).or_default().push(i);
-        }
-    }
 }
 
 /// Nothing worth an entry: no notes and no field besides URLs.
@@ -1075,6 +988,7 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
     let mut logins = KnownLogins::load(&tx, &wanted)?;
     let mut content_seen = existing_content_keys(&tx)?;
     let mut folder_ids = HashMap::new();
+    let fts = crate::db::fts::suspend(&tx, export.items.iter().map(|i| 1 + i.fields.len()).sum())?;
     for item in &export.items {
         // Counted for a skipped item too: what is over the limit is not in the
         // vault either way.
@@ -1100,6 +1014,7 @@ pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<B
         rep.entries += 1;
     }
     rep.folders_new = u32::try_from(folder_count(&tx)? - folders_before).unwrap_or(0);
+    fts.resume(&tx)?;
     tx.commit()?;
     Ok(rep)
 }
@@ -1264,6 +1179,43 @@ mod tests {
     }
 
     #[test]
+    fn too_many_items_or_folders_are_rejected() {
+        let list = |n: usize| vec!["{}"; n].join(",");
+        let json = |folders: usize, items: usize| {
+            format!(r#"{{"encrypted":false,"folders":[{}],"items":[{}]}}"#, list(folders), list(items))
+        };
+        let at_limit = parse(json(MAX_BITWARDEN_ITEMS, MAX_BITWARDEN_ITEMS).as_bytes()).unwrap();
+        assert_eq!(at_limit.skipped_unsupported as usize, MAX_BITWARDEN_ITEMS);
+        for (folders, items) in [(0, MAX_BITWARDEN_ITEMS + 1), (MAX_BITWARDEN_ITEMS + 1, 0)] {
+            assert!(matches!(parse(json(folders, items).as_bytes()), Err(VaultError::BitwardenTooManyItems)));
+        }
+        // An encrypted export is still named as such.
+        let encrypted = format!(r#"{{"encrypted":true,"items":[{}]}}"#, list(MAX_BITWARDEN_ITEMS + 1));
+        assert!(matches!(parse(encrypted.as_bytes()), Err(VaultError::BitwardenEncrypted)));
+        assert!(std::mem::size_of::<JsonItem>() <= 200, "an empty item must stay cheap");
+
+        let rows = format!("{CSV_HEADER}\n{}", "a\n".repeat(MAX_BITWARDEN_ITEMS + 1));
+        let err = parse(rows.replace("\na", "\na,,note").as_bytes());
+        assert!(matches!(err, Err(VaultError::BitwardenTooManyItems)));
+    }
+
+    #[test]
+    fn json_fields_over_the_limit_are_counted_and_useless_ones_ignored() {
+        let useful: Vec<String> = (0..MAX_ITEM_FIELDS + 7).map(|i| format!(r#"{{"name":"F{i}","value":"v"}}"#)).collect();
+        let json = format!(
+            r#"{{"encrypted":false,"items":[{{"type":1,"name":"A","login":{{"username":"u","uris":[{{"uri":" "}},{{}},{{"uri":"https://a.com"}}]}},
+                "fields":[{{}},{{"value":""}},{{"value":"x","type":3}},{}]}}]}}"#,
+            useful.join(",")
+        );
+        let export = parse(json.as_bytes()).unwrap();
+        let item = &export.items[0];
+        assert_eq!(item.fields.len(), MAX_ITEM_FIELDS);
+        assert_eq!(item.fields[1].value, "https://a.com");
+        // The username and the address take two of the places.
+        assert_eq!(item.dropped, 9);
+    }
+
+    #[test]
     fn card_expiry_formats() {
         assert_eq!(card_expiry("3", "2029"), "03/29");
         assert_eq!(card_expiry("12", "29"), "12/29");
@@ -1411,11 +1363,17 @@ mod tests {
 
     #[test]
     fn csv_custom_fields_split_into_slices_of_the_cell() {
+        let fields = |cell| {
+            let mut out = Vec::new();
+            csv_custom_fields(cell, |name, value| out.push((name, value)));
+            out
+        };
         assert_eq!(
-            csv_custom_fields("loose\r\nA: 1\r\nmore\r\nB: \nC: x: y\n"),
+            fields("loose\r\nA: 1\r\nmore\r\nB: \nC: x: y\n"),
             vec![("", "loose"), ("A", "1\r\nmore"), ("B", ""), ("C", "x: y")]
         );
-        assert!(csv_custom_fields(" \n").is_empty());
+        assert!(fields(" \n").is_empty());
+        assert_eq!(fields("A: 1\n: 2\nB: 3"), vec![("A", "1"), ("", "2"), ("B", "3")]);
     }
 
     #[test]

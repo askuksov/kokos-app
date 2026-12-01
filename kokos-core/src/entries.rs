@@ -333,9 +333,44 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<Entry>> {
 }
 
 pub fn create(conn: &Connection, new: NewEntry, now: i64) -> Result<Entry> {
+    let tx = conn.unchecked_transaction()?;
+    let id = insert_new(&tx, new, now)?;
+    tx.commit()?;
+    get(conn, &id).map(|o| o.expect("just-created entry must exist"))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchReport {
+    pub created: u32,
+    pub failed: u32,
+}
+
+/// `create` for many entries in one transaction. An entry that fails is
+/// counted and leaves nothing behind; the others stay.
+pub fn create_batch(conn: &Connection, new: Vec<NewEntry>, now: i64) -> Result<BatchReport> {
+    let mut report = BatchReport::default();
+    let tx = conn.unchecked_transaction()?;
+    let fts = crate::db::fts::suspend(&tx, new.iter().map(|e| 1 + e.fields.len()).sum())?;
+    for e in new {
+        tx.execute_batch("SAVEPOINT batch_entry")?;
+        match insert_new(&tx, e, now) {
+            Ok(_) => report.created += 1,
+            Err(_) => {
+                report.failed += 1;
+                tx.execute_batch("ROLLBACK TO batch_entry")?;
+            }
+        }
+        tx.execute_batch("RELEASE batch_entry")?;
+    }
+    fts.resume(&tx)?;
+    tx.commit()?;
+    Ok(report)
+}
+
+/// The rows of one new entry; the caller owns the transaction.
+fn insert_new(tx: &Connection, new: NewEntry, now: i64) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     let folder_id = new.folder_id.unwrap_or_else(|| "root".to_string());
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO entries (id, folder_id, title, notes, is_favorite, entry_type, is_deleted, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, 0, ?5, 0, ?6, ?6)",
@@ -358,8 +393,7 @@ pub fn create(conn: &Connection, new: NewEntry, now: i64) -> Result<Entry> {
             ],
         )?;
     }
-    tx.commit()?;
-    get(conn, &id).map(|o| o.expect("just-created entry must exist"))
+    Ok(id)
 }
 
 pub fn update(conn: &Connection, id: &str, patch: EntryPatch, now: i64) -> Result<Option<Entry>> {
@@ -652,6 +686,76 @@ mod tests {
         let migrated = crate::vault::open(&fixture, b"fixture-password", None).unwrap().conn;
 
         vec![("fresh", fresh), ("migrated", migrated)]
+    }
+
+    #[test]
+    fn create_batch_keeps_the_good_entries_and_indexes_them() {
+        let entry = |i: usize, folder: &str| NewEntry {
+            title: format!("Batch{i}"),
+            folder_id: Some(folder.into()),
+            notes: None,
+            entry_type: "login".into(),
+            fields: vec![NewField {
+                template_id: None,
+                name: "Login".into(),
+                value: Some(format!("batchuser{i}")),
+                is_protected: false,
+                field_type: "text".into(),
+            }],
+        };
+        for (which, conn) in both_dbs() {
+            let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+            let before = count("SELECT count(*) FROM entries");
+            let triggers = count("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'");
+            let mut new: Vec<NewEntry> = (0..100).map(|i| entry(i, "root")).collect();
+            new.insert(50, entry(100, "no-such-folder"));
+            let report = create_batch(&conn, new, 1).unwrap();
+            assert_eq!(report, BatchReport { created: 100, failed: 1 }, "[{which}]");
+            assert_eq!(count("SELECT count(*) FROM entries"), before + 100, "[{which}]");
+            assert_eq!(count("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"), triggers, "[{which}]");
+            assert_eq!(count("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH 'batchuser99'"), 1, "[{which}]");
+            assert_eq!(count("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH 'batchuser100'"), 0, "[{which}]");
+        }
+    }
+
+    /// Too few rows to suspend the index triggers: what they wrote for the
+    /// failed entry must go with it.
+    #[test]
+    fn small_create_batch_rolls_a_failed_entry_back_with_its_index_row() {
+        let field = |value: &str, field_type: &str| NewField {
+            template_id: None,
+            name: "Login".into(),
+            value: Some(value.into()),
+            is_protected: false,
+            field_type: field_type.into(),
+        };
+        let entry = |title: &str, fields: Vec<NewField>| NewEntry {
+            title: title.into(),
+            folder_id: None,
+            notes: None,
+            entry_type: "login".into(),
+            fields,
+        };
+        for (which, conn) in both_dbs() {
+            let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+            let hits = |word: &str| -> i64 {
+                conn.query_row("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH ?1", [word], |r| r.get(0)).unwrap()
+            };
+            let before = (count("SELECT count(*) FROM entries"), count("SELECT count(*) FROM entry_fields"));
+            let new = vec![
+                entry("Firstgood", vec![field("onevalue", "text")]),
+                // The entry and its first field go in; the second field fails.
+                entry("Halfbad", vec![field("badvalue", "text"), field("x", "no-such-type")]),
+                entry("Lastgood", vec![field("twovalue", "text")]),
+            ];
+            assert!(new.iter().map(|e| 1 + e.fields.len()).sum::<usize>() < db::fts::MIN_ROWS);
+            assert_eq!(create_batch(&conn, new, 1).unwrap(), BatchReport { created: 2, failed: 1 }, "[{which}]");
+            let after = (count("SELECT count(*) FROM entries"), count("SELECT count(*) FROM entry_fields"));
+            assert_eq!(after, (before.0 + 2, before.1 + 2), "[{which}]");
+            assert_eq!((hits("Halfbad"), hits("badvalue")), (0, 0), "[{which}]");
+            assert_eq!((hits("Firstgood"), hits("onevalue"), hits("twovalue")), (1, 1, 1), "[{which}]");
+            conn.execute("INSERT INTO entries_fts (entries_fts) VALUES ('integrity-check')", []).unwrap();
+        }
     }
 
     /// Inserts a minimal live entry directly (bypassing create())
