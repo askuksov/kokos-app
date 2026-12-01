@@ -17,6 +17,7 @@ import {
   type DraftEntry,
   type FolderChoice,
 } from "../lib/textImportMap";
+import { flattenFolders } from "../lib/folders";
 import type { EntryType } from "../lib/entryTypes";
 import type { FolderNode, TextImportReport, UnparsedBlock } from "../ipc/types";
 import { useTextImport, type ImportSnapshot, type ImportSource } from "../state/TextImportContext";
@@ -707,15 +708,6 @@ function FolderCombo({
       )}
     </div>
   );
-}
-
-function flattenFolders(nodes: FolderNode[], depth = 0): { id: string; name: string; depth: number }[] {
-  const out: { id: string; name: string; depth: number }[] = [];
-  for (const n of nodes) {
-    out.push({ id: n.id, name: n.name, depth });
-    out.push(...flattenFolders(n.children, depth + 1));
-  }
-  return out;
 }
 
 const RAW_MASK = "••••••";

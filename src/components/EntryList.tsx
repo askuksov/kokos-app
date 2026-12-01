@@ -9,32 +9,15 @@ import type { TFn } from "../lib/i18n";
 import type { EntrySummary, FolderNode, Tag, View } from "../ipc/types";
 import { tagColor } from "../lib/tagColors";
 import { entryTypeMeta } from "../lib/entryTypes";
-import { monogram } from "../lib/monogram";
+import { findFolder, flattenFolders } from "../lib/folders";
 import { subtreeCount } from "../lib/folderCounts";
 import { useClipboard } from "../state/ClipboardContext";
 import { useTabs } from "../state/TabsContext";
 import { CopyToVaultDialog, copyTargets } from "./CopyToVaultDialog";
 import { EntryContextMenu } from "./EntryContextMenu";
 import { IconSvg } from "./IconSvg";
+import { Monogram } from "./Monogram";
 import "./EntryList.css";
-
-function Monogram({ title }: { title: string }) {
-  const m = monogram(title);
-  return (
-    <div
-      className="kv-monogram"
-      style={{
-        width: 34,
-        height: 34,
-        fontSize: 34 * 0.44,
-        background: m.bg,
-        borderRadius: "var(--radius-sm)",
-      }}
-    >
-      {m.letter}
-    </div>
-  );
-}
 
 type ListIcon = "star" | "shield" | "clip" | "plus" | "card" | "note" | "wifi" | "user" | "lock" | "check";
 
@@ -74,23 +57,6 @@ const VIEW_LABEL_KEYS: Record<View, string> = {
   favorites: "common.favorites",
   recent: "common.recent",
 };
-
-function findFolder(nodes: FolderNode[], id: string): FolderNode | null {
-  for (const n of nodes) {
-    if (n.id === id) return n;
-    const found = findFolder(n.children, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-function flattenFolders(nodes: FolderNode[], out: { id: string; name: string }[] = []): { id: string; name: string }[] {
-  for (const n of nodes) {
-    out.push({ id: n.id, name: n.name });
-    flattenFolders(n.children, out);
-  }
-  return out;
-}
 
 function navTitle(t: TFn, nav: Nav, folders: FolderNode[], tags: Tag[]): string {
   if (nav.kind === "view") return t(VIEW_LABEL_KEYS[nav.view]);
@@ -417,7 +383,7 @@ export function EntryList({ onNewEntry }: { onNewEntry: () => void }) {
                   />
                 )}
                 <span className="kv-avatar">
-                  <Monogram title={entry.title} />
+                  <Monogram title={entry.title} size={34} />
                   {entry.entry_type !== "login" ? (
                     <span
                       className="kv-avatar-badge"
