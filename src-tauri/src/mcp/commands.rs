@@ -15,13 +15,19 @@ fn internal<E>(_: E) -> String {
 pub struct McpStatus {
     pub enabled: bool,
     pub running: bool,
+    pub name_taken: bool,
     pub clients: Vec<String>,
 }
 
 #[tauri::command]
 pub fn mcp_status(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<McpStatus> {
     let enabled = state.settings.lock().map_err(internal)?.mcp_enabled;
-    Ok(McpStatus { enabled, running: super::is_running(&app), clients: super::connected_clients(&app) })
+    Ok(McpStatus {
+        enabled,
+        running: super::is_running(&app),
+        name_taken: super::name_taken(&app),
+        clients: super::connected_clients(&app),
+    })
 }
 
 /// Master switch. Persists to `settings.json` FIRST, then updates the cache,

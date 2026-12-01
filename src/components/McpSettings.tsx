@@ -191,7 +191,7 @@ export function McpSettings() {
 
       {enabled && status && !status.running && (
         <p className="kv-settings-warn" role="alert">
-          {t("mcp.settings.listenerDown")}
+          {t(status.name_taken ? "mcp.settings.nameTaken" : "mcp.settings.listenerDown")}
         </p>
       )}
 

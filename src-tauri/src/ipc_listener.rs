@@ -42,6 +42,10 @@ pub struct ListenerCore {
     /// the listener is down. Compared against `Hello.token` at the handshake
     /// via `token_matches`; rotated every start, cleared by `stop()`.
     pub token: Mutex<Option<String>>,
+    /// Whether the last `start()` found its endpoint name held by somebody
+    /// else, so Settings can say why the listener is down. Only a Windows pipe
+    /// name can be held; unix unlinks whatever sits at its path.
+    pub name_taken: Mutex<bool>,
     /// The live Windows listener, shared between `start`'s accept thread and
     /// `stop()`. `None` while the listener is down.
     ///
@@ -100,6 +104,18 @@ pub fn current_token<C: Channel>(app: &tauri::AppHandle) -> Option<String> {
     match C::core(app).token.lock() {
         Ok(t) => t.clone(),
         Err(_) => None,
+    }
+}
+
+/// Whether the last `start()` failed because the endpoint name is taken.
+pub fn name_taken<C: Channel>(app: &tauri::AppHandle) -> bool {
+    C::core(app).name_taken.lock().map(|t| *t).unwrap_or(false)
+}
+
+#[cfg(any(unix, windows))]
+fn set_name_taken<C: Channel>(app: &tauri::AppHandle, taken: bool) {
+    if let Ok(mut t) = C::core(app).name_taken.lock() {
+        *t = taken;
     }
 }
 
@@ -225,15 +241,18 @@ pub(crate) fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<u32> {
 ///
 /// **What actually holds the line on Windows is the pipe's DACL, not this
 /// function.** `PipeListener::bind` creates every instance with a protected,
-/// single-ACE descriptor — `D:P(A;;GA;;;<our SID>)`, no SYSTEM, no
+/// single-ACE descriptor — `O:<our SID>D:P(A;;GA;;;<our SID>)`, no SYSTEM, no
 /// Administrators, no Everyone — plus `PIPE_REJECT_REMOTE_CLIENTS`, and it
 /// fails rather than falling back to a weaker one (see
 /// `user_only_security_descriptor` in `kokos-nmh`). That is the structural
 /// equivalent of the `0600` socket, and it is enforced by the kernel on every
-/// `CreateFileW`, before a single byte of ours runs. `FILE_FLAG_FIRST_PIPE_INSTANCE`
-/// covers the other half a file path gets for free: nobody can pre-create the
-/// name and collect our handshakes, because an occupied name is refused
-/// outright instead of silently joined.
+/// `CreateFileW`, before a single byte of ours runs. What a file path gets for
+/// free — nobody else can stand in our `0700` directory — takes two pieces
+/// here, because pipe names are machine-wide and any account may create ours
+/// first. `FILE_FLAG_FIRST_PIPE_INSTANCE` keeps the app from silently joining
+/// such a pipe, and the clients check that the pipe they opened is owned by
+/// their own user before sending anything (`connect_owned_by` in `kokos-nmh`).
+/// What remains is denial of service: the listener does not start.
 ///
 /// **What this function adds** is the fail-closed shape the unix gate has:
 /// there, a failed `getpeereid` is NOT self (`peer_is_self(None, _) == false`)
@@ -405,6 +424,7 @@ fn clear_running_if_current_in(core: &ListenerCore, my_generation: u64) {
 /// lock here already means another thread died holding it.
 #[cfg(any(unix, windows))]
 fn clear_stop_state<C: Channel>(app: &tauri::AppHandle) {
+    set_name_taken::<C>(app, false);
     if let Ok(mut enabled) = C::core(app).enabled.lock() {
         *enabled = false;
     }
@@ -540,8 +560,10 @@ fn spawn_worker<C: Channel>(app: &tauri::AppHandle, stream: kokos_nmh::transport
 /// ## Bind before publish, and what an occupied name means
 ///
 /// `PipeListener::bind` refuses an occupied name (`AddrInUse`) instead of
-/// joining the existing pipe — that refusal IS the anti-squatting guarantee,
-/// see `create_instance` in `kokos-nmh` — and the practical consequence is
+/// joining the existing pipe. That covers the app's half of pipe squatting;
+/// the clients cover theirs with the owner check in `connect_owned_by` in
+/// `kokos-nmh`. The refusal is recorded in `ListenerCore::name_taken` for
+/// Settings to show, and the practical consequence is
 /// worth knowing before somebody debugs it: a `stop()` immediately followed by
 /// a `start()` fails to bind while ANY instance of the old pipe still exists,
 /// most commonly a connection that is still being served. Unix gets to
@@ -551,11 +573,13 @@ fn spawn_worker<C: Channel>(app: &tauri::AppHandle, stream: kokos_nmh::transport
 /// and back on while an extension is connected, and this `start()` can return
 /// having done nothing. `stop()` wakes the accept loop immediately, but a
 /// `serve` thread parked in `read_frame` keeps its instance until the peer
-/// speaks or `CONN_TIMEOUT` (120 s) expires, and the name lives as long as
-/// that instance does. The state stays consistent — `enabled`/`running` are
+/// speaks or `CONN_TIMEOUT` (120 s) expires, and even then the instance, and
+/// with it the name, lives until the peer closes its own handle too: the
+/// extension's host when the browser ends it or it idles out, the MCP sidecar
+/// on its next call or when the AI app ends it. The state stays consistent — `enabled`/`running` are
 /// left false and the token file removed, so `nmh_set_enabled`'s `!running`
-/// guard lets a later toggle try again, and a retry succeeds once the
-/// instances have drained.
+/// guard lets a later toggle try again, and a retry succeeds once the last
+/// handle to those instances is closed.
 ///
 /// This function deliberately does NOT retry on its own. `start` runs inside
 /// tauri's `setup()` and both `start` and `stop` run from a tauri command
@@ -573,6 +597,7 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
         kokos_nmh::transport::HOST_NAME,
         "tauri.conf.json identifier and transport::HOST_NAME must match or the token path splits"
     );
+    set_name_taken::<C>(&app, false);
 
     let Some(dir) = kokos_nmh::transport::socket_dir() else {
         return;
@@ -587,9 +612,13 @@ pub fn start<C: Channel>(app: tauri::AppHandle) {
         return;
     }
 
-    let Ok(listener) = kokos_nmh::transport::PipeListener::bind_for(&C::ENDPOINT) else {
-        let _ = std::fs::remove_file(&token_path);
-        return;
+    let listener = match kokos_nmh::transport::PipeListener::bind_for(&C::ENDPOINT) {
+        Ok(listener) => listener,
+        Err(e) => {
+            set_name_taken::<C>(&app, e.kind() == std::io::ErrorKind::AddrInUse);
+            let _ = std::fs::remove_file(&token_path);
+            return;
+        }
     };
     let listener = std::sync::Arc::new(listener);
 
