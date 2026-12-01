@@ -30,6 +30,21 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Whether `path` is a complete copy of the pinned artifact. Streams the file.
+pub fn file_matches(path: &Path, expect_sha256: &str) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(_) => return false,
+        }
+    }
+    hex(&hasher.finalize()).eq_ignore_ascii_case(expect_sha256)
+}
+
 /// Accept or reject a finished `.part` file. On a hash match it is renamed
 /// onto `dest`; on a mismatch it is deleted and `dest` is left untouched.
 fn finalize(
@@ -145,6 +160,17 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn file_matches_only_the_expected_content() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("tokenizer.json");
+        assert!(!file_matches(&p, &sha256_hex(b"abc")), "missing file");
+        std::fs::write(&p, b"abc").unwrap();
+        assert!(file_matches(&p, &sha256_hex(b"abc")));
+        std::fs::write(&p, b"ab").unwrap();
+        assert!(!file_matches(&p, &sha256_hex(b"abc")), "truncated file");
     }
 
     #[test]
