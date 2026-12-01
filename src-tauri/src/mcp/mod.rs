@@ -74,6 +74,10 @@ pub fn is_running(app: &tauri::AppHandle) -> bool {
     crate::ipc_listener::is_running::<Mcp>(app)
 }
 
+pub fn name_taken(app: &tauri::AppHandle) -> bool {
+    crate::ipc_listener::name_taken::<Mcp>(app)
+}
+
 /// Ids of open, unlocked vaults whose user opted them in for AI.
 pub fn ai_vault_ids(app: &tauri::AppHandle) -> Vec<String> {
     let st = app.state::<crate::state::AppState>();

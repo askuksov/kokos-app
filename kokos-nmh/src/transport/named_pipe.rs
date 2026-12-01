@@ -16,6 +16,7 @@
 //! |-----------------------------------|---------------------------------------------|
 //! | socket dir `0700`, socket `0600`  | explicit DACL: one ACE, `GA` to our own SID |
 //! | `AF_UNIX` is local by definition  | `PIPE_REJECT_REMOTE_CLIENTS`                |
+//! | socket path in our `0700` dir     | pipe owner checked on connect (client-side) |
 //! | `SO_RCVTIMEO`/`SO_SNDTIMEO`       | overlapped I/O + `WaitForSingleObject`      |
 //! | peer `euid` check (`SO_PEERCRED`) | `GetNamedPipeClientProcessId` (app-side)    |
 //!
@@ -46,15 +47,16 @@ use windows_sys::core::{PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER,
     ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -153,9 +155,9 @@ impl Event {
 }
 
 /// A `PSECURITY_DESCRIPTOR` allocated by
-/// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, freed on drop. That
-/// function documents `LocalFree` as the matching deallocator — not `free`,
-/// not `HeapFree`.
+/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` or `GetSecurityInfo`,
+/// freed on drop. Both document `LocalFree` as the matching deallocator — not
+/// `free`, not `HeapFree`.
 struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 
 impl Drop for SecurityDescriptor {
@@ -296,6 +298,25 @@ pub fn connect_to(ep: &Endpoint) -> io::Result<Conn> {
 /// instead of fighting each other (and a possibly-running real app) over the
 /// one true pipe.
 fn connect_at(name: &str) -> io::Result<PipeStream> {
+    let me = current_user()?;
+    connect_owned_by(name, me.sid())
+}
+
+/// Opens the pipe and hands it out only if `owner` owns it.
+///
+/// Pipe names are machine-wide, so another local account can create this one
+/// before the app does, and would then be handed the handshake token and every
+/// forwarded request. The owner is the one property such a server cannot fake:
+/// setting it to a foreign SID takes a privilege ordinary accounts lack. It is
+/// read from the opened handle, so there is no gap between check and use, and
+/// before the first write, so a stranger gets no bytes at all.
+///
+/// An app version that set no explicit owner (see
+/// `user_only_security_descriptor`) still passes when it runs unelevated: the
+/// default owner is then the user. Run elevated it is owned by the
+/// Administrators group and is refused until that app is restarted at the
+/// current version.
+fn connect_owned_by(name: &str, owner: PSID) -> io::Result<PipeStream> {
     let wname = wide(name);
     for _ in 0..CONNECT_ATTEMPTS {
         // SAFETY: `wname` is NUL-terminated and outlives the call; the
@@ -311,7 +332,14 @@ fn connect_at(name: &str) -> io::Result<PipeStream> {
             )
         };
         if handle != INVALID_HANDLE_VALUE {
-            return Ok(PipeStream::new(OwnedHandle(handle)));
+            let handle = OwnedHandle(handle);
+            if !owned_by(handle.0, owner)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the Kokos native-messaging pipe belongs to another account",
+                ));
+            }
+            return Ok(PipeStream::new(handle));
         }
 
         let err = io::Error::last_os_error();
@@ -329,6 +357,43 @@ fn connect_at(name: &str) -> io::Result<PipeStream> {
         io::ErrorKind::WouldBlock,
         "every instance of the Kokos native-messaging pipe stayed busy",
     ))
+}
+
+/// Whether the kernel object behind `handle` is owned by `sid`. A missing
+/// owner is not a match. Needs `READ_CONTROL`, which `GENERIC_READ` maps to
+/// for pipes and which the app's `GA` ACE grants; a server whose DACL
+/// withholds it already fails the open.
+fn owned_by(handle: HANDLE, sid: PSID) -> io::Result<bool> {
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut psd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is live for the whole call; `owner` and `psd` are valid
+    // out-params and the parts not asked for may be null.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut psd,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    if psd.is_null() {
+        return Ok(false);
+    }
+    // `owner` points into this descriptor, so it must outlive the comparison.
+    let _descriptor = SecurityDescriptor(psd);
+    if owner.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: both are valid SIDs: `owner` from the descriptor held above,
+    // `sid` by the caller's contract.
+    Ok(unsafe { EqualSid(owner, sid) } != 0)
 }
 
 /// One end of a connected named pipe: the `UnixStream` stand-in.
@@ -650,8 +715,8 @@ fn bind_at(name: &str) -> io::Result<PipeListener> {
 
 /// Creates one instance of the pipe.
 ///
-/// `first` selects `FILE_FLAG_FIRST_PIPE_INSTANCE`, and that flag is the
-/// anti-squatting guarantee: without it, `CreateNamedPipeW` on a name that
+/// `first` selects `FILE_FLAG_FIRST_PIPE_INSTANCE`, which keeps the app from
+/// joining a squatter's pipe: without it, `CreateNamedPipeW` on a name that
 /// already exists silently joins the *existing* pipe as an extra instance —
 /// inheriting whatever DACL its creator chose and ignoring the
 /// `lpSecurityAttributes` passed here. An attacker who created the name first
@@ -659,6 +724,10 @@ fn bind_at(name: &str) -> io::Result<PipeListener> {
 /// secured. So `bind_at` always passes `true` and there is deliberately NO
 /// fallback: an occupied name is reported as `AddrInUse` and the listener
 /// simply does not start.
+///
+/// The flag protects this side only. It does not stop anyone from holding the
+/// name before the app starts, and the clients would still dial that pipe;
+/// `connect_owned_by` is what keeps them from talking to it.
 ///
 /// The practical consequence, worth knowing before debugging it: a `stop()`
 /// followed immediately by a `start()` fails to bind while any instance of the
@@ -698,7 +767,9 @@ fn create_instance(
     };
     if handle == INVALID_HANDLE_VALUE {
         let err = io::Error::last_os_error();
-        if code_of(&err) == ERROR_ACCESS_DENIED {
+        // Busy on the first instance: somebody else's pipe, with its instance
+        // limit reached.
+        if code_of(&err) == ERROR_ACCESS_DENIED || (first && code_of(&err) == ERROR_PIPE_BUSY) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "the Kokos native-messaging pipe name is already taken",
@@ -709,11 +780,15 @@ fn create_instance(
     Ok(OwnedHandle(handle))
 }
 
-/// Builds the pipe's DACL: one ACE, generic-all to the SID this process runs
-/// as, and nothing else.
+/// Builds the pipe's security descriptor: owned by the SID this process runs
+/// as, with a DACL of one ACE, generic-all to that SID, and nothing else.
 ///
 /// This is the whole of the access control, so it is worth being explicit
-/// about what the SDDL says. `D:` introduces the DACL; `P` marks it protected,
+/// about what the SDDL says. `O:<sid>` names the owner, which clients compare
+/// against their own SID before sending anything: left to default, an elevated
+/// process's pipe is owned by the Administrators group instead. A token may
+/// always name its own user as owner, so this cannot make the creation fail.
+/// `D:` introduces the DACL; `P` marks it protected,
 /// which blocks inherited ACEs from ever widening it; `(A;;GA;;;<sid>)` is a
 /// single allow-ACE granting GENERIC_ALL to us. Nothing else appears — not
 /// SYSTEM, not Administrators, not Everyone. A missing DACL would be far worse
@@ -722,7 +797,7 @@ fn create_instance(
 /// never produce, and every branch below returns an error instead.
 fn user_only_security_descriptor() -> io::Result<SecurityDescriptor> {
     let sid = current_user_sid()?;
-    let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
+    let sddl = wide(&format!("O:{sid}D:P(A;;GA;;;{sid})"));
     let mut psd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
 
     // SAFETY: `sddl` is NUL-terminated and outlives the call; `psd` is a valid
@@ -746,9 +821,21 @@ fn user_only_security_descriptor() -> io::Result<SecurityDescriptor> {
     Ok(SecurityDescriptor(psd))
 }
 
-/// The current process's user SID in string form (`S-1-5-21-...`), for the
-/// SDDL above.
-fn current_user_sid() -> io::Result<String> {
+/// The current process's `TOKEN_USER`, whose SID pointer points into the same
+/// buffer.
+struct CurrentUser(Vec<u64>);
+
+impl CurrentUser {
+    /// Valid for as long as `self` is.
+    fn sid(&self) -> PSID {
+        // SAFETY: `current_user` is the only constructor and has the kernel
+        // fill the 8-byte-aligned buffer with a `TOKEN_USER`.
+        unsafe { (*(self.0.as_ptr() as *const TOKEN_USER)).User.Sid }
+    }
+}
+
+/// Reads the user of the token this process runs as.
+fn current_user() -> io::Result<CurrentUser> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -783,11 +870,17 @@ fn current_user_sid() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
 
+    Ok(CurrentUser(buf))
+}
+
+/// The current process's user SID in string form (`S-1-5-21-...`), for the
+/// SDDL above.
+fn current_user_sid() -> io::Result<String> {
+    let user = current_user()?;
     let mut raw: PWSTR = std::ptr::null_mut();
-    // SAFETY: the kernel just filled `buf` with a `TOKEN_USER` (checked
-    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    // SAFETY: `user.User.Sid` points into `buf` and is a valid SID; `raw` is a
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw) } == 0 {
+    // SAFETY: `user.sid()` is a valid SID while `user` lives; `raw` is a
+    // valid out-param.
+    if unsafe { ConvertSidToStringSidW(user.sid(), &mut raw) } == 0 {
         return Err(io::Error::last_os_error());
     }
     if raw.is_null() {
@@ -1027,6 +1120,54 @@ mod tests {
         );
         let sd = user_only_security_descriptor().expect("the DACL must be buildable");
         assert!(!sd.0.is_null());
+    }
+
+    /// Holds for an elevated test run too, where the default owner would be
+    /// the Administrators group.
+    #[test]
+    fn the_pipe_is_owned_by_the_current_user() {
+        let listener = bind_at(&unique_name("owner")).expect("bind");
+        let me = current_user().expect("the current process always has a user");
+        let idle = listener.idle.lock().expect("not poisoned");
+        let instance = idle.as_ref().expect("a fresh listener has an idle instance");
+        assert!(owned_by(instance.0, me.sid()).expect("the owner is readable"));
+    }
+
+    /// A server that is not the expected account is dropped before the first
+    /// write. The squatter is played by our own pipe: connecting as if the
+    /// user were SYSTEM makes its real owner the foreign one.
+    #[test]
+    fn a_pipe_owned_by_another_account_gets_no_bytes() {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+
+        let name = unique_name("foreign");
+        let listener = bind_at(&name).expect("bind");
+        let server = std::thread::spawn(move || {
+            let mut conn = listener.accept().expect("accept");
+            conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 8];
+            conn.read(&mut buf).expect("a closed peer is not an error")
+        });
+
+        let text = wide("S-1-5-18");
+        let mut system: PSID = std::ptr::null_mut();
+        // SAFETY: `text` is NUL-terminated and `system` is a valid out-param.
+        assert_ne!(
+            unsafe { ConvertStringSidToSidW(text.as_ptr() as PCWSTR, &mut system) },
+            0
+        );
+        let refused = connect_owned_by(&name, system).err();
+        // SAFETY: allocated by `ConvertStringSidToSidW`, which documents
+        // `LocalFree` as its deallocator.
+        unsafe {
+            LocalFree(system as HLOCAL);
+        }
+
+        assert_eq!(
+            refused.expect("a foreign owner must be refused").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(server.join().expect("server thread"), 0, "no bytes were sent");
     }
 
     /// The app-side peer check has something to work with.
