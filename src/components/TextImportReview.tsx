@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useT } from "../state/LangContext";
+import { useSettings } from "../state/SettingsContext";
 import { useVault } from "../state/VaultContext";
 import { EntryTypeSelect } from "./EntryTypeSelect";
 import { PasswordField } from "./PasswordField";
@@ -422,13 +424,7 @@ export function TextImportReview({
                 <div className="kv-textimport-unparsed" role="status">
                   <p className="kv-textimport-unparsed-head">{t("textImport.unparsed", { count: unparsed.length })}</p>
                   {unparsed.map((b, bi) => (
-                    <details className="kv-textimport-raw" key={bi}>
-                      <summary>
-                        {t("textImport.unparsedBlock", { n: bi + 1 })}
-                        {b.sourceFile && <> · {baseName(b.sourceFile)}</>}
-                      </summary>
-                      <pre className="kv-textimport-raw-body">{b.text}</pre>
-                    </details>
+                    <UnparsedSource key={bi} block={b} n={bi + 1} />
                   ))}
                 </div>
               )}
@@ -727,6 +723,58 @@ function RawSource({ text, secrets }: { text: string; secrets: string[] }) {
       <summary>{t("textImport.rawData")}</summary>
       <pre className="kv-textimport-raw-body">{shown}</pre>
       <button type="button" className="kv-btn is-ghost" onClick={() => setRevealed((r) => !r)} aria-pressed={revealed}>
+        {revealed ? t("detail.conceal") : t("detail.reveal")}
+      </button>
+    </details>
+  );
+}
+
+// A block the analysis made nothing of. No value in it is known to be secret, so
+// there is nothing to redact: all of it stays hidden until revealed, and it is
+// hidden again like a revealed field (timeout, window blur) or when collapsed.
+function UnparsedSource({ block, n }: { block: UnparsedBlock; n: number }) {
+  const t = useT();
+  const { settings } = useSettings();
+  const [revealed, setRevealed] = useState(false);
+
+  useEffect(() => {
+    if (!revealed || settings.conceal_seconds <= 0) return;
+    const id = window.setTimeout(() => setRevealed(false), settings.conceal_seconds * 1000);
+    return () => window.clearTimeout(id);
+  }, [revealed, settings.conceal_seconds]);
+
+  useEffect(() => {
+    if (!revealed || !settings.conceal_on_blur) return;
+    const un = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (!focused) setRevealed(false);
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [revealed, settings.conceal_on_blur]);
+
+  const name = t("textImport.unparsedBlock", { n });
+  return (
+    <details
+      className="kv-textimport-raw"
+      onToggle={(e) => {
+        if (!e.currentTarget.open) setRevealed(false);
+      }}
+    >
+      <summary>
+        {name}
+        {block.sourceFile && <> · {baseName(block.sourceFile)}</>}
+      </summary>
+      <pre className="kv-textimport-raw-body" aria-label={revealed ? undefined : t("detail.hidden")}>
+        {revealed ? block.text : RAW_MASK}
+      </pre>
+      <button
+        type="button"
+        className="kv-btn is-ghost"
+        onClick={() => setRevealed((r) => !r)}
+        aria-label={revealed ? t("detail.concealField", { name }) : t("detail.revealField", { name })}
+        aria-pressed={revealed}
+      >
         {revealed ? t("detail.conceal") : t("detail.reveal")}
       </button>
     </details>
