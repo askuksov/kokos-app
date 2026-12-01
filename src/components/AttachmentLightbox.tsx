@@ -66,6 +66,11 @@ export function AttachmentLightbox({
     let cancelled = false;
     setLoaded({ state: "loading" });
     if (!current) return;
+    // Known from the listing already: an oversized text file is never read.
+    if (previewKind(current.mime_type, current.filename) === "text" && current.size > TEXT_PREVIEW_MAX) {
+      setLoaded({ state: "tooLarge" });
+      return;
+    }
     (async () => {
       try {
         const res = await readAttachmentBytes(current.id);
