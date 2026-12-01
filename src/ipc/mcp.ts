@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 // AI assistant (MCP) channel. Kept apart from commands.ts: every call here
 // is about what an external AI client may see or change.
 
-export type McpStatus = { enabled: boolean; running: boolean; clients: string[] };
+export type McpStatus = { enabled: boolean; running: boolean; name_taken: boolean; clients: string[] };
 
 export const mcpStatus = () => invoke<McpStatus>("mcp_status");
 export const mcpSetEnabled = (enabled: boolean) => invoke<void>("mcp_set_enabled", { enabled });
