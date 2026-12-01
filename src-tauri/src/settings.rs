@@ -1,9 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -121,14 +118,9 @@ pub fn load(dir: &Path) -> Settings {
 
 pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join("settings.json.tmp");
     let data = serde_json::to_string_pretty(s)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    std::fs::write(&tmp, data)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, file(dir))?;
-    Ok(())
+    crate::paths::safe_io::write_atomic_inherited_acl(&file(dir), data.as_bytes())
 }
 
 /// Overwrite the backend-owned fields of an incoming (WebView-supplied)

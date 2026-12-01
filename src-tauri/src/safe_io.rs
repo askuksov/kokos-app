@@ -58,6 +58,57 @@ pub fn write_atomic_owner_only(path: &str, bytes: &[u8]) -> std::io::Result<()> 
     result
 }
 
+/// Atomic write of a small app file: 0600 on unix from creation on. On Windows
+/// the file keeps the ACL inherited from its directory: an owner-only DACL
+/// written by an elevated run would name the Administrators group as owner and
+/// lock out a normal-privilege reader (the next run of the app, the browser).
+pub fn write_atomic_inherited_acl(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // Temp creation and rename use the same resolved directory.
+    let dir = parent.canonicalize()?;
+    let final_path = dir.join(name);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp_path = dir.join(tmp_name);
+
+    let result = (|| -> std::io::Result<()> {
+        let mut f = create_new_inherited_acl(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, &final_path)?;
+        #[cfg(unix)]
+        {
+            // Best effort: persist the rename itself.
+            if let Ok(d) = std::fs::File::open(&dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn create_new_inherited_acl(path: &Path) -> std::io::Result<std::fs::File> {
+    create_new_owner_only(path)
+}
+
+#[cfg(not(unix))]
+fn create_new_inherited_acl(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
 #[cfg(unix)]
 fn create_new_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -91,7 +142,8 @@ fn create_new_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
 /// Reads a regular file of at most `max` bytes, opening it ONCE: type and size
 /// are judged on the open handle and the read itself is capped with
 /// `take(max + 1)`, so a file swapped or grown after any earlier check cannot
-/// cause an oversized read. `Ok(None)` = not a regular file or over the cap.
+/// cause an oversized read. `Ok(None)` = not a regular file or over the cap. On
+/// Windows a directory cannot be opened at all and is an `Err` instead.
 pub fn read_regular_capped(path: &str, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     read_regular_capped_path(Path::new(path), max)
 }
@@ -209,12 +261,28 @@ mod tests {
     }
 
     #[test]
+    fn path_writer_replaces_the_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.json");
+        std::fs::write(&p, b"old").unwrap();
+        write_atomic_inherited_acl(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
     fn read_regular_capped_enforces_cap_and_type() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("f.bin");
         std::fs::write(&f, b"hello").unwrap();
         assert_eq!(read_regular_capped(f.to_str().unwrap(), 5).unwrap().as_deref(), Some(&b"hello"[..]));
         assert!(read_regular_capped(f.to_str().unwrap(), 4).unwrap().is_none());
+        #[cfg(unix)]
         assert!(read_regular_capped(dir.path().to_str().unwrap(), u64::MAX).unwrap().is_none());
     }
 }

@@ -6,7 +6,9 @@
 //! in the keyring; only a Drive file id + revision + last-sync timestamp here.
 
 use std::collections::BTreeMap;
+use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,39 +62,75 @@ pub fn remote_name_for_device(device_id: &str) -> String {
     format!("kokos-{device_id}.kokos")
 }
 
-pub fn all(dir: &Path) -> BTreeMap<String, SyncTarget> {
-    std::fs::read_to_string(file(dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
+/// Records stay raw JSON: one this version cannot read must neither hide the
+/// others nor be lost when the file is rewritten.
+type Records = BTreeMap<String, serde_json::Value>;
 
+/// Serialises `save`'s read-modify-write, so two vaults saved at once cannot
+/// drop each other's record.
+static SAVE: Mutex<()> = Mutex::new(());
+
+/// Best-effort: an unreadable file or record reads as "no sync target".
 pub fn load(dir: &Path, vault_path: &str) -> SyncTarget {
-    all(dir).remove(&key(vault_path)).unwrap_or(SyncTarget::None)
+    std::fs::read(file(dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Records>(&b).ok())
+        .and_then(|mut m| m.remove(&key(vault_path)))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or(SyncTarget::None)
 }
 
-pub fn save(dir: &Path, vault_path: &str, target: &SyncTarget) -> std::io::Result<()> {
-    let mut map = all(dir);
+/// The records `save` builds on. Strict, unlike `load`: writing the file back
+/// from an empty map after a failed read would wipe every other vault's
+/// target. A file that does not parse is set aside and a fresh one started.
+fn read_for_save(dir: &Path) -> Result<Records> {
+    let bytes = match std::fs::read(file(dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Records::new()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(map) => Ok(map),
+        Err(_) => {
+            std::fs::rename(file(dir), free_corrupt_path(dir)?)?;
+            Ok(Records::new())
+        }
+    }
+}
+
+/// `sync.json.corrupt`, or with a number appended when that name is taken.
+fn free_corrupt_path(dir: &Path) -> Result<std::path::PathBuf> {
+    let mut n = 0u32;
+    loop {
+        let name = match n {
+            0 => "sync.json.corrupt".to_string(),
+            n => format!("sync.json.corrupt.{n}"),
+        };
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+            Ok(_) => n += 1,
+        }
+    }
+}
+
+pub fn save(dir: &Path, vault_path: &str, target: &SyncTarget) -> Result<()> {
+    let _serial = SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut map = read_for_save(dir)?;
     match target {
         SyncTarget::None => {
             map.remove(&key(vault_path));
         }
         t => {
-            map.insert(key(vault_path), t.clone());
+            let record = serde_json::to_value(t).map_err(|e| Error::new(ErrorKind::Other, e))?;
+            map.insert(key(vault_path), record);
         }
     }
     let json = serde_json::to_string_pretty(&map)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(|e| Error::new(ErrorKind::Other, e))?;
     std::fs::create_dir_all(dir)?;
-    let path = file(dir);
-    let tmp = dir.join("sync.json.tmp");
-    std::fs::write(&tmp, json.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, &path)
+    crate::paths::safe_io::write_atomic_inherited_acl(&file(dir), json.as_bytes())
 }
 
 #[cfg(test)]
@@ -134,6 +172,73 @@ mod tests {
         assert_eq!(a, remote_name_for_device(id));
         assert_ne!(a, remote_name_for_device("a1b8c2d0-0000-0000-0000-000000000000"));
         assert!(a.ends_with(".kokos"));
+    }
+
+    fn folder(p: &str) -> SyncTarget {
+        SyncTarget::Folder { path: p.into() }
+    }
+
+    #[test]
+    fn a_corrupt_file_is_set_aside_never_over_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sync.json.corrupt"), b"earlier").unwrap();
+        std::fs::write(file(dir.path()), b"{ not json").unwrap();
+        assert!(matches!(load(dir.path(), "/a/v.kokos"), SyncTarget::None));
+        save(dir.path(), "/a/v.kokos", &folder("/x")).unwrap();
+        assert!(matches!(load(dir.path(), "/a/v.kokos"), SyncTarget::Folder { path } if path == "/x"));
+        assert_eq!(std::fs::read(dir.path().join("sync.json.corrupt")).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(dir.path().join("sync.json.corrupt.1")).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn a_read_error_fails_the_save_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the file's place: reading it fails, and not with NotFound.
+        std::fs::create_dir(file(dir.path())).unwrap();
+        assert!(save(dir.path(), "/a/v.kokos", &folder("/x")).is_err());
+        assert!(file(dir.path()).is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_unknown_record_neither_hides_nor_loses_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            file(dir.path()),
+            r#"{"/a/v.kokos":{"kind":"folder","path":"/x"},"/b/v.kokos":{"kind":"webdav","url":"u"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(load(dir.path(), "/a/v.kokos"), SyncTarget::Folder { path } if path == "/x"));
+        assert!(matches!(load(dir.path(), "/b/v.kokos"), SyncTarget::None));
+        save(dir.path(), "/c/v.kokos", &folder("/y")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file(dir.path())).unwrap()).unwrap();
+        assert_eq!(v["/b/v.kokos"], serde_json::json!({ "kind": "webdav", "url": "u" }));
+        assert_eq!(v["/a/v.kokos"]["path"], "/x");
+        assert_eq!(v["/c/v.kokos"]["path"], "/y");
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_record() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let d = dir.path();
+                s.spawn(move || save(d, &format!("/v{i}.kokos"), &folder("/x")).unwrap());
+            }
+        });
+        for i in 0..8 {
+            assert!(matches!(load(dir.path(), &format!("/v{i}.kokos")), SyncTarget::Folder { .. }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_json_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), "/a/v.kokos", &folder("/x")).unwrap();
+        assert_eq!(std::fs::metadata(file(dir.path())).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
