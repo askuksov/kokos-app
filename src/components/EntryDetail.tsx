@@ -1160,7 +1160,7 @@ export function EntryDetail({
   }
 
   const folderNode = entry.folder_id ? findFolder(folders, entry.folder_id) : null;
-  const folderName = folderNode?.name ?? "Root";
+  const folderName = folderNode?.name ?? t("common.rootFolder");
 
   const passwordField = entry.fields.find((f) => f.field_type === "secret");
   const strengthLabel =

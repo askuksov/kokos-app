@@ -1,26 +1,26 @@
 export interface TagColorPreset {
+  /** Also the suffix of the preset's name key, `tags.color.<id>`. */
   id: string;
-  name: string;
   hex: string;
 }
 
 export const TAG_COLORS: TagColorPreset[] = [
-  { id: "red", name: "Red", hex: "#E5484D" },
-  { id: "orange", name: "Orange", hex: "#F76B15" },
-  { id: "amber", name: "Amber", hex: "#FFB224" },
-  { id: "yellow", name: "Yellow", hex: "#F5D90A" },
-  { id: "lime", name: "Lime", hex: "#99D52A" },
-  { id: "green", name: "Green", hex: "#30A46C" },
-  { id: "emerald", name: "Emerald", hex: "#3CB179" },
-  { id: "teal", name: "Teal", hex: "#12A594" },
-  { id: "cyan", name: "Cyan", hex: "#05A2C2" },
-  { id: "sky", name: "Sky", hex: "#2EA6D6" },
-  { id: "blue", name: "Blue", hex: "#4D8FD6" },
-  { id: "indigo", name: "Indigo", hex: "#5B5BD6" },
-  { id: "violet", name: "Violet", hex: "#7C66DC" },
-  { id: "purple", name: "Purple", hex: "#8E4EC6" },
-  { id: "pink", name: "Pink", hex: "#D6409F" },
-  { id: "rose", name: "Rose", hex: "#E54666" },
+  { id: "red", hex: "#E5484D" },
+  { id: "orange", hex: "#F76B15" },
+  { id: "amber", hex: "#FFB224" },
+  { id: "yellow", hex: "#F5D90A" },
+  { id: "lime", hex: "#99D52A" },
+  { id: "green", hex: "#30A46C" },
+  { id: "emerald", hex: "#3CB179" },
+  { id: "teal", hex: "#12A594" },
+  { id: "cyan", hex: "#05A2C2" },
+  { id: "sky", hex: "#2EA6D6" },
+  { id: "blue", hex: "#4D8FD6" },
+  { id: "indigo", hex: "#5B5BD6" },
+  { id: "violet", hex: "#7C66DC" },
+  { id: "purple", hex: "#8E4EC6" },
+  { id: "pink", hex: "#D6409F" },
+  { id: "rose", hex: "#E54666" },
 ];
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
