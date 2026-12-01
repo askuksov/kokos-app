@@ -74,7 +74,7 @@ function TrashRow({
 }) {
   const t = useT();
   const tn = useTn();
-  const folderName = item.folder_name ?? "Root";
+  const folderName = item.folder_name ?? t("common.rootFolder");
 
   return (
     <div className="kv-manage-row kv-trash-row">

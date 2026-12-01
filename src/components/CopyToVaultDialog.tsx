@@ -235,10 +235,10 @@ export function CopyToVaultDialog({
                   disabled={busy}
                   onChange={(e) => setFolderId(e.target.value)}
                 >
-                  {folders.length === 0 ? <option value={ROOT_ID}>{t("copy.root")}</option> : null}
+                  {folders.length === 0 ? <option value={ROOT_ID}>{t("common.rootFolder")}</option> : null}
                   {folders.map((f) => (
                     <option key={f.id} value={f.id}>
-                      {INDENT.repeat(f.depth) + (f.id === ROOT_ID ? t("copy.root") : f.name)}
+                      {INDENT.repeat(f.depth) + (f.id === ROOT_ID ? t("common.rootFolder") : f.name)}
                     </option>
                   ))}
                 </select>

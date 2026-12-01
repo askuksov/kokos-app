@@ -600,7 +600,7 @@ function FolderCombo({
     triggerLabel ??
     (value.mode === "new"
       ? t("textImport.newFolder", { name: value.name })
-      : flat.find((f) => f.id === value.id)?.name ?? t("textImport.rootFolder"));
+      : flat.find((f) => f.id === value.id)?.name ?? t("common.rootFolder"));
   const norm = q.trim().toLowerCase();
   const matches = flat.filter((f) => !norm || f.name.toLowerCase().includes(norm));
   const exact = flat.some((f) => f.name.toLowerCase() === norm);

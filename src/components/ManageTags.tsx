@@ -117,8 +117,8 @@ function ColorPopover({
             type="button"
             className={"kv-swatch" + (presetMatch?.id === c.id ? " is-active" : "")}
             style={{ background: c.hex, color: c.hex }}
-            title={c.name}
-            aria-label={`Set color ${c.name}`}
+            title={t("tags.color." + c.id)}
+            aria-label={t("tags.setColor", { name: t("tags.color." + c.id) })}
             aria-pressed={presetMatch?.id === c.id}
             onClick={() => onPick(c.hex)}
           />
