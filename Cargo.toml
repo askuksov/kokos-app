@@ -33,6 +33,8 @@ opt-level = 3
 # - KDF cost bounds (Argon2 memory/iterations/lanes, AES rounds) checked at
 #   header parse, before any key transform (src/config.rs, src/format/);
 # - 1 GiB cap on decompressed payload (src/compression.rs);
-# - db::History.entries widened to pub for the depth-guard regression test.
+# - db::History.entries widened to pub for the depth-guard regression test;
+# - db::Entry.binary_count: attachment references, which the parser drops, are
+#   counted per entry (src/db/entry.rs, src/xml_db/parse/entry.rs).
 [patch.crates-io]
 keepass = { path = "vendor/keepass-0.8.7" }

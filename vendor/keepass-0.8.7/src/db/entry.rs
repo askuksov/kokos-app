@@ -36,6 +36,11 @@ pub struct Entry {
     pub quality_check: Option<bool>,
 
     pub history: Option<History>,
+
+    /// Kokos patch: how many `<Binary>` attachment references the XML had for
+    /// this entry (its history entries carry their own). The references
+    /// themselves are still dropped, and `save` writes none.
+    pub binary_count: usize,
 }
 impl Entry {
     pub fn new() -> Entry {

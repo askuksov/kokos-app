@@ -54,6 +54,8 @@ impl FromXml for Entry {
                         let _field = BinaryField::from_xml(iterator, inner_cipher)?;
                         // TODO reference into a binary field from the Meta. Might only appear in
                         // kdbx3
+                        // Kokos patch: count the dropped reference so the caller can report it.
+                        out.binary_count += 1;
                     }
                     "AutoType" => {
                         out.autotype = Some(AutoType::from_xml(iterator, inner_cipher)?);
