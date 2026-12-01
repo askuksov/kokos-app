@@ -5,6 +5,7 @@ import { errorMessage } from "../lib/errors";
 import { createTag, deleteTag, recolorTag, renameTag } from "../ipc/commands";
 import type { Tag } from "../ipc/types";
 import { TAG_COLORS, tagColor } from "../lib/tagColors";
+import { IconSvg } from "./IconSvg";
 import "./ManageTags.css";
 
 type ManageIcon = "plus" | "trash" | "chevronLeft";
@@ -34,20 +35,9 @@ function Icon({
   style?: React.CSSProperties;
 }) {
   return (
-    <svg
-      style={style}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} style={style}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

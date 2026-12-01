@@ -4,6 +4,7 @@ import { useT, useTn } from "../state/LangContext";
 import type { TFn, TnFn } from "../lib/i18n";
 import { emptyTrash, listTrash, permanentDeleteEntry, restoreEntry } from "../ipc/commands";
 import type { TrashItem } from "../ipc/types";
+import { IconSvg } from "./IconSvg";
 import "./Trash.css";
 
 type TrashIcon = "chevronLeft" | "trash" | "restore" | "folder";
@@ -37,19 +38,9 @@ function Icon({
   strokeWidth?: number;
 }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

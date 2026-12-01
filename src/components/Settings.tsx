@@ -76,6 +76,7 @@ import type { SettingsTab } from "../state/VaultContext";
 import { useTextImport } from "../state/TextImportContext";
 import { CHROME_STORE_ID, FIREFOX_STORE_ID } from "../lib/storeExtensionIds";
 import { SYNC_STATUS_CHANGED } from "../lib/useSyncStatus";
+import { IconSvg } from "./IconSvg";
 import "./Settings.css";
 
 type StorageMode = "off" | "password" | "touchid";
@@ -97,19 +98,9 @@ function Icon({
   strokeWidth?: number;
 }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 
