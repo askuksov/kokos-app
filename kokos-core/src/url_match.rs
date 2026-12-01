@@ -6,9 +6,26 @@
 //! No URL crate: the input is one field value or one browser-supplied URL, so
 //! a small hand-rolled host extractor keeps kokos-core's dependency surface
 //! flat. It is deliberately strict — anything it cannot read is `None`, and
-//! the caller answers `invalid_url`.
+//! the caller answers `invalid_url`. Internationalized names go through `idna`
+//! so every host here is in the ASCII form browsers report.
 
-/// Lowercased host with scheme, userinfo, port, path, query and fragment
+/// `host` the way a browser spells it: lowercased, and an internationalized
+/// name in its punycode form (`bücher.de` -> `xn--bcher-kva.de`). Two hosts
+/// match only when these forms are equal, so a look-alike never does. An ASCII
+/// host needs no conversion and is only lowercased. `None` when the name has
+/// no valid ASCII form; the URL deny list keeps characters that map to `@`,
+/// `:` or `/` (full-width ones) from slipping past the authority parsing.
+fn ascii_host(host: &str) -> Option<String> {
+    if host.is_ascii() {
+        return Some(host.to_ascii_lowercase());
+    }
+    let ascii = idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL).ok()?;
+    // A full-width dot only becomes the root dot in the conversion.
+    let ascii = ascii.trim_end_matches('.');
+    (!ascii.is_empty()).then(|| ascii.to_string())
+}
+
+/// Lowercased ASCII host with scheme, userinfo, port, path, query and fragment
 /// stripped. A port must be empty or decimal `0..=65535`, else `None`. Both `/` and `\` terminate the authority (WHATWG "special
 /// scheme" rule: real browsers treat a backslash exactly like a forward
 /// slash for http(s)/ws(s) authorities), so a backslash-obfuscated authority
@@ -62,17 +79,17 @@ pub fn host_of(url: &str) -> Option<String> {
     {
         return None;
     }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
     if host.is_empty() || host == "[]" {
         return None;
     }
-    Some(host)
+    ascii_host(host)
 }
 
 /// Registrable domain. An IP literal or a single-label host has no eTLD+1 —
 /// those compare literally instead of being widened.
 pub fn etld_plus_one(host: &str) -> Option<String> {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = ascii_host(host.trim().trim_end_matches('.'))?;
     if h.is_empty() {
         return None;
     }
@@ -320,6 +337,68 @@ mod tests {
             "separate sites under a public suffix"
         );
         assert!(!same_site("https://example.com", "garbage"));
+    }
+
+    #[test]
+    fn idn_hosts_take_their_punycode_form() {
+        for s in [
+            "https://bücher.de/x",
+            "bücher.de",
+            "https://BÜCHER.de",
+            "https://Bücher.DE./",
+            "https://bücher。de。/",
+            "https://user:pw@bücher.de:8443/x",
+            // Decomposed u + combining diaeresis.
+            "https://bu\u{308}cher.de",
+            "https://xn--bcher-kva.de/",
+            "https://XN--BCHER-KVA.DE./",
+        ] {
+            assert_eq!(host_of(s).as_deref(), Some("xn--bcher-kva.de"), "{s}");
+        }
+        assert_eq!(etld_plus_one("shop.bücher.de").unwrap(), "xn--bcher-kva.de");
+        assert_eq!(etld_plus_one("Shop.XN--Bcher-KVA.de").unwrap(), "xn--bcher-kva.de");
+    }
+
+    #[test]
+    fn idn_same_site_is_exact_ascii_equality() {
+        assert!(same_site("bücher.de", "https://shop.xn--bcher-kva.de/"));
+        assert!(fill_allowed("https://bücher.de", "https://xn--bcher-kva.de/login"));
+        assert!(!same_site("bücher.de", "https://bucher.de"));
+        assert!(!same_site("https://xn--bcher-kva.de", "https://bücher.com"));
+        // Cyrillic "а" in an otherwise Latin name.
+        assert!(!same_site("https://p\u{430}ypal.com", "https://paypal.com"));
+        assert!(
+            !same_site("https://straße.de", "https://strasse.de"),
+            "browsers keep ß apart from ss"
+        );
+    }
+
+    #[test]
+    fn idn_public_suffixes_still_separate_sites() {
+        assert_eq!(etld_plus_one("a.пример.рф").unwrap(), "xn--e1afmkfd.xn--p1ai");
+        assert!(same_site("https://a.пример.рф", "https://xn--e1afmkfd.xn--p1ai"));
+        assert!(!same_site("https://один.公司.cn", "https://два.公司.cn"));
+    }
+
+    #[test]
+    fn names_without_an_ascii_form_never_match() {
+        for bad in [
+            // A leading combining mark, a disallowed character, and labels
+            // whose full-width characters would turn into URL delimiters.
+            "https://\u{308}a.de",
+            "https://ü\u{fffd}.de",
+            "https://ü＠example.com",
+            "https://ü：80.de",
+            "https://example.com／ü",
+            "https://。",
+        ] {
+            assert!(host_of(bad).is_none(), "{bad:?}");
+            assert!(!same_site(bad, bad), "{bad:?}");
+        }
+        assert!(etld_plus_one("ü＠example.com").is_none());
+        // An invalid punycode label is plain ASCII: it equals only itself.
+        assert_eq!(host_of("https://xn--a.de").as_deref(), Some("xn--a.de"));
+        assert!(!same_site("https://xn--a.de", "https://a.de"));
     }
 
     #[test]

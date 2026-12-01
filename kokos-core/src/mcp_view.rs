@@ -115,9 +115,17 @@ fn normalize(v: &str) -> String {
 /// The host alone: scheme, userinfo, port, path, query and fragment are all
 /// dropped (paths carry invite codes and sign-in tokens as often as queries
 /// do). Anything `host_of` cannot read becomes an empty string -- never the
-/// raw value.
+/// raw value. A name stored in its own script is shown that way, not as the
+/// punycode `host_of` compares by.
 pub fn strip_url(raw: &str) -> String {
-    host_of(raw.trim()).filter(|h| plausible_host(h)).unwrap_or_default()
+    let host = host_of(raw.trim()).filter(|h| plausible_host(h)).unwrap_or_default();
+    if raw.is_ascii() {
+        return host;
+    }
+    match idna::domain_to_unicode(&host) {
+        (name, Ok(())) => name,
+        _ => host,
+    }
 }
 
 /// A host worth sending: a dotted name, `localhost`, or an IP literal, made
