@@ -36,7 +36,10 @@
 .kv-ctx-menu-item:hover,
 .kv-ctx-menu-item:focus-visible {
   background: var(--bg-hover);
-  outline: none;
+}
+.kv-ctx-menu-item:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
 }
 .kv-ctx-menu-item:disabled {
   cursor: default;

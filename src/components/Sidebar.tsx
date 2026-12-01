@@ -1,10 +1,11 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import type { DragEvent } from "react";
 import { useVault } from "../state/VaultContext";
 import { useT } from "../state/LangContext";
 import { lockVault, listEntries, listTrash, moveFolder, reorderFolder } from "../ipc/commands";
 import type { FolderNode, View } from "../ipc/types";
 import { tagColor } from "../lib/tagColors";
+import { FOLDER_MOVE_KEYS, useFolderKeyMove } from "../hooks/useFolderKeyMove";
 import { isDescendant } from "../lib/folders";
 import { subtreeCount } from "../lib/folderCounts";
 import { clearClipboard } from "../lib/clipboard";
@@ -213,6 +214,24 @@ export function Sidebar() {
     });
   }
 
+  const folderHintId = useId();
+  const sideRef = useRef<HTMLElement>(null);
+  const keyMove = useFolderKeyMove({
+    folders,
+    refreshFolders,
+    findControl: (id) =>
+      Array.from(sideRef.current?.querySelectorAll<HTMLElement>("[data-folder-item]") ?? []).find(
+        (el) => el.dataset.folderItem === id,
+      ) ?? null,
+    onNest: (parentId) =>
+      setCollapsed((prev) => {
+        if (!prev.has(parentId)) return prev;
+        const next = new Set(prev);
+        next.delete(parentId);
+        return next;
+      }),
+  });
+
   function onDragStartRow(ev: DragEvent<HTMLButtonElement>, node: FolderNode) {
     if (node.id === "root") {
       ev.preventDefault();
@@ -306,6 +325,10 @@ export function Sidebar() {
           }
           style={{ paddingLeft: 8 + depth * 16 }}
           aria-current={isActive ? "page" : undefined}
+          data-folder-item={node.id}
+          aria-describedby={node.id !== "root" ? folderHintId : undefined}
+          aria-keyshortcuts={node.id !== "root" ? FOLDER_MOVE_KEYS : undefined}
+          onKeyDown={(e) => keyMove.onKeyDown(e, node)}
           draggable={node.id !== "root"}
           onDragStart={(e) => onDragStartRow(e, node)}
           onDragEnd={onDragEndRow}
@@ -346,7 +369,7 @@ export function Sidebar() {
   }
 
   return (
-    <aside className="kv-side" data-tauri-drag-region>
+    <aside className="kv-side" data-tauri-drag-region ref={sideRef}>
       <div className="kv-search-hint">
         <Icon name="search" size={14} className="kv-ico" />
         <input
@@ -396,6 +419,12 @@ export function Sidebar() {
           </div>
         )}
       </div>
+      <p id={folderHintId} className="kv-sr-only">
+        {t("folders.keyboardHint")}
+      </p>
+      <p className="kv-sr-only" role="status" aria-live="polite">
+        {keyMove.announcement}
+      </p>
       <div className="kv-side-scroll">
         {VIEWS.map(({ id, labelKey, icon }) => {
           const isActive = route === "main" && nav.kind === "view" && nav.view === id;

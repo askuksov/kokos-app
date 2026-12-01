@@ -63,7 +63,8 @@
   background: var(--accent);
 }
 .kv-row:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 
@@ -179,7 +180,7 @@
   transition: background 0.12s ease, color 0.12s ease;
 }
 .kv-row-copy-btn:hover { background: var(--bg-hover); color: var(--text-1); }
-.kv-row-copy-btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-glow); }
+.kv-row-copy-btn:focus-visible { outline: 2px solid transparent; box-shadow: 0 0 0 2px var(--accent-glow); }
 .kv-row-wrap:hover .kv-row:not(.is-active):not(.is-checked) { background: var(--bg-hover); }
 
 .kv-empty {
@@ -223,7 +224,7 @@
   border-color: var(--accent);
 }
 .kv-chip:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 .kv-chip .kv-chip-glyph {

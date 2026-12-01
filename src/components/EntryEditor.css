@@ -155,7 +155,9 @@
 .kv-slideover .kv-tagselect-control:hover {
   border-color: var(--line-strong);
 }
+.kv-slideover .kv-tagselect-control:focus-within,
 .kv-slideover .kv-tagselect.is-open .kv-tagselect-control {
+  outline: 2px solid transparent;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-glow);
   background: var(--bg-raise);

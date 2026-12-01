@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useT } from "../state/LangContext";
 import { useSettings } from "../state/SettingsContext";
 import { useVault } from "../state/VaultContext";
+import { useListbox } from "../hooks/useListbox";
 import { EntryTypeSelect } from "./EntryTypeSelect";
 import { PasswordField } from "./PasswordField";
 import { aiTextImportStash } from "../ipc/commands";
@@ -456,6 +457,7 @@ export function TextImportReview({
                         className="kv-input kv-textimport-title"
                         value={e.title}
                         placeholder={t("textImport.titlePlaceholder")}
+                        aria-label={t("textImport.titlePlaceholder")}
                         onChange={(ev) => patchEntry(ei, { title: ev.target.value })}
                       />
                       <EntryTypeSelect value={e.entryType} onChange={(et: EntryType) => patchEntry(ei, { entryType: et })} hideLabel />
@@ -493,12 +495,14 @@ export function TextImportReview({
                               value={f.value}
                               onChange={(v) => patchField(ei, fi, { value: v })}
                               autoComplete="off"
+                              ariaLabel={f.name.trim() || t("editor.valueLabel")}
                             />
                           </div>
                         ) : (
                           <input
                             className="kv-input kv-textimport-value"
                             value={f.value}
+                            aria-label={f.name.trim() || t("editor.valueLabel")}
                             onChange={(ev) => patchField(ei, fi, { value: ev.target.value })}
                           />
                         )}
@@ -608,47 +612,30 @@ function FolderCombo({
     setOpen(true);
   }
 
-  useEffect(() => {
-    if (!open) return;
-    function onDown(ev: PointerEvent) {
-      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) setOpen(false);
-    }
-    function onKey(ev: KeyboardEvent) {
-      if (ev.key === "Escape") {
-        ev.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    }
-    function onScroll(ev: Event) {
-      if (rootRef.current?.contains(ev.target as Node)) return;
-      setOpen(false);
-    }
-    function onResize() {
-      setOpen(false);
-    }
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey, true);
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey, true);
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [open]);
+  const listbox = useListbox({
+    open,
+    onOpen: openPop,
+    onClose: () => setOpen(false),
+    rootRef,
+    triggerRef,
+    count: matches.length + (canCreate ? 1 : 0),
+    selected: value.mode === "existing" ? matches.findIndex((f) => f.id === value.id) : -1,
+    onChoose: (i) => {
+      onChange(i < matches.length ? { mode: "existing", id: matches[i].id } : { mode: "new", name: q.trim() });
+      setQ("");
+    },
+    search: q,
+    closeOnScroll: true,
+  });
 
   return (
-    <div className={"kv-foldercombo" + (open ? " is-open" : "")} ref={rootRef}>
+    <div className={"kv-foldercombo" + (open ? " is-open" : "")} ref={rootRef} {...listbox.rootProps}>
       <button
         type="button"
         ref={triggerRef}
         className="kv-input kv-foldercombo-trigger"
         disabled={disabled}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => (open ? setOpen(false) : openPop())}
+        {...listbox.triggerProps}
       >
         <span className="kv-foldercombo-current">{label}</span>
         <span className="kv-foldercombo-caret" aria-hidden="true">▾</span>
@@ -663,37 +650,31 @@ function FolderCombo({
             autoFocus
             value={q}
             placeholder={t("textImport.folderSearch")}
+            aria-label={t("textImport.folderSearch")}
+            {...listbox.inputProps}
             onChange={(e) => setQ(e.target.value)}
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
           />
-          <div className="kv-foldercombo-list" role="listbox">
-            {matches.map((f) => (
+          <div className="kv-foldercombo-list" aria-label={t("editor.folderLabel")} {...listbox.listProps}>
+            {matches.map((f, i) => (
               <button
                 key={f.id}
-                type="button"
-                role="option"
                 aria-selected={value.mode === "existing" && value.id === f.id}
-                className="kv-foldercombo-opt"
-                onClick={() => {
-                  onChange({ mode: "existing", id: f.id });
-                  setOpen(false);
-                  setQ("");
-                }}
+                className={"kv-foldercombo-opt" + (listbox.active === i ? " is-active" : "")}
+                {...listbox.optionProps(i)}
               >
                 {" ".repeat(f.depth * 2) + f.name}
               </button>
             ))}
             {canCreate && (
               <button
-                type="button"
-                className="kv-foldercombo-opt kv-foldercombo-create"
-                onClick={() => {
-                  onChange({ mode: "new", name: q.trim() });
-                  setOpen(false);
-                  setQ("");
-                }}
+                aria-selected={false}
+                className={
+                  "kv-foldercombo-opt kv-foldercombo-create" + (listbox.active === matches.length ? " is-active" : "")
+                }
+                {...listbox.optionProps(matches.length)}
               >
                 {t("textImport.createFolder", { name: q.trim() })}
               </button>
@@ -802,48 +783,27 @@ function FieldTypeSelect({
     setOpen(true);
   }
 
-  useEffect(() => {
-    if (!open) return;
-    function onPointerDown(e: PointerEvent) {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
-    }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    }
-    function onScroll(e: Event) {
-      if (rootRef.current?.contains(e.target as Node)) return;
-      setOpen(false);
-    }
-    function onResize() {
-      setOpen(false);
-    }
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [open]);
+  const listbox = useListbox({
+    open,
+    onOpen: openPop,
+    onClose: () => setOpen(false),
+    rootRef,
+    triggerRef,
+    count: FIELD_TYPES.length,
+    selected: FIELD_TYPES.indexOf(value as (typeof FIELD_TYPES)[number]),
+    onChoose: (i) => onChange(FIELD_TYPES[i]),
+    closeOnScroll: true,
+  });
 
   return (
-    <div className="kv-typeselect kv-textimport-ft" ref={rootRef}>
+    <div className="kv-typeselect kv-textimport-ft" ref={rootRef} {...listbox.rootProps}>
       <button
         type="button"
         ref={triggerRef}
         className="kv-input kv-typeselect-trigger"
         disabled={disabled}
-        aria-haspopup="listbox"
-        aria-expanded={open}
         aria-label={t("textImport.fieldType")}
-        onClick={() => (open ? setOpen(false) : openPop())}
+        {...listbox.triggerProps}
       >
         <span className="kv-typeselect-current">{t("textImport.ft." + value)}</span>
         <span className="kv-typeselect-caret" aria-hidden="true">▾</span>
@@ -851,23 +811,16 @@ function FieldTypeSelect({
       {open && pos ? (
         <div
           className="kv-typeselect-pop kv-fieldtypeselect-pop"
-          role="listbox"
           aria-label={t("textImport.fieldType")}
+          {...listbox.listProps}
           style={{ position: "fixed", top: pos.top, left: pos.left, minWidth: Math.max(pos.width, 140) }}
         >
           {FIELD_TYPES.map((ft, i) => (
             <button
               key={ft}
-              type="button"
-              role="option"
               aria-selected={ft === value}
-              autoFocus={i === 0}
               className={"kv-typeselect-option" + (ft === value ? " is-active" : "")}
-              onClick={() => {
-                onChange(ft);
-                setOpen(false);
-                triggerRef.current?.focus();
-              }}
+              {...listbox.optionProps(i)}
             >
               {t("textImport.ft." + ft)}
             </button>

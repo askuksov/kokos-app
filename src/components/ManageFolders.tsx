@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import type { DragEvent } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import type { DragEvent, KeyboardEvent } from "react";
 import { useVault } from "../state/VaultContext";
 import { useT, useTn } from "../state/LangContext";
 import { aiStatus, createFolder, deleteFolder, moveFolder, renameFolder, reorderFolder } from "../ipc/commands";
 import type { FolderNode } from "../ipc/types";
+import { FOLDER_MOVE_KEYS, useFolderKeyMove } from "../hooks/useFolderKeyMove";
 import { errorMessage } from "../lib/errors";
 import { flattenFolderNodes, isDescendant } from "../lib/folders";
 import OrganizeUnfiledModal from "./OrganizeUnfiledModal";
@@ -66,8 +67,10 @@ function FolderRow({
   depth,
   dragId,
   dropPos,
+  hintId,
   onRename,
   onDelete,
+  onGripKeyDown,
   onGripDragStart,
   onRowDragEnd,
   onRowDragOver,
@@ -78,8 +81,10 @@ function FolderRow({
   depth: number;
   dragId: string | null;
   dropPos: DropPos | null;
+  hintId: string;
   onRename: (id: string, name: string) => Promise<boolean>;
   onDelete: (id: string) => void;
+  onGripKeyDown: (ev: KeyboardEvent<HTMLSpanElement>, node: FolderNode) => void;
   onGripDragStart: (ev: DragEvent<HTMLSpanElement>, node: FolderNode) => void;
   onRowDragEnd: () => void;
   onRowDragOver: (ev: DragEvent<HTMLDivElement>, node: FolderNode) => void;
@@ -119,9 +124,18 @@ function FolderRow({
       onDrop={(ev) => onRowDrop(ev, node)}
     >
       {!isRoot ? (
+        // A span, not a <button>: it has nothing to click, and dragging it must
+        // keep working the same way in every webview.
         <span
           className="kv-grip"
+          data-folder-grip={node.id}
+          role="button"
+          tabIndex={0}
+          aria-label={t("folders.gripLabel", { name: node.name })}
+          aria-describedby={hintId}
+          aria-keyshortcuts={FOLDER_MOVE_KEYS}
           title={t("folders.rowDragTitle")}
+          onKeyDown={(ev) => onGripKeyDown(ev, node)}
           draggable
           onDragStart={(ev) => onGripDragStart(ev, node)}
           onDragEnd={onRowDragEnd}
@@ -181,7 +195,8 @@ function FolderRow({
  * half-typed edit.
  *
  * The drag handle both nests (drop onto a row's middle) and reorders among
- * siblings (drop on its top/bottom edge) via `reorderFolder`.
+ * siblings (drop on its top/bottom edge) via `reorderFolder`; Alt+arrows on
+ * the focused handle make the same moves.
  */
 export function ManageFolders() {
   const { folders, refreshFolders, refreshEntries, nav, setNav, setRoute } = useVault();
@@ -194,6 +209,17 @@ export function ManageFolders() {
   const [organizing, setOrganizing] = useState(false);
   const dragIdRef = useRef<string | null>(null);
   const dropRef = useRef<DropTarget | null>(null);
+
+  const hintId = useId();
+  const listRef = useRef<HTMLDivElement>(null);
+  const keyMove = useFolderKeyMove({
+    folders,
+    refreshFolders,
+    findControl: (id) =>
+      Array.from(listRef.current?.querySelectorAll<HTMLElement>("[data-folder-grip]") ?? []).find(
+        (el) => el.dataset.folderGrip === id,
+      ) ?? null,
+  });
 
   const rows = flattenFolderNodes(folders);
 
@@ -342,7 +368,13 @@ export function ManageFolders() {
             {renameError}
           </p>
         )}
-        <div className="kv-card">
+        <p id={hintId} className="kv-sr-only">
+          {t("folders.keyboardHint")}
+        </p>
+        <p className="kv-sr-only" role="status" aria-live="polite">
+          {keyMove.announcement}
+        </p>
+        <div className="kv-card" ref={listRef}>
           {rows.map(({ node, depth }) => (
             <FolderRow
               key={node.id}
@@ -350,8 +382,10 @@ export function ManageFolders() {
               depth={depth}
               dragId={dragId}
               dropPos={drop && drop.id === node.id ? drop.pos : null}
+              hintId={hintId}
               onRename={handleRename}
               onDelete={handleDelete}
+              onGripKeyDown={keyMove.onKeyDown}
               onGripDragStart={onGripDragStart}
               onRowDragEnd={onRowDragEnd}
               onRowDragOver={onRowDragOver}
