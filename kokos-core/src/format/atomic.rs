@@ -100,12 +100,36 @@ fn harden_permissions(f: &std::fs::File, target: &Path) -> Result<()> {
 }
 
 /// The `.bak` path `backup()` writes to. Exposed so callers (e.g.
-/// `vault::change_password` removing its transient backup) don't duplicate the
-/// suffixing logic and risk it drifting out of sync with `backup()` itself.
+/// `vault::change_password` naming a backup it could not remove) don't
+/// duplicate the suffixing logic and risk it drifting out of sync with
+/// `backup()` itself.
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut bak = path.as_os_str().to_owned();
     bak.push(".bak");
     PathBuf::from(bak)
+}
+
+/// Removes the `.bak` of `path`, retrying for a while: on Windows a virus
+/// scanner or sync client can hold a fresh file open. Already gone is success.
+pub fn remove_backup(path: &Path) -> std::io::Result<()> {
+    let bak = backup_path(path);
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_file(&bak) {
+            Ok(()) => {
+                if let Some(dir) = bak.parent() {
+                    sync_dir(dir);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if attempt == 4 => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// Copies `path` to its `.bak` the same way `write_atomic` writes: temp file,
@@ -193,6 +217,28 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp file left behind: {:?}", leftovers);
+    }
+
+    #[test]
+    fn remove_backup_removes_the_bak_and_accepts_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.vault");
+        std::fs::write(&p, b"data").unwrap();
+        backup(&p).unwrap();
+        remove_backup(&p).unwrap();
+        assert!(!backup_path(&p).exists());
+        assert!(p.exists(), "only the .bak goes");
+        remove_backup(&p).unwrap();
+    }
+
+    #[test]
+    fn remove_backup_reports_a_bak_it_cannot_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.vault");
+        // `remove_file` refuses a directory on every platform.
+        std::fs::create_dir(backup_path(&p)).unwrap();
+        assert!(remove_backup(&p).is_err());
+        assert!(backup_path(&p).exists());
     }
 
     #[test]

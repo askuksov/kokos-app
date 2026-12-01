@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useVault } from "../state/VaultContext";
 import { McpSettings } from "./McpSettings";
 import { useSettings } from "../state/SettingsContext";
-import { useT } from "../state/LangContext";
+import { useT, useTn } from "../state/LangContext";
 import { errorMessage } from "../lib/errors";
 import { formatDateTimeSec } from "../lib/format";
 import { IS_MAC, IS_WINDOWS } from "../lib/platform";
@@ -285,6 +285,7 @@ export function Settings() {
     useVault();
   const { settings, update, refresh: refreshSettings } = useSettings();
   const t = useT();
+  const tn = useTn();
 
   const [version, setVersion] = useState("");
   useEffect(() => {
@@ -322,6 +323,9 @@ export function Settings() {
   const [mpNewPwConfirm, setMpNewPwConfirm] = useState("");
   const [mpBusy, setMpBusy] = useState(false);
   const [mpError, setMpError] = useState<string | null>(null);
+
+  // Backup copy with the old credentials that a change could not delete.
+  const [staleBackup, setStaleBackup] = useState<{ file: string; from: "mp" | "kf" } | null>(null);
 
   const [hintOpen, setHintOpen] = useState(false);
   const [hintDraft, setHintDraft] = useState("");
@@ -685,7 +689,7 @@ export function Settings() {
       const finalPw = kfNewPw || kfCurPw;
 
       try {
-        await changeMasterPassword(
+        const file = await changeMasterPassword(
           kfCurPw,
           requiresKeyfile ? kfCurKeyfile : null,
           finalPw,
@@ -693,8 +697,9 @@ export function Settings() {
           action,
           targetVaultId,
         );
+        setStaleBackup(file === null ? null : { file, from: "kf" });
       } catch (err) {
-        setKfError(String(err));
+        setKfError(errorMessage(err, t));
         return;
       }
 
@@ -767,7 +772,7 @@ export function Settings() {
         ? { kind: "resupply", path: mpCurKeyfile! }
         : { kind: "keep" };
       try {
-        await changeMasterPassword(
+        const file = await changeMasterPassword(
           mpCurPw,
           requiresKeyfile ? mpCurKeyfile : null,
           mpNewPw,
@@ -775,8 +780,9 @@ export function Settings() {
           action,
           targetVaultId,
         );
+        setStaleBackup(file === null ? null : { file, from: "mp" });
       } catch (err) {
-        setMpError(String(err));
+        setMpError(errorMessage(err, t));
         return;
       }
 
@@ -825,7 +831,7 @@ export function Settings() {
       setHeaderReload((n) => n + 1);
       await refreshStatus();
     } catch (err) {
-      setHintError(String(err));
+      setHintError(errorMessage(err, t));
     } finally {
       setHintBusy(false);
     }
@@ -917,6 +923,7 @@ export function Settings() {
     kdbx_corrupt: "settings.kdbxErrCorrupt",
     kdbx_unsupported: "settings.kdbxErrUnsupported",
     kdbx_too_large: "settings.kdbxErrTooLarge",
+    vault_too_large: "errors.vaultTooLarge",
   };
   function mapKdbxError(raw: unknown): string {
     return t(KDBX_ERROR_KEYS[String(raw)] ?? "settings.kdbxErrGeneric");
@@ -927,6 +934,7 @@ export function Settings() {
     browser_csv_invalid: "settings.browserCsvErrInvalid",
     browser_csv_too_large: "settings.browserCsvErrTooLarge",
     browser_csv_bitwarden: "settings.browserCsvErrBitwarden",
+    vault_too_large: "errors.vaultTooLarge",
   };
   const [browserCsvBusy, setBrowserCsvBusy] = useState(false);
 
@@ -962,6 +970,7 @@ export function Settings() {
     bitwarden_encrypted: "settings.bitwardenErrEncrypted",
     bitwarden_invalid: "settings.bitwardenErrInvalid",
     bitwarden_too_large: "settings.bitwardenErrTooLarge",
+    vault_too_large: "errors.vaultTooLarge",
   };
   const [bitwardenBusy, setBitwardenBusy] = useState(false);
 
@@ -1039,12 +1048,16 @@ export function Settings() {
     setKdbxBusy(false);
     setKdbxPassword("");
     setKdbxPath(null);
-    setDataMsg(
+    const parts = [
       t("settings.kdbxImportDone", {
         entries: report.entries,
         folders: report.folders_new,
-      })
-    );
+      }),
+    ];
+    if (report.skipped_attachments > 0) {
+      parts.push(tn("settings.kdbxSkippedAttachments", report.skipped_attachments));
+    }
+    setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
       console.error("post-kdbx-import refresh failed:", e)
@@ -1826,6 +1839,12 @@ export function Settings() {
             </form>
           )}
 
+          {staleBackup?.from === "mp" && (
+            <p className="kv-settings-warn" role="alert">
+              {t("settings.staleBackup", { file: staleBackup.file })}
+            </p>
+          )}
+
           <div className="kv-settings-row kv-settings-hint-row">
             <div className="kv-settings-row-text">
               <span className="kv-settings-row-label">{t("settings.hintLabel")}</span>
@@ -1932,6 +1951,12 @@ export function Settings() {
               )}
             </div>
           </div>
+
+          {staleBackup?.from === "kf" && (
+            <p className="kv-settings-warn" role="alert">
+              {t("settings.staleBackup", { file: staleBackup.file })}
+            </p>
+          )}
 
           {kfAction !== null && (
             <form onSubmit={onKfFormSubmit}>

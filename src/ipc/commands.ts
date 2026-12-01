@@ -38,7 +38,11 @@ export type KeyfileAction =
 export const verifyPassword = (password: string, keyfilePath: string | null, vaultId?: string) =>
   invoke<boolean>("verify_password", { password, keyfilePath, vaultId });
 
-/** `currentPassword`/`currentKeyfile` are re-checked by the backend before the change. */
+/**
+ * `currentPassword`/`currentKeyfile` are re-checked by the backend before the change.
+ * Resolves to the file name of a backup copy that still has the old credentials and
+ * could not be deleted, else null.
+ */
 export const changeMasterPassword = (
   currentPassword: string,
   currentKeyfile: string | null,
@@ -47,7 +51,7 @@ export const changeMasterPassword = (
   keyfile: KeyfileAction,
   vaultId?: string,
 ) =>
-  invoke<void>("change_master_password", {
+  invoke<string | null>("change_master_password", {
     currentPassword,
     currentKeyfile,
     newPassword,

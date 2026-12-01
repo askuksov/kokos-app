@@ -152,9 +152,11 @@ pub fn create(
 /// header is parsed (the file is untrusted until the AEAD tag verifies). The
 /// container is the whole SQLite DB, attachments included, each capped at
 /// `MAX_ATTACHMENT_SIZE` (10 MiB) with no count limit; opening holds the
-/// ciphertext, the plaintext and the in-memory DB at once. 1 GiB leaves room
+/// decrypted container and the in-memory DB at once. 1 GiB leaves room
 /// for ~100 max-size attachments (far beyond real use) while refusing a
 /// crafted or runaway file that would otherwise be read fully into memory.
+/// Writing is held to the same bound (`check_container_size`), so a save
+/// never produces a file `open` refuses.
 pub const MAX_VAULT_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// Reads a vault file with a hard size cap: one handle, a metadata pre-check
@@ -178,7 +180,8 @@ fn read_vault_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 pub fn open(path: &Path, password: &[u8], keyfile: Option<&Path>) -> Result<OpenVault> {
-    let bytes = read_vault_capped(path, MAX_VAULT_FILE_SIZE)?;
+    // Decrypted in place below, so it is wiped like any other plaintext.
+    let mut bytes = Zeroizing::new(read_vault_capped(path, MAX_VAULT_FILE_SIZE)?);
     let (header, offset) = Header::parse(&bytes)?;
 
     if header.requires_keyfile() && keyfile.is_none() {
@@ -191,9 +194,9 @@ pub fn open(path: &Path, password: &[u8], keyfile: Option<&Path>) -> Result<Open
 
     let material = key_material(password, keyfile)?;
     let key = crypto::derive_key(&material, &header.salt, header.kdf)?;
-    let plain = crypto::decrypt(&key, &header.nonce, &bytes[offset..])?;
-
-    let conn = db::open_in_memory(&plain)?;
+    let plain = crypto::decrypt_in_place(&key, &header.nonce, &mut bytes[offset..])?;
+    let conn = db::open_in_memory(plain)?;
+    drop(bytes);
     let migrated = db::migrate::migrate(&conn)?;
 
     let retention = crate::trash::trash_auto_delete_days(&conn);
@@ -223,7 +226,15 @@ pub fn open(path: &Path, password: &[u8], keyfile: Option<&Path>) -> Result<Open
 /// pre-migration `.bak` with the already-migrated file. A `.bak` left over
 /// from an earlier session, though, is stale and gets replaced by this
 /// cycle's pre-migration copy.
+///
+/// A vault too large to be opened again is refused before anything is touched:
+/// the file, its `.bak`, the revision and the unsaved-changes mark.
 pub fn save(v: &mut OpenVault) -> Result<()> {
+    save_within(v, MAX_VAULT_FILE_SIZE)
+}
+
+fn save_within(v: &mut OpenVault, max: u64) -> Result<()> {
+    ensure_fits(v, max)?;
     v.conn.execute(
         "INSERT INTO metadata (key, value) VALUES ('last_modified', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -237,6 +248,25 @@ pub fn save(v: &mut OpenVault) -> Result<()> {
     v.migrated = false;
     v.mark_saved();
     Ok(())
+}
+
+/// Refuses a container `open` would not read back. The limit counts the whole
+/// file: header, database image and AEAD tag.
+fn check_container_size(header_len: usize, image_len: u64, max: u64) -> Result<()> {
+    let total = image_len.saturating_add((header_len + crypto::TAG_LEN) as u64);
+    if total > max {
+        return Err(VaultError::VaultTooLarge);
+    }
+    Ok(())
+}
+
+/// `check_container_size` ahead of a save, from the page count alone. The
+/// exact check on the serialized image follows in `encode_container`.
+fn ensure_fits(v: &OpenVault, max: u64) -> Result<()> {
+    let mut head = Vec::new();
+    v.header.write(&mut head);
+    let image = crate::attachments::db_image_bytes(&v.conn)?;
+    check_container_size(head.len(), u64::try_from(image).unwrap_or(0), max)
 }
 
 /// Takes the pre-migration `.bak` once per session; see `save`.
@@ -261,12 +291,18 @@ fn backup_before_first_migrated_save(v: &mut OpenVault) -> Result<()> {
 /// salt/version while `v.key` still held the *old* key, and the next `save()`
 /// silently wrote a file that no password or key file could ever decrypt
 /// again.
+///
+/// The container is encoded before the transient `.bak` is taken, so a refused
+/// one leaves no `.bak` behind. Once the new file is written the change has
+/// happened, so a `.bak` that cannot be removed is not an error: its path is
+/// returned for the caller to warn about, because that copy still opens with
+/// the old credentials.
 pub fn change_password(
     v: &mut OpenVault,
     new_password: &[u8],
     new_hint: Option<&str>,
     keyfile: KeyfileAction,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let keyfile_path: Option<PathBuf> = match keyfile {
         KeyfileAction::Keep if v.header.requires_keyfile() => {
             return Err(VaultError::KeyfileRequired)
@@ -295,9 +331,10 @@ pub fn change_password(
     let material = key_material(new_password, keyfile_path.as_deref())?;
     let new_key = crypto::derive_key(&material, &new_header.salt, new_header.kdf)?;
 
+    let container = encode_container(&mut v.conn, &new_header, &new_key, MAX_VAULT_FILE_SIZE)?;
     atomic::backup(&v.path)?;
-    write_container(&mut v.conn, &new_header, &new_key, &v.path)?;
-    let _ = std::fs::remove_file(atomic::backup_path(&v.path));
+    atomic::write_atomic(&v.path, &container)?;
+    let stale_backup = atomic::remove_backup(&v.path).err().map(|_| atomic::backup_path(&v.path));
 
     v.header = new_header;
     v.key = new_key;
@@ -305,7 +342,7 @@ pub fn change_password(
     // The migrated DB is now on disk and its transient `.bak` is gone; a later
     // save must not take a "pre-migration" backup of this file.
     v.migrated = false;
-    Ok(())
+    Ok(stale_backup)
 }
 
 /// Rewrite ONLY the plaintext header hint. `hint == ""` removes it.
@@ -363,6 +400,7 @@ pub fn verify_password(v: &OpenVault, password: &[u8], keyfile: Option<&Path>) -
 /// device win LWW or trigger an auto-push. Still rotates the nonce and takes
 /// the one-time pre-migration `.bak` if this open migrated the schema.
 pub fn save_opened(v: &mut OpenVault) -> Result<()> {
+    ensure_fits(v, MAX_VAULT_FILE_SIZE)?;
     backup_before_first_migrated_save(v)?;
     v.header.nonce = crypto::random_nonce();
     write_container(&mut v.conn, &v.header, &v.key, &v.path)?;
@@ -392,14 +430,28 @@ pub fn save_with_audit(v: &mut OpenVault, event: &str, detail: Option<&str>) -> 
 }
 
 fn write_container(conn: &mut Connection, header: &Header, key: &[u8; KEY_LEN], path: &Path) -> Result<()> {
-    let image = db::serialize(conn)?;
-    let ciphertext = crypto::encrypt(key, &header.nonce, &image)?;
+    let container = encode_container(conn, header, key, MAX_VAULT_FILE_SIZE)?;
+    atomic::write_atomic(path, &container)
+}
 
-    let mut out = Vec::with_capacity(128 + ciphertext.len());
-    header.write(&mut out);
-    out.extend_from_slice(&ciphertext);
-
-    atomic::write_atomic(path, &out)
+/// The container's bytes: header, encrypted database image, tag. Encrypts in
+/// place, so beside the live database there is only one buffer once SQLite's
+/// own image is released.
+fn encode_container(conn: &mut Connection, header: &Header, key: &[u8; KEY_LEN], max: u64) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    header.write(&mut head);
+    let mut out = db::with_image(conn, |image| {
+        check_container_size(head.len(), image.len() as u64, max)?;
+        // Full capacity up front: growing would leave an unwiped copy of the
+        // plaintext behind in the freed allocation.
+        let mut out = Zeroizing::new(Vec::with_capacity(head.len() + image.len() + crypto::TAG_LEN));
+        out.extend_from_slice(&head);
+        out.extend_from_slice(image);
+        Ok(out)
+    })?;
+    let tag = crypto::encrypt_in_place(key, &header.nonce, &mut out[head.len()..])?;
+    out.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *out))
 }
 
 #[cfg(test)]
@@ -415,6 +467,84 @@ mod tests {
         std::fs::write(&path, vec![0u8; 101]).unwrap();
         assert!(matches!(read_vault_capped(&path, 100), Err(VaultError::InvalidCredentialsOrCorrupt)));
         assert_eq!(read_vault_capped(&path, 101).unwrap().len(), 101);
+    }
+
+    #[test]
+    fn container_size_boundary_is_the_whole_file() {
+        let overhead = (80 + crypto::TAG_LEN) as u64;
+        assert!(check_container_size(80, 1000, 1000 + overhead).is_ok());
+        assert!(matches!(check_container_size(80, 1001, 1000 + overhead), Err(VaultError::VaultTooLarge)));
+        assert!(check_container_size(80, MAX_VAULT_FILE_SIZE - overhead, MAX_VAULT_FILE_SIZE).is_ok());
+        assert!(matches!(
+            check_container_size(80, MAX_VAULT_FILE_SIZE - overhead + 1, MAX_VAULT_FILE_SIZE),
+            Err(VaultError::VaultTooLarge)
+        ));
+        assert!(check_container_size(80, u64::MAX, MAX_VAULT_FILE_SIZE).is_err(), "no overflow");
+    }
+
+    /// What the write check lets through is exactly what the read check accepts.
+    #[test]
+    fn encode_and_read_agree_on_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "hint", FAST, None).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+
+        let bytes = encode_container(&mut v.conn, &v.header, &v.key, len).unwrap();
+        assert_eq!(bytes.len() as u64, len);
+        assert!(read_vault_capped(&path, len).is_ok());
+        assert!(matches!(
+            encode_container(&mut v.conn, &v.header, &v.key, len - 1),
+            Err(VaultError::VaultTooLarge)
+        ));
+        assert!(read_vault_capped(&path, len - 1).is_err());
+    }
+
+    #[test]
+    fn refused_save_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        let meta = v.sync_meta().unwrap();
+
+        assert!(matches!(save_within(&mut v, on_disk.len() as u64 - 1), Err(VaultError::VaultTooLarge)));
+        assert!(!v.has_unsaved_changes(), "a refusal is not an edit");
+        assert_eq!(v.sync_meta().unwrap().rev, meta.rev);
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        assert!(!atomic::backup_path(&path).exists());
+
+        crate::db::set_meta(&v.conn, "edit", "1").unwrap();
+        assert!(save_within(&mut v, on_disk.len() as u64 - 1).is_err());
+        assert!(v.has_unsaved_changes(), "the edit is still unsaved");
+        save(&mut v).unwrap();
+        assert!(!v.has_unsaved_changes());
+    }
+
+    #[test]
+    fn page_count_gives_the_serialized_size_before_and_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        for _ in 0..2 {
+            crate::db::set_meta(&v.conn, "blob", &"x".repeat(300_000)).unwrap();
+            let image = crate::attachments::db_image_bytes(&v.conn).unwrap();
+            assert_eq!(db::serialize(&mut v.conn).unwrap().len() as i64, image);
+            save(&mut v).unwrap();
+            v = open(&path, b"pw", None).unwrap();
+            assert_eq!(crate::db::get_meta(&v.conn, "blob").unwrap().map(|b| b.len()), Some(300_000));
+        }
+    }
+
+    #[test]
+    fn change_password_reports_no_stale_backup_when_it_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        assert_eq!(change_password(&mut v, b"pw2", None, KeyfileAction::Keep).unwrap(), None);
+        assert!(!atomic::backup_path(&path).exists());
+        drop(v);
+        assert!(open(&path, b"pw2", None).is_ok());
     }
 
     /// A failed migrated save may still have renamed the new file into place;

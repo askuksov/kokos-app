@@ -24,10 +24,11 @@ import "./SaveErrorBanner.css";
  * `handleSave` catch) does not close the slide-over, so the banner must
  * still read clearly on top of both, not dimmed under the scrim.
  *
- * SECURITY: the message is a fixed, generic string. `saveError`'s actual
+ * SECURITY: the message is one of two fixed strings, the second only for the
+ * `vault_too_large` token, where a retry cannot help. `saveError`'s actual
  * content (`String(err)` from a rejected IPC call, set by EntryEditor's
- * `handleSave` catch or EntryDetail's `handleDelete` catch) is never read
- * or interpolated here — even though the backend's save-path errors carry
+ * `handleSave` catch or EntryDetail's `handleDelete` catch) is never
+ * interpolated here — even though the backend's save-path errors carry
  * no secret material, this persistent UI chrome simply never becomes a
  * place that renders raw error internals.
  */
@@ -50,9 +51,11 @@ export function SaveErrorBanner() {
     }
   }
 
+  const message = saveError.includes("vault_too_large") ? "errors.vaultTooLarge" : "saveError.message";
+
   return (
     <div className="kv-save-error-banner" role="alert">
-      <span className="kv-save-error-text">{t("saveError.message")}</span>
+      <span className="kv-save-error-text">{t(message)}</span>
       <div className="kv-save-error-actions">
         <button type="button" className="kv-btn is-ghost" disabled={retrying} onClick={handleRetry}>
           {retrying ? t("saveError.retrying") : t("saveError.retry")}
