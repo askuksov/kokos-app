@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::AtomicBool;
 
 use crate::session_registry::SessionRegistry;
@@ -74,6 +74,13 @@ pub struct AppState {
     /// (so a later close correctly drops it — no resurrection). Unioned back in
     /// by `persist_open_vaults` so a partially-unlocked session survives relaunch
     pub restored_locked: Mutex<Vec<String>>,
+}
+
+/// Locks `m` even when an earlier panic poisoned it, for callers that only read
+/// plain data and must not skip their work: an auto-lock that gives up on a
+/// poisoned mutex leaves every vault open.
+pub fn lock_recovered<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Transient, in-memory holder for an in-progress Google Drive restore

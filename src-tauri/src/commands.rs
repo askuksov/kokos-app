@@ -987,20 +987,14 @@ pub fn lock_all(app: tauri::AppHandle) -> CmdResult<()> {
 
 /// Audit + save (`save_with_audit`, no revision bump; see `lock_vault`) + lock
 /// every open vault, then tell the WebView and drop the pending extension
-/// confirms. Shared by `lock_all`, the idle-lock watcher,
+/// confirms. Shared by `lock_all`, the idle-lock watcher, the macOS sleep hook
 /// and the tray (Lock All, hide-to-tray with `lock_on_close`). Does blocking
-/// I/O: call it off the main thread.
+/// I/O: call it off the main thread (the sleep hook cannot: the vaults must be
+/// locked before the machine sleeps). A poisoned registry is still locked.
 pub(crate) fn lock_all_sessions(app: &tauri::AppHandle) -> CmdResult<()> {
     use tauri::{Emitter, Manager};
     let state = app.state::<AppState>();
-    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-    for s in reg.iter_mut() {
-        if let Some(v) = s.vault.as_mut() {
-            let _ = vault::save_with_audit(v, "lock", None);
-        }
-    }
-    reg.lock_all();
-    drop(reg);
+    crate::session_registry::lock_all_vaults(&state.sessions);
     let _ = app.emit("vault-locked", serde_json::json!({ "vault_id": null }));
     crate::nmh::invalidate_confirms(app);
     Ok(())
