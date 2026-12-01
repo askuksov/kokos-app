@@ -5,8 +5,10 @@ const ERROR_TOKENS: ReadonlyArray<readonly [string, string]> = [
   ["biometric_store_failed", "errors.biometricStoreFailed"],
   ["fast_unlock_keyfile_unsupported", "errors.fastUnlockKeyfileUnsupported"],
   ["fast_unlock_store_failed", "errors.fastUnlockStoreFailed"],
+  ["schema_version_invalid", "errors.schemaVersionInvalid"],
   ["unlock_superseded", "errors.unlockSuperseded"],
   ["vault_not_found", "errors.vaultNotFound"],
+  ["vault_too_large", "errors.vaultTooLarge"],
 ];
 
 /**
