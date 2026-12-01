@@ -54,8 +54,14 @@ sum=$(sha256_of "$DEB")
 # Neither replaces the real file until every check on both has passed —
 # including .SRCINFO generation — so an error anywhere below can never leave
 # PKGBUILD half-written, or PKGBUILD and .SRCINFO out of sync with each other.
+# A new upstream version starts again at pkgrel 1; a repair of the same version
+# keeps the pkgrel that was bumped by hand.
 tmp=$(mktemp)
+# shellcheck disable=SC1090
+read -r old_ver new_rel < <( source "$PKGBUILD"; echo "$pkgver $pkgrel" )
+[ "$old_ver" = "$conf_ver" ] || new_rel=1
 sed -e "s|^pkgver=.*|pkgver=$conf_ver|" \
+    -e "s|^pkgrel=.*|pkgrel=$new_rel|" \
     -e "s|^_debfile=.*|_debfile=\"$deb_name\"|" \
     -e "s|^sha256sums=.*|sha256sums=('$sum')|" \
     "$PKGBUILD" > "$tmp"
@@ -66,6 +72,7 @@ sed -e "s|^pkgver=.*|pkgver=$conf_ver|" \
 # shellcheck disable=SC1090
 ( source "$tmp"
   [ "$pkgver" = "$conf_ver" ]  || { echo "FAIL: pkgver did not take"; exit 1; }
+  [ "$pkgrel" = "$new_rel" ]   || { echo "FAIL: pkgrel did not take"; exit 1; }
   [ "$_debfile" = "$deb_name" ] || { echo "FAIL: _debfile did not take"; exit 1; }
   [ "${sha256sums[0]}" = "$sum" ] || { echo "FAIL: sha256sums did not take"; exit 1; }
 )

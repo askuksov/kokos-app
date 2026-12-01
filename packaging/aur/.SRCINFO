@@ -7,6 +7,7 @@ pkgbase = kokos-bin
 	license = MIT
 	depends = webkit2gtk-4.1
 	depends = gtk3
+	depends = libayatana-appindicator
 	provides = kokos
 	conflicts = kokos
 	noextract = kokos-0.1.0.deb
