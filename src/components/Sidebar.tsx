@@ -5,6 +5,7 @@ import { useT } from "../state/LangContext";
 import { lockVault, listEntries, listTrash, moveFolder, reorderFolder } from "../ipc/commands";
 import type { FolderNode, View } from "../ipc/types";
 import { tagColor } from "../lib/tagColors";
+import { isDescendant } from "../lib/folders";
 import { subtreeCount } from "../lib/folderCounts";
 import { clearClipboard } from "../lib/clipboard";
 import { useClipboard } from "../state/ClipboardContext";
@@ -99,24 +100,6 @@ function Icon({
 
 type DropPos = "before" | "after" | "inside";
 type DropTarget = { id: string; pos: DropPos };
-
-function findFolder(nodes: FolderNode[], id: string): FolderNode | null {
-  for (const n of nodes) {
-    if (n.id === id) return n;
-    const found = findFolder(n.children, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-function subtreeIncludes(node: FolderNode, id: string): boolean {
-  return node.id === id || node.children.some((c) => subtreeIncludes(c, id));
-}
-
-function isDescendant(folders: FolderNode[], dragId: string, targetId: string): boolean {
-  const dragNode = findFolder(folders, dragId);
-  return dragNode !== null && subtreeIncludes(dragNode, targetId);
-}
 
 /**
  * Left sidebar: the search field (`.kv-search-hint`, a real `<input>` bound

@@ -3,7 +3,7 @@ import { useVault } from "../state/VaultContext";
 import { useClipboard } from "../state/ClipboardContext";
 import { useSettings } from "../state/SettingsContext";
 import { useT } from "../state/LangContext";
-import { monogram } from "../lib/monogram";
+import { findFolder } from "../lib/folders";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -27,7 +27,7 @@ import {
   toggleFavorite,
   updateEntry,
 } from "../ipc/commands";
-import type { AttachmentMeta, Entry, Field, FolderNode, FolderSuggestion, HistoryEntry, RelationView, TagSuggestion } from "../ipc/types";
+import type { AttachmentMeta, Entry, Field, FolderSuggestion, HistoryEntry, RelationView, TagSuggestion } from "../ipc/types";
 import { formatBytes, formatDateSec } from "../lib/format";
 import { VAULT_CHANGED } from "../lib/events";
 import { tagColor } from "../lib/tagColors";
@@ -41,6 +41,7 @@ import { TotpField } from "./TotpField";
 import { CopyToVaultDialog, copyTargets } from "./CopyToVaultDialog";
 import { useTabs } from "../state/TabsContext";
 import { IconSvg } from "./IconSvg";
+import { Monogram } from "./Monogram";
 import "./EntryDetail.css";
 
 const PREVIEWABLE_KINDS = new Set<PreviewKind>(["image", "text", "pdf"]);
@@ -362,33 +363,6 @@ function EntryFieldRow({
       ) : null}
     </FieldLayout>
   );
-}
-
-function Monogram({ title }: { title: string }) {
-  const m = monogram(title);
-  return (
-    <div
-      className="kv-monogram"
-      style={{
-        width: 56,
-        height: 56,
-        fontSize: 56 * 0.44,
-        background: m.bg,
-        borderRadius: "var(--radius-sm)",
-      }}
-    >
-      {m.letter}
-    </div>
-  );
-}
-
-function findFolder(nodes: FolderNode[], id: string): FolderNode | null {
-  for (const n of nodes) {
-    if (n.id === id) return n;
-    const found = findFolder(n.children, id);
-    if (found) return found;
-  }
-  return null;
 }
 
 const RELATION_TYPE_ORDER = ["related", "parent", "child", "duplicate", "see-also"] as const;
@@ -1244,7 +1218,7 @@ export function EntryDetail({
       <div className="kv-detail-scroll">
         <div className="kv-detail-inner" key={entry.id}>
           <header className="kv-entry-head">
-            <Monogram title={entry.title} />
+            <Monogram title={entry.title} size={56} />
             <div>
               <h1>{entry.title}</h1>
               <div className="kv-entry-meta">
