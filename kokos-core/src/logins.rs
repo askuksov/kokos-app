@@ -9,6 +9,7 @@
 
 use rusqlite::Connection;
 
+use crate::entries::sql_whitespace;
 use crate::error::Result;
 use crate::url_match;
 
@@ -43,16 +44,17 @@ pub struct LoginMatch {
 /// entries looking anonymous: the extension got `username: null` and filled
 /// the password only. The fallback mirrors the `has_totp` sub-select right
 /// below it, which has always accepted either the template or the field type.
-const SQL: &str = "SELECT e.id, e.title,
+/// A blank username (or email) counts as missing, for the same reason.
+const SQL: &str = concat!("SELECT e.id, e.title,
     COALESCE(
       (SELECT ef2.value FROM entry_fields ef2
          WHERE ef2.entry_id = e.id AND ef2.template_id = 'tpl_username'
-           AND ef2.is_protected = 0
+           AND ef2.is_protected = 0 AND TRIM(ef2.value, ", sql_whitespace!(), ") <> ''
          ORDER BY ef2.sort_order ASC, ef2.id ASC LIMIT 1),
       (SELECT ef2.value FROM entry_fields ef2
          WHERE ef2.entry_id = e.id
            AND (ef2.template_id = 'tpl_email' OR ef2.field_type = 'email')
-           AND ef2.is_protected = 0
+           AND ef2.is_protected = 0 AND TRIM(ef2.value, ", sql_whitespace!(), ") <> ''
          ORDER BY ef2.sort_order ASC, ef2.id ASC LIMIT 1)) AS username,
     EXISTS(SELECT 1 FROM entry_fields ef3
        WHERE ef3.entry_id = e.id
@@ -63,7 +65,7 @@ const SQL: &str = "SELECT e.id, e.title,
   WHERE e.is_deleted = 0 AND e.entry_type = 'login'
     AND ef.field_type = 'url' AND ef.is_protected = 0
     AND ef.value IS NOT NULL AND ef.value != ''
-  ORDER BY e.title COLLATE NOCASE ASC";
+  ORDER BY e.title COLLATE NOCASE ASC");
 
 /// A stored URL matches when it is on the same site as `url` and the match
 /// is not an https-to-http downgrade (`url_match::fill_allowed`).
@@ -290,6 +292,34 @@ mod tests {
                 1,
                 "[{label}] limit applied"
             );
+        }
+    }
+
+    #[test]
+    fn a_blank_username_falls_back_to_the_email() {
+        for (label, conn) in both_dbs() {
+            for (i, blank) in ["", "  ", "\t"].iter().enumerate() {
+                let id = format!("l-blank-{i}");
+                let site = format!("https://blank-{i}.example");
+                seed_entry(&conn, &id, "Blank", 0);
+                seed_field(&conn, &format!("{id}-url"), &id, "URL", &site, "url", Some("tpl_url"));
+                seed_field(&conn, &format!("{id}-u"), &id, "Username", blank, "text", Some("tpl_username"));
+                seed_field(&conn, &format!("{id}-e"), &id, "Email", " ann@example.com", "email", Some("tpl_email"));
+                let hits = for_url(&conn, &site, 50).unwrap();
+                assert_eq!(hits[0].username.as_deref(), Some(" ann@example.com"), "[{label}] {blank:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_idn_entry_matches_the_punycode_page_exactly() {
+        for (label, conn) in both_dbs() {
+            seed_entry(&conn, "l-idn", "Bücher", 0);
+            seed_field(&conn, "f-idn", "l-idn", "URL", "https://bücher.de/login", "url", Some("tpl_url"));
+            let hits = for_url(&conn, "https://xn--bcher-kva.de/", 50).unwrap();
+            assert_eq!(hits.len(), 1, "[{label}]");
+            assert!(hits[0].exact_host, "[{label}]");
+            assert!(for_url(&conn, "https://bucher.de/", 50).unwrap().is_empty(), "[{label}]");
         }
     }
 

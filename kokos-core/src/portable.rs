@@ -317,7 +317,7 @@ fn read_entry_tag_ids(conn: &Connection, entry_id: &str) -> Result<Vec<String>> 
 }
 fn read_history(conn: &Connection, entry_id: &str) -> Result<Vec<ExportHistory>> {
     let mut stmt = conn.prepare(
-        "SELECT field_name, value, changed_at FROM entry_field_history WHERE entry_id = ?1 ORDER BY changed_at")?;
+        "SELECT field_name, value, changed_at FROM entry_field_history WHERE entry_id = ?1 ORDER BY changed_at, rowid")?;
     let rows = stmt.query_map([entry_id], |r| {
         Ok(ExportHistory {
             field_name: r.get(0)?,
@@ -799,6 +799,23 @@ mod tests {
             [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(created, 777);
         assert_eq!(hist, 1);
+    }
+
+    #[test]
+    fn history_order_within_one_second_survives_export_and_import() {
+        let src = db::create_fresh().unwrap();
+        crate::testutil::seed_entry(&src, "h-e", "H", 0);
+        for i in 0..8 {
+            src.execute("INSERT INTO entry_field_history (id, entry_id, field_name, value, changed_at) VALUES (?1,'h-e','Password',?2,700)",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), format!("v{i}")]).unwrap();
+        }
+        let bundle = export(&src, None, "0.1.0", 1_000).unwrap();
+        let dst = db::create_fresh().unwrap();
+        import(&dst, &bundle, 9_999).unwrap();
+        let id: String = dst.query_row("SELECT id FROM entries", [], |r| r.get(0)).unwrap();
+        let values: Vec<_> = crate::entries::list_field_history(&dst, &id, "Password").unwrap()
+            .into_iter().map(|h| h.value.unwrap()).collect();
+        assert_eq!(values, ["v7", "v6", "v5", "v4", "v3", "v2", "v1", "v0"]);
     }
 
     #[test]

@@ -156,22 +156,32 @@ fn tags_for_entry(conn: &Connection, entry_id: &str) -> Result<Vec<TagRef>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The characters `str::trim` strips, for SQL `TRIM(value, ...)`: SQLite's own
+/// default is the space alone, and "blank" must mean the same in SQL and Rust.
+macro_rules! sql_whitespace {
+    () => {
+        "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+    };
+}
+pub(crate) use sql_whitespace;
+
 /// Column list shared by `list()` and `search::search()` — same columns,
 /// same order, so both build an identical `EntrySummary`. `e` is the entries
 /// alias the caller's FROM clause must bind. The `username` sub-selects skip
 /// protected fields (`ef.is_protected = 0`): the summary is shown and copied
 /// from the list, so a protected identity value must not surface there
-/// (`entries::get` masks it the same way).
-pub(crate) const SUMMARY_COLS: &str = "e.id, e.title, e.is_favorite, e.updated_at,
+/// (`entries::get` masks it the same way). They also skip blank values, so an
+/// empty username field does not hide the email behind it.
+pub(crate) const SUMMARY_COLS: &str = concat!("e.id, e.title, e.is_favorite, e.updated_at,
     COALESCE(
       (SELECT ef.value FROM entry_fields ef
          WHERE ef.entry_id = e.id AND ef.template_id = 'tpl_username'
-           AND ef.is_protected = 0
+           AND ef.is_protected = 0 AND TRIM(ef.value, ", sql_whitespace!(), ") <> ''
          ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1),
       (SELECT ef.value FROM entry_fields ef
          WHERE ef.entry_id = e.id
            AND (ef.template_id = 'tpl_email' OR ef.field_type = 'email')
-           AND ef.is_protected = 0
+           AND ef.is_protected = 0 AND TRIM(ef.value, ", sql_whitespace!(), ") <> ''
          ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1)) AS username,
     EXISTS(SELECT 1 FROM entry_fields ef
        WHERE ef.entry_id = e.id
@@ -183,7 +193,7 @@ pub(crate) const SUMMARY_COLS: &str = "e.id, e.title, e.is_favorite, e.updated_a
          AND ef.field_type <> 'otp'
          AND (ef.template_id IS NULL OR ef.template_id <> 'tpl_totp')
          AND (ef.field_type = 'secret' OR ef.is_protected = 1)
-       ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1) AS password_field_id";
+       ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1) AS password_field_id");
 
 pub(crate) fn map_summary(r: &rusqlite::Row) -> rusqlite::Result<EntrySummary> {
     Ok(EntrySummary {
@@ -484,7 +494,7 @@ fn reconcile_fields(conn: &Connection, entry_id: &str, inputs: Vec<FieldInput>, 
                             AND id NOT IN (
                               SELECT id FROM entry_field_history
                                WHERE entry_id = ?1 AND field_name = ?2
-                               ORDER BY changed_at DESC, id DESC LIMIT 10)",
+                               ORDER BY changed_at DESC, rowid DESC LIMIT 10)",
                         rusqlite::params![entry_id, f.name],
                     )?;
                 }
@@ -535,11 +545,12 @@ pub struct HistoryEntry {
     pub changed_at: i64,
 }
 
-/// Newest first. Keyed by field_name (see capture-site note on fragility).
+/// Newest first; changes within one second keep their insertion order (ids are
+/// random). Keyed by field_name (see capture-site note on fragility).
 pub fn list_field_history(conn: &Connection, entry_id: &str, field_name: &str) -> Result<Vec<HistoryEntry>> {
     let mut stmt = conn.prepare(
         "SELECT id, value, changed_at FROM entry_field_history
-          WHERE entry_id = ?1 AND field_name = ?2 ORDER BY changed_at DESC, id DESC",
+          WHERE entry_id = ?1 AND field_name = ?2 ORDER BY changed_at DESC, rowid DESC",
     )?;
     let rows = stmt.query_map(rusqlite::params![entry_id, field_name], |r| {
         Ok(HistoryEntry { id: r.get(0)?, value: r.get(1)?, changed_at: r.get(2)? })
@@ -767,6 +778,38 @@ mod tests {
             assert_eq!(bare.username, None, "[{label}] neither a username nor an email field means username must be None");
             assert!(!bare.has_totp, "[{label}] no totp field means has_totp must be false");
             assert!(!bare.has_attachments, "[{label}] no attachments row means has_attachments must be false");
+        }
+    }
+
+    #[test]
+    fn sql_whitespace_is_what_str_trim_strips() {
+        let conn = crate::db::create_fresh().unwrap();
+        let all: String = (0u32..=0x10FFFF).filter_map(char::from_u32).filter(|c| c.is_whitespace()).collect();
+        let sql = concat!("SELECT TRIM(?1, ", sql_whitespace!(), ")");
+        let left: String = conn.query_row(sql, [&all], |r| r.get(0)).unwrap();
+        assert_eq!(left, "");
+        let kept: String = conn.query_row(sql, ["\u{200b}x"], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "\u{200b}x", "a zero-width space is not whitespace to str::trim either");
+    }
+
+    #[test]
+    fn blank_username_falls_back_to_email_untrimmed() {
+        for (label, conn) in both_dbs() {
+            for (i, blank) in ["", "   ", "\t\n", "\u{a0}"].iter().enumerate() {
+                let id = format!("bl-{i}");
+                seed_entry(&conn, &id, "Blank", 0);
+                seed_field(&conn, &format!("{id}-u"), &id, Some("tpl_username"), "Username", blank, "text");
+                seed_field(&conn, &format!("{id}-e"), &id, Some("tpl_email"), "Email", " a@b.c ", "email");
+            }
+            seed_entry(&conn, "bl-none", "Blank both", 0);
+            seed_field(&conn, "bl-none-u", "bl-none", Some("tpl_username"), "Username", " ", "text");
+            seed_field(&conn, "bl-none-e", "bl-none", Some("tpl_email"), "Email", "", "email");
+            let listed = list(&conn, View::All).unwrap();
+            let name = |id: &str| listed.iter().find(|e| e.id == id).unwrap().username.clone();
+            for i in 0..4 {
+                assert_eq!(name(&format!("bl-{i}")).as_deref(), Some(" a@b.c "), "[{label}] blank {i}");
+            }
+            assert_eq!(name("bl-none"), None, "[{label}] two blanks are no username");
         }
     }
 
@@ -1339,6 +1382,26 @@ mod tests {
             assert_eq!(hist[0].value.as_deref(), Some("v11"), "[{label}] newest recorded old-value first (v11 was replaced by v12)");
             clear_field_history(&conn, &e.id, "Password").unwrap();
             assert!(list_field_history(&conn, &e.id, "Password").unwrap().is_empty(), "[{label}] cleared");
+        }
+    }
+    #[test]
+    fn history_in_one_second_keeps_insertion_order() {
+        for (label, conn) in both_dbs() {
+            let e = create(&conn, NewEntry { title: "H".into(), folder_id: None, notes: None, entry_type: "login".into(), fields: vec![
+                NewField { template_id: Some("tpl_password".into()), name: "Password".into(),
+                           value: Some("v0".into()), is_protected: true, field_type: "secret".into() },
+            ]}, 0).unwrap();
+            let pid = get(&conn, &e.id).unwrap().unwrap().fields[0].id.clone();
+
+            for i in 1..=12 {
+                set_fields(&conn, &e.id, vec![FieldInput { id: Some(pid.clone()), template_id: Some("tpl_password".into()),
+                    name: "Password".into(), is_protected: true, field_type: "secret".into(),
+                    value: FieldValue::Set(format!("v{i}")) }], 500).unwrap();
+            }
+            let values: Vec<_> = list_field_history(&conn, &e.id, "Password").unwrap()
+                .into_iter().map(|h| h.value.unwrap()).collect();
+            let want: Vec<_> = (2..=11).rev().map(|i| format!("v{i}")).collect();
+            assert_eq!(values, want, "[{label}] newest first, the two oldest pruned");
         }
     }
     #[test]
