@@ -41,6 +41,9 @@ interface TextImportCtx {
    *  every later call while `src` is the current import (a remounted review
    *  joins the run instead of starting a second one). */
   analyze: (src: ImportSource) => Promise<ImportProposal>;
+  /** Whether `runId` is this import's analysis: progress events reach every
+   *  vault tab. */
+  isOwnRun: (runId: string) => boolean;
   /** Remember the review's current state so a remount resumes it. */
   keepReview: (snap: ImportSnapshot) => void;
   /** The review state last passed to `keepReview` for the current import. */
@@ -106,7 +109,9 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
     if (runRef.current?.source === src) return runRef.current.promise;
     const runId = newRunId();
     const promise =
-      src.kind === "folder" ? aiTextImportAnalyzeFolder(src.dir, runId) : aiTextImportAnalyze([src.path], runId);
+      src.kind === "folder"
+        ? aiTextImportAnalyzeFolder(src.dir, runId, vaultId)
+        : aiTextImportAnalyze([src.path], runId, vaultId);
     runRef.current = { source: src, promise, runId };
     // Each caller handles the rejection on its own; here only a transient
     // failure un-caches the run, so a retry or remount analyzes again.
@@ -114,7 +119,8 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
       if (isTransientAnalyzeError(e) && runRef.current?.promise === promise) runRef.current = null;
     });
     return promise;
-  }, []);
+  }, [vaultId]);
+  const isOwnRun = useCallback((runId: string) => runRef.current?.runId === runId, []);
   const keepReview = useCallback((snap: ImportSnapshot) => {
     keptRef.current = snap;
   }, []);
@@ -236,6 +242,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
       finish,
       dismissToast,
       analyze,
+      isOwnRun,
       keepReview,
       keptReview,
       commit,
@@ -254,6 +261,7 @@ export function TextImportProvider({ children }: { children: ReactNode }) {
       finish,
       dismissToast,
       analyze,
+      isOwnRun,
       keepReview,
       keptReview,
       commit,

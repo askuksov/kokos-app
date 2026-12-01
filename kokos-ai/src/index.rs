@@ -73,6 +73,23 @@ pub fn run_backfill(
     Ok(done)
 }
 
+/// Fold a finished backfill into the store as it is on disk NOW. The backfill
+/// ran on a snapshot without holding the vault, so entries may have been edited
+/// or deleted meanwhile: only records still matching the live set are taken,
+/// and records of entries no longer live are dropped.
+pub fn merge_backfill(current: &mut VectorStore, built: VectorStore, wanted: &[EntryMeta]) {
+    let live: HashSet<&str> = wanted.iter().map(|m| m.entry_id.as_str()).collect();
+    current.records.retain(|id, _| live.contains(id.as_str()));
+    let mut built = built.records;
+    for m in wanted {
+        if let Some(rec) = built.remove(&m.entry_id) {
+            if rec.content_hash == m.content_hash {
+                current.records.insert(m.entry_id.clone(), rec);
+            }
+        }
+    }
+}
+
 /// Re-embed exactly one entry (create/edit path). No-op if the stored hash
 /// already matches — an idempotent create-then-immediate-save can't thrash.
 pub fn upsert_one(store: &mut VectorStore, m: &EntryMeta, embedder: &dyn Embedder) -> Result<(), AiError> {
@@ -140,6 +157,25 @@ mod tests {
         }).unwrap();
         assert_eq!(done, 1, "one embedded, then cancelled");
         assert_eq!(store.records.len(), 1);
+    }
+
+    #[test]
+    fn merge_backfill_keeps_edits_made_while_it_ran() {
+        let rec = |h: &str, x: f32| VectorRecord { content_hash: h.into(), vec: vec![x; 4] };
+        let mut built = VectorStore::empty("mid", 4);
+        built.records.insert("same".into(), rec("h1", 1.0));
+        built.records.insert("edited".into(), rec("OLD", 1.0));
+        built.records.insert("deleted".into(), rec("h3", 1.0));
+
+        let mut current = VectorStore::empty("mid", 4);
+        current.records.insert("edited".into(), rec("NEW", 2.0));
+        current.records.insert("deleted".into(), rec("h3", 2.0));
+
+        merge_backfill(&mut current, built, &[meta("same", "h1"), meta("edited", "NEW"), meta("added", "h4")]);
+        assert_eq!(current.records["same"], rec("h1", 1.0));
+        assert_eq!(current.records["edited"], rec("NEW", 2.0), "the newer vector wins");
+        assert!(!current.records.contains_key("deleted"));
+        assert!(!current.records.contains_key("added"), "nothing built for it yet");
     }
 
     #[test]

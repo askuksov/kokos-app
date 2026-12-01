@@ -257,18 +257,16 @@ pub fn run() {
                 let model_present = app
                     .path()
                     .app_local_data_dir()
-                    .map(|d| ai::model_dir(&d, &model_id).join("model.onnx").exists())
+                    .map(|d| ai::model_files_present(&d, &model_id))
                     .unwrap_or(false);
                 if ai::should_prime_engine(ai_enabled, model_present) {
                     let handle = app.handle().clone();
                     std::thread::spawn(move || match ai::load_engine(&handle, &model_id) {
                         Ok(engine) => {
                             let st = handle.state::<state::AppState>();
-                            let still_on = st.settings.lock().map(|s| s.ai_enabled).unwrap_or(false);
-                            if still_on {
-                                if let Ok(mut cache) = st.ai_embedder.lock() {
-                                    *cache = Some(engine);
-                                }
+                            if ai::cache_if_enabled(&st.settings, &st.ai_embedder, engine) {
+                                // Vaults unlocked while the engine was loading.
+                                ai::spawn_index_repair(&handle, None);
                             }
                         }
                         Err(e) => eprintln!("[ai] startup engine load skipped: {e}"),
@@ -292,16 +290,13 @@ pub fn run() {
                     std::thread::spawn(move || match text_import::load_gen_engine(&handle, text_import::GEN_MODEL_ID) {
                         Ok(engine) => {
                             let st = handle.state::<state::AppState>();
-                            let still_on = st.settings.lock().map(|s| s.ai_enabled).unwrap_or(false)
-                                && handle
-                                    .path()
-                                    .app_local_data_dir()
-                                    .map(|d| text_import::gen_model_present(&d, text_import::GEN_MODEL_ID))
-                                    .unwrap_or(false);
-                            if still_on {
-                                if let Ok(mut cache) = st.gen_engine.lock() {
-                                    *cache = Some(std::sync::Arc::new(engine));
-                                }
+                            let present = handle
+                                .path()
+                                .app_local_data_dir()
+                                .map(|d| text_import::gen_model_present(&d, text_import::GEN_MODEL_ID))
+                                .unwrap_or(false);
+                            if present {
+                                ai::cache_if_enabled(&st.settings, &st.gen_engine, std::sync::Arc::new(engine));
                             }
                         }
                         Err(e) => eprintln!("[gen] startup engine load skipped: {e}"),

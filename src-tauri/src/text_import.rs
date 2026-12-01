@@ -252,6 +252,25 @@ pub fn load_gen_engine(handle: &AppHandle, model_id: &str) -> Result<GenExtracto
     GenExtractor::load(def, &mdir.join(GGUF_FILE), &mdir.join(TOKENIZER_FILE)).map_err(|e| e.to_string())
 }
 
+/// Load the gen engine off the async runtime and cache it, if AI is on, the
+/// model is on disk and none is cached yet. AI switched off while it loads:
+/// the loaded engine is dropped.
+pub async fn prime_gen_engine(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    let ai_enabled = state.settings.lock().map_err(|e| e.to_string())?.ai_enabled;
+    let cached = state.gen_engine.lock().map_err(|e| e.to_string())?.is_some();
+    if cached || !should_prime_gen_engine(ai_enabled, gen_model_present(&dir, GEN_MODEL_ID)) {
+        return Ok(());
+    }
+    let app2 = app.clone();
+    let engine = tauri::async_runtime::spawn_blocking(move || load_gen_engine(&app2, GEN_MODEL_ID))
+        .await
+        .map_err(|e| e.to_string())??;
+    crate::ai::cache_if_enabled(&state.settings, &state.gen_engine, Arc::new(engine));
+    Ok(())
+}
+
 /// Shared, mutable snapshot of an in-flight gen-model download. Lives in
 /// `AppState` behind an `Arc<Mutex<…>>` so the download task's progress callback
 /// (running on a `spawn_blocking` thread) and the `ai_gen_model_download_status`
@@ -323,8 +342,10 @@ fn finish_gen_download(
     );
 }
 
-/// Opt-in, audited, fail-closed download of the gen model (gguf + tokenizer),
-/// then load it into the cache. Requires the `ai_enabled` umbrella. Guarded
+/// Opt-in, audited, fail-closed download of the gen model (gguf + tokenizer).
+/// Allowed while AI is off (fetching and enabling are separate decisions); the
+/// model is loaded into the cache only if AI is on once it is there, otherwise
+/// `ai_enable` loads it. Guarded
 /// against a concurrent 2nd call (`gen_download_in_progress`); progress is
 /// mirrored into shared `AppState.gen_download` for rehydration, and a terminal
 /// `ai_gen_model_done` event is emitted on every exit path.
@@ -407,13 +428,8 @@ pub async fn ai_gen_model_download(app: AppHandle, state: State<'_, AppState>) -
 
     crate::ai::audit_active_vault(&state, vec![("ai_gen_model_downloaded", Some(GEN_MODEL_ID.to_string()))]).await;
 
-    match load_gen_engine(&app, GEN_MODEL_ID) {
-        Ok(engine) => {
-            if let Ok(mut c) = state.gen_engine.lock() {
-                *c = Some(Arc::new(engine));
-            }
-        }
-        Err(e) => eprintln!("[gen] load after download failed: {e}"),
+    if let Err(e) = prime_gen_engine(&app).await {
+        eprintln!("[gen] load after download failed: {e}");
     }
 
     finish_gen_download(&app, &state.gen_download, true, None);
@@ -626,6 +642,10 @@ impl AnalyzeGuard {
         Some(Self { slot: slot.clone(), id: run_id.to_string(), cancel })
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
     fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
@@ -663,12 +683,13 @@ const IMPORT_CANCELLED: &str = "import_cancelled";
 /// ALREADY-VALIDATED path, size-caps, analyzes, zeroizes the plaintext, merges.
 /// Callers guarantee every path is safe (allowlisted, or walked under a
 /// canonical root) — there is deliberately no `is_allowed` here. Returns the
-/// merged proposal + count of files that produced entries. Emits progress and
-/// polls `cancel` between files.
+/// merged proposal + count of files that produced entries. Emits progress
+/// tagged with the run id (every vault tab hears the event) and polls the
+/// run's cancel flag between files.
 fn analyze_paths(
     app: &AppHandle,
     engine: &GenExtractor,
-    cancel: &std::sync::atomic::AtomicBool,
+    run: &AnalyzeGuard,
     files: Vec<PathBuf>,
     files_total: u32,
 ) -> (ImportProposal, u32, usize) {
@@ -685,7 +706,7 @@ fn analyze_paths(
     let bytes_total: u64 = sizes.iter().sum();
     let mut bytes_done = 0u64;
     for (i, path) in files.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
+        if run.cancelled() {
             break;
         }
         // Base name only; the event stays in-process (webview), never logged.
@@ -697,6 +718,7 @@ fn analyze_paths(
             let _ = app.emit(
                 "ai_text_import_progress",
                 serde_json::json!({
+                    "run_id": run.id,
                     "file_index": i, "files_total": files_total, "stage": stage,
                     "file_name": file_name, "file_bytes": file_bytes,
                     "bytes_done": bytes_done, "bytes_total": bytes_total,
@@ -721,7 +743,7 @@ fn analyze_paths(
             // holding the model (and the analysis guard) until the file ends.
             let mut on_chunk = |d, t| {
                 emit("analyze", d, t);
-                !cancel.load(Ordering::SeqCst)
+                !run.cancelled()
             };
             let res = analyze_text_with_progress(&text, engine, CHUNK_BUDGET_BYTES, &mut on_chunk).ok().map(|mut p| {
                 // Bound per file AND across the whole proposal before stamping
@@ -739,12 +761,19 @@ fn analyze_paths(
                 parts.push(p);
                 files_ok += 1;
             }
-            None if cancel.load(Ordering::SeqCst) => break,
+            None if run.cancelled() => break,
             None => emit("skipped", 0, 0),
         }
         bytes_done += file_bytes;
     }
     (merge_proposals(parts), files_ok, entries_dropped)
+}
+
+/// The vault an analysis belongs to, fixed when it starts: it runs for minutes,
+/// and the vault active when it ends may be another one.
+fn audit_target(state: &AppState, vault_id: Option<&str>) -> Result<Option<String>, String> {
+    let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    Ok(reg.resolve(vault_id).map(str::to_string))
 }
 
 /// Analyze allowlisted text files into ONE `ImportProposal`. Does NOT touch the
@@ -758,7 +787,9 @@ pub async fn ai_text_import_analyze(
     state: State<'_, AppState>,
     paths: Vec<String>,
     run_id: String,
+    vault_id: Option<String>,
 ) -> Result<ImportProposal, String> {
+    let audit_into = audit_target(&state, vault_id.as_deref())?;
     let ai_enabled = state.settings.lock().map_err(|e| e.to_string())?.ai_enabled;
     if !ai_enabled {
         return Err("ai_not_enabled".into());
@@ -774,23 +805,25 @@ pub async fn ai_text_import_analyze(
 
     let guard = AnalyzeGuard::claim(&state.gen_import_run, &run_id).ok_or("import_in_progress")?;
     let cancel = guard.cancel_flag();
-    let cancel_in = cancel.clone();
     let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let files_total = files.len() as u32;
     let app2 = app.clone();
 
     let (proposal, files_ok, entries_dropped) = tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        analyze_paths(&app2, engine.as_ref(), &cancel_in, files, files_total)
+        let guard = guard;
+        analyze_paths(&app2, engine.as_ref(), &guard, files, files_total)
     })
     .await
     .map_err(|e| e.to_string())?;
 
-    crate::ai::audit_active_vault(
-        &state,
-        vec![("ai_text_import_analyzed", Some(format!("files:{}/{} entries:{} unparsed:{} entries_dropped:{}", files_ok, files_total, proposal.entries.len(), proposal.unparsed.len(), entries_dropped)))],
-    )
-    .await;
+    if let Some(id) = audit_into {
+        crate::ai::audit_vault(
+            &state,
+            &id,
+            vec![("ai_text_import_analyzed", Some(format!("files:{}/{} entries:{} unparsed:{} entries_dropped:{}", files_ok, files_total, proposal.entries.len(), proposal.unparsed.len(), entries_dropped)))],
+        )
+        .await;
+    }
 
     if cancel.load(Ordering::SeqCst) {
         return Err(IMPORT_CANCELLED.into());
@@ -809,7 +842,9 @@ pub async fn ai_text_import_analyze_folder(
     state: State<'_, AppState>,
     dir: String,
     run_id: String,
+    vault_id: Option<String>,
 ) -> Result<ImportProposal, String> {
+    let audit_into = audit_target(&state, vault_id.as_deref())?;
     let ai_enabled = state.settings.lock().map_err(|e| e.to_string())?.ai_enabled;
     if !ai_enabled {
         return Err("ai_not_enabled".into());
@@ -823,7 +858,6 @@ pub async fn ai_text_import_analyze_folder(
 
     let guard = AnalyzeGuard::claim(&state.gen_import_run, &run_id).ok_or("import_in_progress")?;
     let cancel = guard.cancel_flag();
-    let cancel_in = cancel.clone();
 
     let dir_for_walk = dir.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -839,17 +873,20 @@ pub async fn ai_text_import_analyze_folder(
     let app2 = app.clone();
 
     let (proposal, files_ok, entries_dropped) = tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        analyze_paths(&app2, engine.as_ref(), &cancel_in, files, files_total)
+        let guard = guard;
+        analyze_paths(&app2, engine.as_ref(), &guard, files, files_total)
     })
     .await
     .map_err(|e| e.to_string())?;
 
-    crate::ai::audit_active_vault(
-        &state,
-        vec![("ai_text_import_analyzed", Some(format!("folder files:{}/{} dropped:{} truncated:{} entries:{} unparsed:{} entries_dropped:{}", files_ok, files_total, dropped_total, truncated, proposal.entries.len(), proposal.unparsed.len(), entries_dropped)))],
-    )
-    .await;
+    if let Some(id) = audit_into {
+        crate::ai::audit_vault(
+            &state,
+            &id,
+            vec![("ai_text_import_analyzed", Some(format!("folder files:{}/{} dropped:{} truncated:{} entries:{} unparsed:{} entries_dropped:{}", files_ok, files_total, dropped_total, truncated, proposal.entries.len(), proposal.unparsed.len(), entries_dropped)))],
+        )
+        .await;
+    }
 
     if cancel.load(Ordering::SeqCst) {
         return Err(IMPORT_CANCELLED.into());
@@ -1021,6 +1058,20 @@ mod tests {
         assert!(!run.cancel_flag().load(Ordering::SeqCst));
         assert!(cancel_run(&slot, "run-a"));
         assert!(run.cancel_flag().load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_audited_vault_is_the_one_the_analysis_started_in() {
+        let state = AppState::new();
+        {
+            let mut reg = state.sessions.lock().unwrap();
+            reg.insert("/a".into(), kokos_core::session::Session::new());
+            reg.insert("/b".into(), kokos_core::session::Session::new());
+        }
+        let target = audit_target(&state, Some("/a")).unwrap();
+        assert_eq!(target.as_deref(), Some("/a"), "not the active vault");
+        assert_eq!(audit_target(&state, Some("/gone")).unwrap(), None, "an unknown vault never falls back to another");
+        assert_eq!(audit_target(&state, None).unwrap().as_deref(), Some("/b"));
     }
 
     #[test]
