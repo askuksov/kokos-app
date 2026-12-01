@@ -39,7 +39,7 @@ the project).
 | Argon2id-derived key | In memory only, while a vault is open (`OpenVault.key`, `kokos-core/src/vault.rs`) | `Zeroizing<[u8; 32]>` — wiped on drop/lock/close (`kokos-core/src/session.rs`); redacted in `Debug` (`OpenVault`'s hand-written `impl Debug`) |
 | Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext; re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`) |
 | Optional key file | User-supplied file on disk; only its SHA-256 digest is mixed into the KDF input (`kokos-core/src/keyfile.rs`) | The file's raw bytes are read into a `Zeroizing<Vec<u8>>` and never stored by Kokos |
-| TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | The raw secret never crosses the Rust↔JS IPC boundary — only the current 6/8-digit code and remaining-seconds leave `kokos-core` |
+| TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | Display uses `totp_code`, which returns only the current 6/8-digit code, the remaining seconds and the period. The seed itself crosses the Rust↔JS IPC boundary when the user enters or saves it, and on an explicit "Reveal to edit" through `reveal_field` (protected fields of an unlocked vault only; see "Frontend XSS surface" under "Accepted / deferred risks") |
 | Keychain-stored master password (macOS fast unlock) | macOS Keychain, service `Kokos` (`src-tauri/src/keyring_store.rs`) | OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7) |
 | Touch-ID-gated secret | A separate macOS Keychain item, service `Kokos-Biometric` (`src-tauri/src/biometric_macos.rs`) | `SecAccessControl` with `BIOMETRY_CURRENT_SET`, protection class `AccessibleWhenPasscodeSetThisDeviceOnly` (device-bound, no iCloud sync) |
 
@@ -465,6 +465,7 @@ it inherits the ACL of the user profile directory) checks.
 | Phishing via loose domain match | NMH | Medium / medium | Strict eTLD+1 equality (public suffix list), not a "last two labels" heuristic; backslash-authority spoof blocked; no https-to-http downgrade | Mitigated |
 | Malicious extension origin spoof | NMH | Medium / high | Origin comes from the browser's launch args, not the extension's messages; canonicalized whitelist compare closes the trailing-path impersonation gap | Mitigated |
 | Malicious import file crash/DoS | Untrusted-input parsers | Medium / low (crash, not compromise) | `catch_unwind` around the KeePass parser; bounds-checked header reader; guarded TOTP math (no div-by-zero/overflow panics) | Mitigated |
+| Compromised WebView reading secrets of an unlocked vault | N/A (IPC surface) | Low / high | `reveal_field` returns one protected field per call; non-protected fields are refused | Accepted residual: no second authentication on `reveal_field` or on JSON export (see "Frontend XSS surface" under "Accepted / deferred risks") |
 | Cross-vault leak (multivault) | Multivault isolation | Low / medium | Per-id `SessionRegistry` keyed by canonical path; fail-closed `resolve()` on unknown id | Mitigated (partially verified — see boundary 6 residual note) |
 | Tampered or substituted AI model download | Local AI | Low / medium | Opt-in download from commit-pinned URLs; SHA-256 verified before the file is accepted, fail-closed with no temp left behind; 3 GiB size ceiling | Mitigated |
 | Vault secrets reaching the embedding index | Local AI | Low / high | Whitelist-only `embedding_input` (title, domain, folder, tags, entry type), pinned by a boundary test; vector sidecar AEAD-encrypted under a vault-key subkey, never synced | Mitigated |
@@ -502,8 +503,12 @@ it inherits the ACL of the user profile directory) checks.
   socket permission* against the original same-user threat. A same-user
   attacker has the same FS access as the host, so it reads the `0600`
   `nmh.token` file exactly as the host does — and, more to the point, a process
-  already running as this user can read the vault, the OS keychain entry, or
-  the app's own memory directly. No application-level mechanism defends against
+  already running as this user can read the encrypted vault file and may read
+  the app's own memory. What it gets from the OS credential store depends on
+  the platform: on macOS the `Kokos` keychain item is ACL-pinned to the app's
+  code signature and `Kokos-Biometric` needs Touch ID (see boundary 7), while
+  Windows Credential Manager and the Linux Secret Service have no such per-app
+  binding. No application-level mechanism defends against
   same-user code execution; only OS-level process isolation would. The token
   binds a connection to the current listener generation and raises the bar a
   step; the uid gate closes the narrow root-bypass case. Plain
@@ -563,7 +568,13 @@ it inherits the ACL of the user profile directory) checks.
   closing quits as before.
 - **Frontend XSS surface:** limited — no remote content is loaded; CSP is
   `default-src 'self'; script-src 'self'; ...; img-src 'self' data:; ...;
-  object-src 'none'; form-action 'none'` (`src-tauri/tauri.conf.json`).
+  object-src 'none'; form-action 'none'` (`src-tauri/tauri.conf.json`). Code
+  that still got to run inside the WebView could read the protected fields of
+  an unlocked vault one by one through `reveal_field`, which has no second
+  authentication. JSON export has none either, but writes only to a path the
+  user picked in a native dialog. Accepted residual: the editor needs the
+  value on demand, and a prompt per reveal would not stop code that can draw
+  the prompt itself.
 
 ## Audit history
 
@@ -583,7 +594,10 @@ Five findings:
   key derivation (see the risk table above).
 - The vault header is not AEAD-authenticated. **Accepted** — this matches the
   reference implementation and is not exploitable for disclosure or for
-  authentication bypass; only the cosmetic hint field is silently rewritable.
+  authentication bypass; the hint field is silently rewritable. The flags, KDF
+  parameters, salt and nonce are also read before the AEAD tag is checked, so tampering with them can make a
+  valid vault fail to open or ask for a key file: an availability problem, not
+  a disclosure.
 - The Unix-domain socket had no peer authentication. **Mitigated** with two
   defence-in-depth checks: a `getpeereid(2)` same-uid gate, and a rotating
   shared-secret token echoed in the handshake. Both are redundant with the
