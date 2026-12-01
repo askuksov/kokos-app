@@ -6,6 +6,7 @@ import { aiStatus, createFolder, deleteFolder, moveFolder, renameFolder, reorder
 import type { FolderNode } from "../ipc/types";
 import { errorMessage } from "../lib/errors";
 import OrganizeUnfiledModal from "./OrganizeUnfiledModal";
+import { IconSvg } from "./IconSvg";
 import "./ManageFolders.css";
 
 type ManageIcon = "folder" | "folderPlus" | "grip" | "trash" | "chevronLeft";
@@ -50,20 +51,9 @@ function Icon({
   style?: React.CSSProperties;
 }) {
   return (
-    <svg
-      style={style}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} style={style}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

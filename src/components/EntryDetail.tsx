@@ -40,6 +40,7 @@ import { RelationPicker } from "./RelationPicker";
 import { TotpField } from "./TotpField";
 import { CopyToVaultDialog, copyTargets } from "./CopyToVaultDialog";
 import { useTabs } from "../state/TabsContext";
+import { IconSvg } from "./IconSvg";
 import "./EntryDetail.css";
 
 const PREVIEWABLE_KINDS = new Set<PreviewKind>(["image", "text", "pdf"]);
@@ -167,20 +168,9 @@ function Icon({
   filled?: boolean;
 }) {
   return (
-    <svg
-      className={className}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill={filled ? "currentColor" : "none"}
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} className={className} filled={filled}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

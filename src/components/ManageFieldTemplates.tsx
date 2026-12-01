@@ -4,6 +4,7 @@ import { useT } from "../state/LangContext";
 import { errorMessage } from "../lib/errors";
 import { createTemplate, deleteTemplate, updateTemplate } from "../ipc/commands";
 import type { FieldTemplate } from "../ipc/types";
+import { IconSvg } from "./IconSvg";
 import "./ManageFieldTemplates.css";
 
 type ManageIcon = "plus" | "trash" | "chevronLeft";
@@ -33,20 +34,9 @@ function Icon({
   style?: React.CSSProperties;
 }) {
   return (
-    <svg
-      style={style}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} style={style}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 
