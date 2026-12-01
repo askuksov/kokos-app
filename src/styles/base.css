@@ -191,8 +191,10 @@ body {
 .kv-btn.is-block {
   width: 100%;
 }
+/* The transparent outlines here and in the component styles only show in
+   forced-colors (high contrast) mode, which drops the box-shadow rings. */
 .kv-btn:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 .kv-btn:disabled {
@@ -219,7 +221,7 @@ body {
   border-color: var(--line-strong);
 }
 .kv-input:focus {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-glow);
   background: var(--bg-raise);
@@ -243,6 +245,18 @@ body {
 }
 .kv-float:focus-within label {
   color: var(--accent);
+}
+
+.kv-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .kv-error {

@@ -37,6 +37,10 @@
   border-bottom: 1px solid var(--line);
   color: var(--text-3);
 }
+.kv-palette-input:focus-within {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+}
 .kv-palette-input input {
   flex: 1;
   border: none;

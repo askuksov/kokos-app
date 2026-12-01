@@ -58,7 +58,10 @@
 .kv-typeselect-option:hover,
 .kv-typeselect-option:focus-visible {
   background: var(--bg-hover);
-  outline: none;
+}
+.kv-typeselect-option:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
 }
 .kv-typeselect-option.is-active {
   color: var(--accent);
