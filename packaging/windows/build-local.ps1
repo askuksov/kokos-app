@@ -7,7 +7,8 @@
 #
 # Steps:
 #   1. npm install (frontend dependencies)
-#   2. fetch-onnxruntime.ps1 (the staged DLL the bundle ships; skipped when present)
+#   2. fetch-onnxruntime.ps1 (the staged DLL the bundle ships; an existing one is
+#      only kept when it matches the pinned digest)
 #   3. cargo build --release -p kokos-nmh -p kokos-mcp, then stage the sidecars as
 #      src-tauri/binaries/kokos-{nmh,mcp}-<triple>.exe (required by `externalBin`,
 #      which the app's build script checks, so they must exist before `kokos`
@@ -25,12 +26,7 @@ Set-Location $repoRoot
 npm.cmd install
 if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
 
-$dll = Join-Path $repoRoot 'src-tauri/binaries/onnxruntime.dll'
-if (-not (Test-Path $dll)) {
-  & (Join-Path $PSScriptRoot 'fetch-onnxruntime.ps1')
-} else {
-  Write-Host "onnxruntime.dll already staged, skipping fetch."
-}
+& (Join-Path $PSScriptRoot 'fetch-onnxruntime.ps1')
 
 cargo build --release -p kokos-nmh -p kokos-mcp
 if ($LASTEXITCODE -ne 0) { throw "cargo build of the sidecars failed" }

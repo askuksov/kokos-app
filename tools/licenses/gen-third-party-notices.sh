@@ -60,6 +60,11 @@ cargo about generate \
 # licence text at all. Excluded here and reproduced explicitly below, from the
 # package's own files, so the notice for it is real instead of a README dump.
 #
+# @napi-rs/canvas and its per-platform binary package: optional Node-only
+# dependency of pdfjs-dist, never bundled into the WebView. The binary package
+# has no licence file (README fallback again) and its name differs per host,
+# so the list is read from node_modules to keep the output host-independent.
+#
 # The whole scan is wrapped in a fenced code block (four backticks: tauri's
 # own README -- the exact thing being excluded, but other packages can hit the
 # same README-fallback and stay in this scan -- may itself contain a
@@ -68,10 +73,16 @@ cargo about generate \
 # this is raw upstream text, READMEs included whenever a package has no
 # licence file the scanner recognises, and a stray Markdown heading or an
 # <img> tag in one would otherwise restructure this document.
+excluded='@tauri-apps/api'
+for d in node_modules/@napi-rs/canvas*/; do
+  [ -d "$d" ] || continue
+  excluded="$excluded;${d#node_modules/}"
+  excluded="${excluded%/}"
+done
 npx --yes license-checker-rseidelsohn \
   --production \
   --excludePrivatePackages \
-  --excludePackages '@tauri-apps/api' \
+  --excludePackages "$excluded" \
   --plainVertical \
   --relativeLicensePath >> "$tmp"
 
