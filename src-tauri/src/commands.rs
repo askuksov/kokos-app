@@ -4876,8 +4876,8 @@ pub fn set_settings(
         ("firefox", &old_firefox, &new_firefox),
     ] {
         let removed = crate::nmh::whitelist_removed_origins(old_ids, new_ids, browser);
-        if crate::nmh::cascade_forget_origins(&app, &removed) > 0 {
-            crate::nmh::handlers::audit_event(&app, "extension_grant_revoked", Some(browser));
+        for vid in crate::nmh::cascade_forget_origins(&app, &removed) {
+            crate::nmh::handlers::audit_event_in(&app, &vid, "extension_grant_revoked", Some(browser));
         }
     }
     Ok(())
@@ -5342,8 +5342,8 @@ pub fn nmh_install(
     crate::nmh::invalidate_confirms(&app);
 
     let removed = crate::nmh::whitelist_removed_origins(&old_ids, &new_ids, browser.as_str());
-    if crate::nmh::cascade_forget_origins(&app, &removed) > 0 {
-        crate::nmh::handlers::audit_event(&app, "extension_grant_revoked", Some(browser.as_str()));
+    for vid in crate::nmh::cascade_forget_origins(&app, &removed) {
+        crate::nmh::handlers::audit_event_in(&app, &vid, "extension_grant_revoked", Some(browser.as_str()));
     }
 
     let running = *state.nmh.core.running.lock().map_err(|_| "internal".to_string())?;
@@ -5400,8 +5400,8 @@ pub fn nmh_uninstall(
     crate::nmh::invalidate_confirms(&app);
 
     let removed = crate::nmh::whitelist_removed_origins(&old_ids, &[], browser.as_str());
-    if crate::nmh::cascade_forget_origins(&app, &removed) > 0 {
-        crate::nmh::handlers::audit_event(&app, "extension_grant_revoked", Some(browser.as_str()));
+    for vid in crate::nmh::cascade_forget_origins(&app, &removed) {
+        crate::nmh::handlers::audit_event_in(&app, &vid, "extension_grant_revoked", Some(browser.as_str()));
     }
     save_result.map_err(|_| "internal".to_string())
 }
@@ -5515,7 +5515,7 @@ pub async fn nmh_grant_forget(
 
     let removed = result.map_err(|e| e.to_string())?;
     if removed {
-        crate::nmh::handlers::audit_event(&app, "extension_grant_revoked", Some(&domain_for_audit));
+        crate::nmh::handlers::audit_event_in(&app, &vid, "extension_grant_revoked", Some(&domain_for_audit));
     }
     Ok(())
 }
@@ -5559,8 +5559,9 @@ pub async fn nmh_grants_forget_origin(
 
     let removed = result.map_err(|e| e.to_string())?;
     if removed > 0 {
-        crate::nmh::handlers::audit_event(
+        crate::nmh::handlers::audit_event_in(
             &app,
+            &vid,
             "extension_grant_revoked",
             Some(browser_for_grant_origin(&origin_for_audit)),
         );
