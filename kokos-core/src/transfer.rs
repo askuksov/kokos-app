@@ -196,7 +196,8 @@ fn read_entry(conn: &Connection, id: &str) -> Result<BundledEntry> {
 }
 
 /// Bytes the bundle adds to the target's database image: attachment and icon
-/// blobs plus the text of entries, fields and tags. Text counts twice, as the
+/// blobs plus the text of entries, fields and tags, everything `snapshot`
+/// loads for each of them (a template's name once per field). Text counts twice, as the
 /// full-text index stores titles, notes and some values again; row overhead
 /// is covered by the budget's headroom.
 pub fn bundle_size(bundle: &EntryBundle) -> i64 {
@@ -204,14 +205,19 @@ pub fn bundle_size(bundle: &EntryBundle) -> i64 {
         .entries
         .iter()
         .map(|e| {
-            let att: usize = e.attachments.iter().map(|a| a.data.len() + a.filename.len()).sum();
-            let icon = e.icon.as_ref().map_or(0, |i| i.data.len());
+            let len = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+            let att: usize =
+                e.attachments.iter().map(|a| a.data.len() + a.filename.len() + len(&a.mime_type)).sum();
+            let icon = e.icon.as_ref().map_or(0, |i| i.data.len() + len(&i.name) + len(&i.mime_type));
             let fields: usize = e
                 .fields
                 .iter()
-                .map(|f| f.name.len() + f.value.as_ref().map_or(0, |v| v.len()))
+                .map(|f| {
+                    let template = f.template.as_ref().map_or(0, |(id, name)| id.len() + name.len());
+                    f.name.len() + f.value.as_ref().map_or(0, |v| v.len()) + template
+                })
                 .sum();
-            let tags: usize = e.tags.iter().map(|t| t.name.len()).sum();
+            let tags: usize = e.tags.iter().map(|t| t.name.len() + len(&t.color)).sum();
             let text = e.title.len() + e.notes.as_ref().map_or(0, |n| n.len()) + fields + tags;
             (att + icon) as i64 + 2 * text as i64
         })
@@ -223,13 +229,18 @@ pub fn bundle_size(bundle: &EntryBundle) -> i64 {
 /// nothing; `snapshot` is what rejects them.
 fn selection_size(conn: &Connection, ids: &[String]) -> Result<i64> {
     let mut stmt = conn.prepare(
-        "SELECT (SELECT COALESCE(SUM(octet_length(a.data) + octet_length(a.filename)), 0)
+        "SELECT (SELECT COALESCE(SUM(octet_length(a.data) + octet_length(a.filename)
+                                     + COALESCE(octet_length(a.mime_type), 0)), 0)
                  FROM attachments a WHERE a.entry_id = e.id)
-              + COALESCE((SELECT octet_length(i.data) FROM icons i WHERE i.id = e.icon_id), 0)
+              + COALESCE((SELECT octet_length(i.data) + COALESCE(octet_length(i.name), 0)
+                                 + COALESCE(octet_length(i.mime_type), 0)
+                          FROM icons i WHERE i.id = e.icon_id), 0)
               + 2 * (octet_length(e.title) + COALESCE(octet_length(e.notes), 0)
-                     + (SELECT COALESCE(SUM(octet_length(f.name) + COALESCE(octet_length(f.value), 0)), 0)
-                        FROM entry_fields f WHERE f.entry_id = e.id)
-                     + (SELECT COALESCE(SUM(octet_length(t.name)), 0)
+                     + (SELECT COALESCE(SUM(octet_length(f.name) + COALESCE(octet_length(f.value), 0)
+                                            + COALESCE(octet_length(ft.id) + octet_length(ft.name), 0)), 0)
+                        FROM entry_fields f LEFT JOIN field_templates ft ON ft.id = f.template_id
+                        WHERE f.entry_id = e.id)
+                     + (SELECT COALESCE(SUM(octet_length(t.name) + COALESCE(octet_length(t.color), 0)), 0)
                         FROM entry_tags et JOIN tags t ON t.id = et.tag_id
                         WHERE et.entry_id = e.id AND t.name != ?2))
          FROM entries e WHERE e.id = ?1 AND e.is_deleted = 0",
@@ -804,12 +815,18 @@ mod tests {
         crate::attachments::add(&src, &id, "файл.bin", None, &[0u8; 300], NOW).unwrap();
         insert_icon(&src, "icon-1", &[1u8; 20]);
         src.execute("UPDATE entries SET icon_id = 'icon-1' WHERE id = ?1", [&id]).unwrap();
-        let tag = crate::tags::create(&src, "Work", None).unwrap();
+        let tag = crate::tags::create(&src, "Work", Some("#ff0000")).unwrap();
         crate::tags::set_entry_tags(&src, &id, &[tag.id], NOW).unwrap();
         crate::tags::toggle_favorite(&src, &id, NOW).unwrap();
+        let mime = "x/".to_string() + &"m".repeat(500);
+        src.execute("UPDATE attachments SET mime_type = ?1", [&mime]).unwrap();
+        src.execute("UPDATE icons SET name = ?1, mime_type = ?1", [&mime]).unwrap();
 
         let ids = [id.clone(), other, id];
+        let plain = selection_size(&src, &ids).unwrap();
+        src.execute("UPDATE field_templates SET name = name || ?1 WHERE id = 'tpl_password'", ["n".repeat(700)]).unwrap();
         let size = selection_size(&src, &ids).unwrap();
+        assert!(size >= plain + 2 * 2 * 700, "a template name counts for every field that loads it");
         assert_eq!(size, bundle_size(&snapshot(&src, &ids).unwrap()));
         assert!(check_copy_fits(&src, &ids, Some(&dst)).is_ok());
         assert!(check_copy_fits(&src, &ids, None).is_ok());
