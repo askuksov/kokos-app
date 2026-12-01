@@ -36,6 +36,7 @@ import type {
 } from "../ipc/types";
 import { formatBytes } from "../lib/format";
 import { flattenFolderNodes } from "../lib/folders";
+import { textareaValue, useMultiline } from "../lib/multiline";
 import { tagColor } from "../lib/tagColors";
 import {
   entryTypeMeta,
@@ -186,6 +187,7 @@ function FloatInput({
   onChange,
   mono,
   textarea,
+  keepLines,
   autoFocus,
   disabled,
 }: {
@@ -194,20 +196,24 @@ function FloatInput({
   onChange: (value: string) => void;
   mono?: boolean;
   textarea?: boolean;
+  /** Use a textarea when the value has line breaks, so editing keeps them. */
+  keepLines?: boolean;
   autoFocus?: boolean;
   disabled?: boolean;
 }) {
   const inputId = useId();
   const inputClass = "kv-input" + (mono ? " is-mono" : "");
+  const multiline = useMultiline(value);
   return (
     <div className={"kv-float" + (value ? " has-value" : "")}>
-      {textarea ? (
+      {textarea || (keepLines && multiline) ? (
         <textarea
           id={inputId}
           className={inputClass}
-          value={value}
+          value={textareaValue(value)}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
+          autoComplete="off"
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
@@ -245,6 +251,7 @@ function PasswordRow({
   trailing?: React.ReactNode;
 }) {
   const inputId = useId();
+  const multiline = useMultiline(value);
   return (
     <div className={"kv-float" + (value ? " has-value" : "")}>
       <div className="kv-generator-field-wrap">
@@ -254,6 +261,7 @@ function PasswordRow({
           onChange={onChange}
           disabled={disabled}
           autoComplete="off"
+          multiline={multiline}
         />
         {trailing}
       </div>
@@ -453,7 +461,7 @@ function AdHocFieldRow({
       ) : row.field_type === "date" ? (
         <DateInput label={t("editor.valueLabel")} value={row.value} onChange={onChange} disabled={disabled} />
       ) : (
-        <FloatInput label={t("editor.valueLabel")} value={row.value} onChange={onChange} mono disabled={disabled} />
+        <FloatInput label={t("editor.valueLabel")} value={row.value} onChange={onChange} mono keepLines disabled={disabled} />
       )}
     </div>
   );
@@ -563,7 +571,7 @@ function EditableFieldRow({
       </div>
     );
   }
-  return <FloatInput label={row.name} value={row.value} onChange={onChange} mono disabled={disabled} />;
+  return <FloatInput label={row.name} value={row.value} onChange={onChange} mono keepLines disabled={disabled} />;
 }
 
 interface TagOption {
