@@ -46,6 +46,8 @@ package() {
     install -Dm644 "$c" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     break
   done
+  [ -f "$pkgdir/usr/share/licenses/$pkgname/LICENSE" ] || {
+    echo "the deb payload has no usr/share/doc/*/copyright" >&2; return 1; }
 
   # Arch convention keeps every licence document under
   # /usr/share/licenses/<pkgname>/. The deb already carries the third-party
@@ -58,4 +60,6 @@ package() {
     install -Dm644 "$t" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
     break
   done
+  [ -f "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md" ] || {
+    echo "the deb payload has no THIRD-PARTY-NOTICES.md" >&2; return 1; }
 }
