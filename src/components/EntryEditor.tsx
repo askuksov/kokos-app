@@ -28,7 +28,6 @@ import type {
   FieldSeed,
   FieldTemplate,
   FieldValue,
-  FolderNode,
   FolderSuggestion,
   NewEntry,
   NewField,
@@ -36,6 +35,7 @@ import type {
   TagSuggestion,
 } from "../ipc/types";
 import { formatBytes } from "../lib/format";
+import { flattenFolderNodes } from "../lib/folders";
 import { tagColor } from "../lib/tagColors";
 import {
   entryTypeMeta,
@@ -564,20 +564,6 @@ function EditableFieldRow({
     );
   }
   return <FloatInput label={row.name} value={row.value} onChange={onChange} mono disabled={disabled} />;
-}
-
-interface FlatFolder {
-  node: FolderNode;
-  depth: number;
-}
-
-function flattenFolders(nodes: FolderNode[], depth = 0): FlatFolder[] {
-  const out: FlatFolder[] = [];
-  for (const node of nodes) {
-    out.push({ node, depth });
-    out.push(...flattenFolders(node.children, depth + 1));
-  }
-  return out;
 }
 
 interface TagOption {
@@ -1493,7 +1479,7 @@ export function EntryEditor({ entryId, onClose, onSaved, onDirtyChange, initialF
                   disabled={saving}
                   onChange={(e) => setFolderId(e.target.value)}
                 >
-                  {flattenFolders(folders).map(({ node, depth }) => (
+                  {flattenFolderNodes(folders).map(({ node, depth }) => (
                     <option key={node.id} value={node.id}>
                       {" ".repeat(depth) + node.name}
                     </option>

@@ -5,6 +5,7 @@ import { useT, useTn } from "../state/LangContext";
 import { aiStatus, createFolder, deleteFolder, moveFolder, renameFolder, reorderFolder } from "../ipc/commands";
 import type { FolderNode } from "../ipc/types";
 import { errorMessage } from "../lib/errors";
+import { flattenFolderNodes, isDescendant } from "../lib/folders";
 import OrganizeUnfiledModal from "./OrganizeUnfiledModal";
 import { IconSvg } from "./IconSvg";
 import "./ManageFolders.css";
@@ -57,40 +58,8 @@ function Icon({
   );
 }
 
-interface FlatFolder {
-  node: FolderNode;
-  depth: number;
-}
-
-function flattenFolders(nodes: FolderNode[], depth = 0): FlatFolder[] {
-  const out: FlatFolder[] = [];
-  for (const node of nodes) {
-    out.push({ node, depth });
-    out.push(...flattenFolders(node.children, depth + 1));
-  }
-  return out;
-}
-
 type DropPos = "before" | "after" | "inside";
 type DropTarget = { id: string; pos: DropPos };
-
-function findFolder(nodes: FolderNode[], id: string): FolderNode | null {
-  for (const n of nodes) {
-    if (n.id === id) return n;
-    const found = findFolder(n.children, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-function subtreeIncludes(node: FolderNode, id: string): boolean {
-  return node.id === id || node.children.some((c) => subtreeIncludes(c, id));
-}
-
-function isDescendant(folders: FolderNode[], dragId: string, targetId: string): boolean {
-  const dragNode = findFolder(folders, dragId);
-  return dragNode !== null && subtreeIncludes(dragNode, targetId);
-}
 
 function FolderRow({
   node,
@@ -226,7 +195,7 @@ export function ManageFolders() {
   const dragIdRef = useRef<string | null>(null);
   const dropRef = useRef<DropTarget | null>(null);
 
-  const rows = flattenFolders(folders);
+  const rows = flattenFolderNodes(folders);
 
   useEffect(() => {
     let cancelled = false;

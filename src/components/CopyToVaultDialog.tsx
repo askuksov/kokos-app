@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { copyEntriesToVault, listFolders } from "../ipc/commands";
-import type { CopyResult, FolderNode } from "../ipc/types";
+import type { CopyResult } from "../ipc/types";
 import { useTabs, type Tab } from "../state/TabsContext";
 import { useT, useTn } from "../state/LangContext";
 import type { TFn } from "../lib/i18n";
 import { errorMessage } from "../lib/errors";
+import { flattenFolders, type FlatFolder } from "../lib/folders";
 import { useModalFocus } from "../hooks/useModalFocus";
 import "./CopyToVaultDialog.css";
 import "./TextImportReview.css";
@@ -34,16 +35,6 @@ function copyErrorMessage(err: unknown, t: TFn): string {
     if (raw.includes(token)) return t(key);
   }
   return errorMessage(err, t);
-}
-
-type FolderOption = { id: string; name: string; depth: number };
-
-function flattenFolders(nodes: FolderNode[], depth = 0, out: FolderOption[] = []): FolderOption[] {
-  for (const n of nodes) {
-    out.push({ id: n.id, name: n.name, depth });
-    flattenFolders(n.children, depth + 1, out);
-  }
-  return out;
 }
 
 const usable = (tab: Tab) => !tab.locked && tab.registered;
@@ -86,7 +77,7 @@ export function CopyToVaultDialog({
     const open = targets.filter(usable);
     return open.length === 1 ? open[0].vaultId : null;
   });
-  const [folders, setFolders] = useState<FolderOption[]>([]);
+  const [folders, setFolders] = useState<FlatFolder[]>([]);
   const [folderId, setFolderId] = useState(ROOT_ID);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

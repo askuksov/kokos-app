@@ -4,7 +4,8 @@ import { useVault } from "../state/VaultContext";
 import { useModalFocus } from "../hooks/useModalFocus";
 import { useTabs } from "../state/TabsContext";
 import { useT } from "../state/LangContext";
-import type { EntrySummary, FolderNode, SemanticHit } from "../ipc/types";
+import type { EntrySummary, SemanticHit } from "../ipc/types";
+import { flattenFolders } from "../lib/folders";
 import { modKey } from "../lib/platform";
 import { IconSvg } from "./IconSvg";
 import "./CommandPalette.css";
@@ -31,14 +32,6 @@ type PaletteItem =
   | { kind: "action"; id: string; label: string; hint?: string; keepOpen?: boolean; run: () => void };
 
 type Mode = "root" | "folders" | "tags";
-
-function flattenFolders(nodes: FolderNode[], out: { id: string; name: string }[] = []): { id: string; name: string }[] {
-  for (const n of nodes) {
-    out.push({ id: n.id, name: n.name });
-    flattenFolders(n.children, out);
-  }
-  return out;
-}
 
 interface CommandPaletteProps {
   open: boolean;
