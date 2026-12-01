@@ -2,13 +2,22 @@
 
 pub mod migrate;
 pub mod schema;
+mod wipe_alloc;
 
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
 pub use schema::SCHEMA_VERSION;
+pub use wipe_alloc::install as install_wiping_allocator;
 
 use crate::error::Result;
+
+/// The only way this crate opens SQLite: the allocator has to be configured
+/// before SQLite is first used.
+fn connect() -> rusqlite::Result<Connection> {
+    install_wiping_allocator();
+    Connection::open_in_memory()
+}
 
 /// Loads a decrypted SQLite image into memory.
 ///
@@ -18,7 +27,7 @@ use crate::error::Result;
 /// would only work while both allocators happen to wrap the same system malloc,
 /// and would break silently under a custom #[global_allocator]. Copy instead.
 pub fn open_in_memory(image: &[u8]) -> Result<Connection> {
-    let mut conn = Connection::open_in_memory()?;
+    let mut conn = connect()?;
 
     let owned = unsafe {
         let ptr = rusqlite::ffi::sqlite3_malloc64(image.len() as u64) as *mut u8;
@@ -42,11 +51,11 @@ pub fn open_in_memory(image: &[u8]) -> Result<Connection> {
 /// `keyfile::key_material`); `Zeroizing<Vec<u8>>` derefs to `[u8]`, so
 /// callers that only need to read the bytes are unaffected.
 ///
-/// This does not cover every copy of the data: the `Data::Owned`/`Data::Shared`
+/// The other copies live in SQLite's heap: the `Data::Owned`/`Data::Shared`
 /// buffer that rusqlite's `Connection::serialize()` hands back, and the
-/// `sqlite3_malloc`'d copy made in `open_in_memory`, both live inside
-/// rusqlite/SQLite and are freed without zeroing. That memory is out of
-/// reach from this module.
+/// `sqlite3_malloc`'d copy made in `open_in_memory`. SQLite's own free wipes
+/// those (`wipe_alloc`), unless SQLite was initialised before the first call
+/// into this module.
 pub fn serialize(conn: &mut Connection) -> Result<Zeroizing<Vec<u8>>> {
     with_image(conn, |image| Ok(Zeroizing::new(image.to_vec())))
 }
@@ -59,7 +68,7 @@ pub(crate) fn with_image<T>(conn: &mut Connection, f: impl FnOnce(&[u8]) -> Resu
 }
 
 pub fn create_fresh() -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+    let conn = connect()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(schema::TARGET_SCHEMA)?;
     conn.execute_batch(schema::FTS_SCHEMA)?;
