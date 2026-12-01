@@ -5,13 +5,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::settings::Settings;
 use crate::state::{AiEngine, AppState};
 use kokos_ai::registry;
+use kokos_core::vault::OpenVault;
 
 type CmdResult<T> = Result<T, String>;
 
@@ -19,6 +22,15 @@ type CmdResult<T> = Result<T, String>;
 /// not config (settings.json stays in app_config_dir).
 pub fn model_dir(base_local_data: &Path, model_id: &str) -> PathBuf {
     base_local_data.join("models").join(model_id)
+}
+
+const MODEL_FILE: &str = "model.onnx";
+const TOKENIZER_FILE: &str = "tokenizer.json";
+
+/// True when every file `load_engine` needs is on disk.
+pub fn model_files_present(base_local_data: &Path, model_id: &str) -> bool {
+    let d = model_dir(base_local_data, model_id);
+    d.join(MODEL_FILE).exists() && d.join(TOKENIZER_FILE).exists()
 }
 
 /// Domain-separation label for the vector-store subkey (must match the
@@ -45,9 +57,33 @@ pub fn load_engine(app: &AppHandle, model_id: &str) -> CmdResult<AiEngine> {
     let def = registry::resolve(model_id).ok_or_else(|| "unknown model".to_string())?;
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     let mdir = model_dir(&dir, def.id);
-    let emb = kokos_ai::embed::OrtEmbedder::load(def, &mdir.join("model.onnx"), &mdir.join("tokenizer.json"))
+    let emb = kokos_ai::embed::OrtEmbedder::load(def, &mdir.join(MODEL_FILE), &mdir.join(TOKENIZER_FILE))
         .map_err(|e| e.to_string())?;
     Ok(AiEngine { model_id: def.id.to_string(), dim: def.dim as u32, embedder: std::sync::Arc::new(emb) })
+}
+
+/// Cache a freshly loaded engine, unless AI was switched off while it loaded.
+/// The settings lock is held across the store, so an `ai_disable` either sees
+/// the engine and clears it, or is seen here. Returns whether it was cached.
+pub fn cache_if_enabled<T>(settings: &Mutex<Settings>, cache: &Mutex<Option<T>>, engine: T) -> bool {
+    let Ok(settings) = settings.lock() else { return false };
+    if !settings.ai_enabled {
+        return false;
+    }
+    let Ok(mut cache) = cache.lock() else { return false };
+    *cache = Some(engine);
+    true
+}
+
+/// Load the embedding engine off the async runtime and cache it. `Ok(false)`
+/// when AI was switched off meanwhile.
+async fn load_engine_into_cache(app: &AppHandle, model_id: &str) -> CmdResult<bool> {
+    let (app2, id) = (app.clone(), model_id.to_string());
+    let engine = tauri::async_runtime::spawn_blocking(move || load_engine(&app2, &id))
+        .await
+        .map_err(|e| e.to_string())??;
+    let state = app.state::<AppState>();
+    Ok(cache_if_enabled(&state.settings, &state.ai_embedder, engine))
 }
 
 #[derive(Serialize)]
@@ -63,12 +99,22 @@ pub struct AiStatus {
 /// sessions lock is held. No active/open vault ⇒ silently skip (AI enable is
 /// app-level, not vault-scoped). `events` = (event_name, optional detail).
 pub(crate) async fn audit_active_vault(state: &AppState, events: Vec<(&'static str, Option<String>)>) {
+    let id = {
+        let Ok(reg) = state.sessions.lock() else { return };
+        let Some(id) = reg.active_id().map(|s| s.to_string()) else { return };
+        id
+    };
+    audit_vault(state, &id, events).await;
+}
+
+/// `audit_active_vault` for one named vault; the rows are dropped when it is
+/// locked or closed by now.
+pub(crate) async fn audit_vault(state: &AppState, id: &str, events: Vec<(&'static str, Option<String>)>) {
     let borrowed = {
         let Ok(mut reg) = state.sessions.lock() else { return };
-        let Some(id) = reg.active_id().map(|s| s.to_string()) else { return };
-        reg.get_mut(&id).and_then(|s| s.begin_borrow()).map(|v| (id, v))
+        reg.get_mut(id).and_then(|s| s.begin_borrow())
     };
-    let Some((id, mut v)) = borrowed else { return };
+    let Some(mut v) = borrowed else { return };
     let v = match tauri::async_runtime::spawn_blocking(move || {
         for (event, detail) in &events {
             let _ = v.audit(event, detail.as_deref());
@@ -80,22 +126,59 @@ pub(crate) async fn audit_active_vault(state: &AppState, events: Vec<(&'static s
     {
         Ok(v) => v,
         Err(_) => {
-            crate::commands::abort_borrow(state, &id);
+            crate::commands::abort_borrow(state, id);
             return;
         }
     };
     if let Ok(mut reg) = state.sessions.lock() {
-        if let Some(s) = reg.get_mut(&id) {
+        if let Some(s) = reg.get_mut(id) {
             s.end_borrow(v);
         }
     }
 }
 
-/// Eager background backfill of the ACTIVE vault against the loaded engine.
-/// Borrows the vault for the whole loop (edits are blocked meanwhile — same as
-/// any long `spawn_blocking` mutation; the cancel token is the escape hatch).
-/// Emits `ai_backfill_progress { done, total }`. Returns the count embedded.
-pub async fn run_backfill_for_active(app: &AppHandle, state: &AppState) -> CmdResult<usize> {
+/// How long a backfill waits for a vault that is on loan to another command
+/// (an entry save, a sync) before giving up.
+const BACKFILL_VAULT_WAIT: Duration = Duration::from_secs(60);
+
+/// Run `f` on the open vault `id` under the sessions lock, waiting while the
+/// vault is on loan. `unlock` pins one unlock: a vault locked (and possibly
+/// reopened) since then is refused. Blocking; `f` must be brief.
+fn with_idle_vault<T>(
+    state: &AppState,
+    id: &str,
+    unlock: Option<u64>,
+    f: impl FnOnce(&OpenVault, u64) -> CmdResult<T>,
+) -> CmdResult<T> {
+    let start = Instant::now();
+    loop {
+        {
+            let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+            let s = reg.get(id).ok_or_else(|| "no_vault".to_string())?;
+            let current = s.lock_generation();
+            if !s.is_open_or_borrowed() || unlock.is_some_and(|u| u != current) {
+                return Err("vault_locked".to_string());
+            }
+            if let Some(v) = s.vault.as_ref() {
+                return f(v, current);
+            }
+        }
+        if start.elapsed() >= BACKFILL_VAULT_WAIT {
+            return Err("vault_busy".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Backfill the vector sidecar of vault `id` against the loaded engine. The
+/// vault is only read at the start and at the end, never held while embedding:
+/// a backfill started by an unlock must not make the vault look closed to the
+/// UI for as long as it runs. Stops when the vault is locked (nothing is
+/// written then). Emits `ai_backfill_progress { done, total }`; returns the
+/// count embedded. Blocking.
+fn backfill_blocking(app: &AppHandle, id: &str) -> CmdResult<usize> {
+    let state = app.state::<AppState>();
+    let state: &AppState = &state;
     let engine = state
         .ai_embedder
         .lock()
@@ -107,53 +190,122 @@ pub async fn run_backfill_for_active(app: &AppHandle, state: &AppState) -> CmdRe
     state.ai_backfill_cancel.store(false, Ordering::SeqCst);
     let cancel = state.ai_backfill_cancel.clone();
 
+    let load = |v: &OpenVault| -> CmdResult<_> {
+        let vault_id = kokos_core::db::get_device_id(&v.conn).map_err(|e| e.to_string())?;
+        let wanted = kokos_ai::meta::collect_metadata(&v.conn, &engine.model_id).map_err(|e| e.to_string())?;
+        let subkey = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
+        let path = kokos_ai::store::store_path(&vdir, &vault_id);
+        let store = kokos_ai::store::load(&path, &subkey, &engine.model_id, engine.dim);
+        Ok((path, subkey, wanted, store))
+    };
+
+    let (wanted, mut built, unlock) = with_idle_vault(state, id, None, |v, unlock| {
+        let (_, _, wanted, store) = load(v)?;
+        Ok((wanted, store, unlock))
+    })?;
+    let locked = || {
+        state
+            .sessions
+            .lock()
+            .map(|reg| !reg.get(id).is_some_and(|s| s.is_open_or_borrowed() && s.lock_generation() == unlock))
+            .unwrap_or(true)
+    };
+    let done = kokos_ai::index::run_backfill(
+        &mut built,
+        &wanted,
+        engine.embedder.as_ref(),
+        |d, t| {
+            let _ = app.emit("ai_backfill_progress", serde_json::json!({ "done": d, "total": t }));
+        },
+        || cancel.load(Ordering::SeqCst) || locked(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Entry edits write the sidecar only while the vault is on loan, so under
+    // the sessions lock with the vault at home nothing else writes it.
+    with_idle_vault(state, id, Some(unlock), |v, _| {
+        let (path, subkey, wanted, mut store) = load(v)?;
+        // A partial index is fine on top of a working one, but over an
+        // unreadable file it would hide that a full rebuild is still due.
+        if cancel.load(Ordering::SeqCst)
+            && kokos_ai::store::sidecar_state(&path, &subkey) == kokos_ai::store::SidecarState::Unreadable
+        {
+            return Ok(());
+        }
+        kokos_ai::index::merge_backfill(&mut store, built, &wanted);
+        kokos_ai::store::save(&path, &store, &subkey).map_err(|e| e.to_string())
+    })?;
+    Ok(done)
+}
+
+/// Eager backfill of the ACTIVE vault (see `backfill_blocking`).
+pub async fn run_backfill_for_active(app: &AppHandle, state: &AppState) -> CmdResult<usize> {
     let id = {
         let reg = state.sessions.lock().map_err(|e| e.to_string())?;
         reg.active_id().map(str::to_string)
     }
     .ok_or_else(|| "no_vault".to_string())?;
-
-    let v = {
-        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-        reg.get_mut(&id)
-            .ok_or_else(|| "no_vault".to_string())?
-            .begin_borrow()
-            .ok_or_else(|| "vault_busy".to_string())?
-    };
-
     let app2 = app.clone();
-    let (v, result) = tauri::async_runtime::spawn_blocking(move || {
-        let outcome = (|| -> Result<usize, String> {
-            let vault_id = kokos_core::db::get_device_id(&v.conn).map_err(|e| e.to_string())?;
-            let wanted = kokos_ai::meta::collect_metadata(&v.conn, &engine.model_id).map_err(|e| e.to_string())?;
-            let subkey = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
-            let path = kokos_ai::store::store_path(&vdir, &vault_id);
-            let mut store = kokos_ai::store::load(&path, &subkey, &engine.model_id, engine.dim);
-            let done = kokos_ai::index::run_backfill(
-                &mut store,
-                &wanted,
-                engine.embedder.as_ref(),
-                |d, t| {
-                    let _ = app2.emit("ai_backfill_progress", serde_json::json!({ "done": d, "total": t }));
-                },
-                || cancel.load(Ordering::SeqCst),
-            )
-            .map_err(|e| e.to_string())?;
-            kokos_ai::store::save(&path, &store, &subkey).map_err(|e| e.to_string())?;
-            Ok(done)
-        })();
-        (v, outcome)
-    })
-    .await
-    .map_err(crate::commands::borrow_lost(state, &id))?;
+    tauri::async_runtime::spawn_blocking(move || backfill_blocking(&app2, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
-    {
-        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-        if let Some(s) = reg.get_mut(&id) {
-            s.end_borrow(v);
+/// In the background, rebuild the vector sidecar of `vault_id` (`None`: of
+/// every open vault) if the file exists but does not open with the vault key,
+/// e.g. the master password was changed on another device and the vault pulled
+/// here. No-op without a loaded engine: the engine load calls this again.
+pub fn spawn_index_repair(app: &AppHandle, vault_id: Option<&str>) {
+    let (app, only) = (app.clone(), vault_id.map(str::to_string));
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if !state.ai_embedder.lock().is_ok_and(|e| e.is_some()) {
+            return;
         }
+        let Ok(vdir) = vectors_dir(&app) else { return };
+        let ids = match only {
+            Some(id) => vec![id],
+            None => state.sessions.lock().map(|reg| reg.open_paths()).unwrap_or_default(),
+        };
+        for id in ids {
+            let r = with_idle_vault(&state, &id, None, |v, _| {
+                Ok(sidecar_state(v, &vdir)? == kokos_ai::store::SidecarState::Unreadable)
+            })
+            .and_then(|broken| if broken { backfill_blocking(&app, &id).map(|_| ()) } else { Ok(()) });
+            match r {
+                Ok(()) => {}
+                Err(e) if e == "vault_locked" || e == "no_vault" => {}
+                Err(e) => eprintln!("[ai] vector index rebuild skipped: {e}"),
+            }
+        }
+    });
+}
+
+fn sidecar_state(v: &OpenVault, vectors_dir: &Path) -> CmdResult<kokos_ai::store::SidecarState> {
+    let vault_id = kokos_core::db::get_device_id(&v.conn).map_err(|e| e.to_string())?;
+    let subkey = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
+    Ok(kokos_ai::store::sidecar_state(&kokos_ai::store::store_path(vectors_dir, &vault_id), &subkey))
+}
+
+/// Re-encrypt the sidecar after `v`'s key changed; `old_subkey` was derived
+/// from the previous key. Works without the model, so also while AI is off.
+/// Runs inside the caller's `spawn_blocking`. Returns `false` (logged) when the
+/// sidecar could not be carried over and needs a rebuild; a key change itself
+/// never fails because of it.
+pub fn rekey_vectors_blocking(
+    v: &OpenVault,
+    old_subkey: &[u8; kokos_core::crypto::KEY_LEN],
+    vectors_dir: &Path,
+) -> bool {
+    let r = kokos_core::db::get_device_id(&v.conn).map_err(|e| e.to_string()).and_then(|vault_id| {
+        let subkey = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
+        kokos_ai::store::rekey(&kokos_ai::store::store_path(vectors_dir, &vault_id), old_subkey, &subkey)
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = &r {
+        eprintln!("[ai] vector index not carried over to the new key: {e}");
     }
-    result
+    r.is_ok()
 }
 
 #[tauri::command]
@@ -202,7 +354,7 @@ pub fn ai_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<AiStat
     let s = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let def = registry::resolve(&s.ai_model).ok_or_else(|| "unknown model".to_string())?;
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    let present = model_dir(&dir, def.id).join("model.onnx").exists();
+    let present = model_files_present(&dir, def.id);
     Ok(AiStatus {
         enabled: s.ai_enabled,
         model_id: def.id.to_string(),
@@ -216,18 +368,20 @@ pub fn ai_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<AiStat
 /// the user consents to a specific transfer ("470 MB") rather than to a switch,
 /// the model can be fetched before the feature is wanted, and — the case that
 /// forced the split — a vault whose model file has gone missing can be repaired
-/// in place instead of only by toggling the feature off and on again.
+/// in place instead of only by toggling the feature off and on again. Only what
+/// is missing or damaged is fetched. If AI is on, the engine is loaded right
+/// away.
 #[tauri::command]
 pub async fn ai_model_download(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let model_id = state.settings.lock().map_err(|e| e.to_string())?.ai_model.clone();
     let def = registry::resolve(&model_id).ok_or_else(|| "unknown model".to_string())?;
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    let mdir = model_dir(&dir, def.id);
-    let model_dest = mdir.join("model.onnx");
-    let tok_dest = mdir.join("tokenizer.json");
-    if model_dest.exists() {
+    if model_files_present(&dir, def.id) {
         return Ok(());
     }
+    let mdir = model_dir(&dir, def.id);
+    let model_dest = mdir.join(MODEL_FILE);
+    let tok_dest = mdir.join(TOKENIZER_FILE);
 
     // One download at a time: a second call would reset the first one's
     // cancel flag and write the same `.part` files. The guard moves into the
@@ -252,16 +406,30 @@ pub async fn ai_model_download(app: AppHandle, state: State<'_, AppState>) -> Cm
             );
         };
         let cancelled = || cancel.load(Ordering::SeqCst);
-        kokos_ai::download::download_verified(&turl, &tok_dest, &tsha, "tokenizer.json", &emit, &cancelled)
-            .map_err(|e| e.to_string())?;
-        kokos_ai::download::download_verified(&url, &model_dest, &sha, "model.onnx", &emit, &cancelled)
-            .map_err(|e| e.to_string())?;
+        for (url, dest, sha, what) in
+            [(&turl, &tok_dest, &tsha, TOKENIZER_FILE), (&url, &model_dest, &sha, MODEL_FILE)]
+        {
+            if kokos_ai::download::file_matches(dest, sha) {
+                continue;
+            }
+            kokos_ai::download::download_verified(url, dest, sha, what, &emit, &cancelled)
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     })
     .await
     .map_err(|e| e.to_string())??;
 
     audit_active_vault(&state, vec![("ai_model_downloaded", Some(def.id.to_string()))]).await;
+
+    let enabled = state.settings.lock().map_err(|e| e.to_string())?.ai_enabled;
+    if enabled {
+        match load_engine_into_cache(&app, def.id).await {
+            Ok(true) => spawn_index_repair(&app, None),
+            Ok(false) => {}
+            Err(e) => eprintln!("[ai] engine load after download skipped: {e}"),
+        }
+    }
     Ok(())
 }
 
@@ -314,7 +482,7 @@ pub async fn ai_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     let def = registry::resolve(&model_id).ok_or_else(|| "unknown model".to_string())?;
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
 
-    if !model_dir(&dir, def.id).join("model.onnx").exists() {
+    if !model_files_present(&dir, def.id) {
         return Err("model_missing".to_string());
     }
 
@@ -322,13 +490,24 @@ pub async fn ai_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
 
     audit_active_vault(&state, vec![("ai_enabled", None)]).await;
 
-    match load_engine(&app, &def.id) {
-        Ok(engine) => {
-            *state.ai_embedder.lock().map_err(|e| e.to_string())? = Some(engine);
+    // Not awaited: text import is a separate model, and neither the switch nor
+    // the backfill below should wait for its gigabyte to load.
+    let app2 = app.clone();
+    let _ = tauri::async_runtime::spawn(async move {
+        if let Err(e) = crate::text_import::prime_gen_engine(&app2).await {
+            eprintln!("[gen] engine load after enable skipped: {e}");
+        }
+    });
+
+    match load_engine_into_cache(&app, def.id).await {
+        Ok(true) => {
             if let Err(e) = run_backfill_for_active(&app, &state).await {
                 eprintln!("[ai] eager backfill after enable skipped: {e}");
             }
+            // The other open vaults, if their index no longer opens.
+            spawn_index_repair(&app, None);
         }
+        Ok(false) => {}
         Err(e) => eprintln!("[ai] engine load after enable skipped (model files present?): {e}"),
     }
     Ok(())
@@ -337,6 +516,7 @@ pub async fn ai_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
 #[tauri::command]
 pub async fn ai_disable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     set_ai_enabled(&app, &state, false)?;
+    state.ai_backfill_cancel.store(true, Ordering::SeqCst);
     audit_active_vault(&state, vec![("ai_disabled", None)]).await;
     *state.ai_embedder.lock().map_err(|e| e.to_string())? = None;
     *state.gen_engine.lock().map_err(|e| e.to_string())? = None;
@@ -362,6 +542,11 @@ pub fn reembed_entry_blocking(v: &kokos_core::vault::OpenVault, engine: &AiEngin
         let vault_id = kokos_core::db::get_device_id(&v.conn).map_err(|e| e.to_string())?;
         let subkey = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
         let path = kokos_ai::store::store_path(vectors_dir, &vault_id);
+        // Writing one record over a file this key cannot open would hide that
+        // it needs a full rebuild.
+        if kokos_ai::store::sidecar_state(&path, &subkey) == kokos_ai::store::SidecarState::Unreadable {
+            return Err("vector index awaits a rebuild".into());
+        }
         let mut store = kokos_ai::store::load(&path, &subkey, &engine.model_id, engine.dim);
         kokos_ai::index::upsert_one(&mut store, &em, engine.embedder.as_ref()).map_err(|e| e.to_string())?;
         kokos_ai::store::save(&path, &store, &subkey).map_err(|e| e.to_string())
@@ -407,6 +592,99 @@ mod tests {
         assert!(!should_prime_engine(true, false), "enabled but no model -> skip");
         assert!(!should_prime_engine(false, true), "disabled -> skip even if present");
         assert!(!should_prime_engine(false, false), "disabled + no model -> skip");
+    }
+
+    #[test]
+    fn model_counts_as_present_only_with_its_tokenizer() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!model_files_present(d.path(), "mid"));
+        let m = model_dir(d.path(), "mid");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join(MODEL_FILE), "x").unwrap();
+        assert!(!model_files_present(d.path(), "mid"), "model without tokenizer");
+        std::fs::write(m.join(TOKENIZER_FILE), "x").unwrap();
+        assert!(model_files_present(d.path(), "mid"));
+    }
+
+    #[test]
+    fn a_loaded_engine_is_cached_only_while_ai_is_on() {
+        let settings = Mutex::new(Settings::default());
+        let cache = Mutex::new(None);
+        assert!(!cache_if_enabled(&settings, &cache, 1), "switched off while loading");
+        assert!(cache.lock().unwrap().is_none());
+        settings.lock().unwrap().ai_enabled = true;
+        assert!(cache_if_enabled(&settings, &cache, 1));
+        assert_eq!(*cache.lock().unwrap(), Some(1));
+    }
+
+    const FAST: kokos_core::crypto::Argon2Params =
+        kokos_core::crypto::Argon2Params { memory_kib: 19_456, time_cost: 2, parallelism: 1 };
+
+    fn fake_engine() -> AiEngine {
+        AiEngine { model_id: "mid".into(), dim: 8, embedder: Arc::new(kokos_ai::embed::FakeEmbedder { dim: 8 }) }
+    }
+
+    fn vault_with_entry(dir: &Path) -> (OpenVault, String) {
+        let v = kokos_core::vault::create(&dir.join("v.kokos"), b"one", "", FAST, None).unwrap();
+        let new = kokos_core::entries::NewEntry {
+            title: "Mail".into(),
+            folder_id: None,
+            notes: None,
+            entry_type: "login".into(),
+            fields: Vec::new(),
+        };
+        let id = kokos_core::entries::create(&v.conn, new, 1).unwrap().id;
+        (v, id)
+    }
+
+    #[test]
+    fn vectors_survive_a_password_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut v, id) = vault_with_entry(d.path());
+        let vdir = d.path().join("vectors");
+        reembed_entry_blocking(&v, &fake_engine(), &id, &vdir);
+
+        let old = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
+        kokos_core::vault::change_password(&mut v, b"two", None, kokos_core::vault::KeyfileAction::Keep).unwrap();
+        assert_eq!(sidecar_state(&v, &vdir).unwrap(), kokos_ai::store::SidecarState::Unreadable);
+        assert!(rekey_vectors_blocking(&v, &old, &vdir));
+
+        let path = kokos_ai::store::store_path(&vdir, &kokos_core::db::get_device_id(&v.conn).unwrap());
+        let subkey = kokos_core::crypto::derive_subkey(&v.key, SUBKEY_LABEL);
+        assert!(kokos_ai::store::load(&path, &subkey, "mid", 8).records.contains_key(&id));
+    }
+
+    #[test]
+    fn a_single_edit_never_replaces_an_unreadable_index() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut v, id) = vault_with_entry(d.path());
+        let vdir = d.path().join("vectors");
+        reembed_entry_blocking(&v, &fake_engine(), &id, &vdir);
+        kokos_core::vault::change_password(&mut v, b"two", None, kokos_core::vault::KeyfileAction::Keep).unwrap();
+
+        reembed_entry_blocking(&v, &fake_engine(), &id, &vdir);
+        assert_eq!(
+            sidecar_state(&v, &vdir).unwrap(),
+            kokos_ai::store::SidecarState::Unreadable,
+            "still marked for a full rebuild"
+        );
+    }
+
+    #[test]
+    fn with_idle_vault_refuses_a_vault_locked_since() {
+        let d = tempfile::tempdir().unwrap();
+        let (v, _) = vault_with_entry(d.path());
+        let state = AppState::new();
+        {
+            let mut s = kokos_core::session::Session::new();
+            s.vault = Some(v);
+            state.sessions.lock().unwrap().insert("v".into(), s);
+        }
+        let unlock = with_idle_vault(&state, "v", None, |_, u| Ok(u)).unwrap();
+        assert!(with_idle_vault(&state, "v", Some(unlock), |_, _| Ok(())).is_ok());
+        state.sessions.lock().unwrap().lock_one("v");
+        assert_eq!(with_idle_vault(&state, "v", Some(unlock), |_, _| Ok(())).unwrap_err(), "vault_locked");
+        assert_eq!(with_idle_vault(&state, "nope", None, |_, _| Ok(())).unwrap_err(), "no_vault");
     }
 
     #[test]

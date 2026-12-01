@@ -614,6 +614,7 @@ pub async fn open_vault(
     push_recent(&app, &path_for_recent, has_keyfile);
     *state.last_activity.lock().map_err(|e| e.to_string())? = std::time::Instant::now();
     let _ = app.emit("vault-unlocked", serde_json::json!({ "vault_id": vault_id }));
+    crate::ai::spawn_index_repair(&app, Some(&vault_id));
     persist_open_vaults(&app, &state);
     crate::nmh::invalidate_confirms(&app);
     Ok(result)
@@ -1082,6 +1083,7 @@ pub async fn unlock_vault(
     }
     *state.last_activity.lock().map_err(|e| e.to_string())? = std::time::Instant::now();
     let _ = app.emit("vault-unlocked", serde_json::json!({ "vault_id": id }));
+    crate::ai::spawn_index_repair(&app, Some(&id));
     persist_open_vaults(&app, &state);
     Ok(result)
 }
@@ -1297,6 +1299,7 @@ fn keyfile_was_changed(action: &KeyfileActionDto) -> bool {
 /// out. This covers every rotation the command does, key file Set/Remove included.
 #[tauri::command]
 pub async fn change_master_password(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     vault_id: Option<String>,
     current_password: String,
@@ -1332,7 +1335,10 @@ pub async fn change_master_password(
         (vid, v)
     };
 
-    let (v, result) = tauri::async_runtime::spawn_blocking(move || {
+    let vdir = ai_cleanup_dir(&app);
+    let (v, result, vectors_ok) = tauri::async_runtime::spawn_blocking(move || {
+        let old_subkey = kokos_core::crypto::derive_subkey(&v.key, crate::ai::SUBKEY_LABEL);
+        let mut vectors_ok = true;
         let result = verify_current_credentials(&v, &current_pw, current_keyfile.as_deref())
             .and_then(|_| vault::change_password(&mut v, &pw, new_hint.as_deref(), action));
         if result.is_ok() {
@@ -1341,8 +1347,11 @@ pub async fn change_master_password(
                 let _ = v.audit("keyfile_changed", None);
             }
             let _ = vault::save(&mut v);
+            if let Some(vdir) = &vdir {
+                vectors_ok = crate::ai::rekey_vectors_blocking(&v, &old_subkey, vdir);
+            }
         }
-        (v, result)
+        (v, result, vectors_ok)
     })
     .await
     .map_err(borrow_lost(&state, &vid))?;
@@ -1358,6 +1367,10 @@ pub async fn change_master_password(
         .ok_or_else(|| "no_vault".to_string())?
         .end_borrow(v);
     drop(reg);
+
+    if !vectors_ok {
+        crate::ai::spawn_index_repair(&app, Some(&vid));
+    }
 
     if let Some((path, requires_keyfile)) = reconcile {
         reconcile_fast_unlock(&path, &pw_for_reconcile, requires_keyfile);
@@ -5728,6 +5741,7 @@ pub async fn keychain_unlock(
     push_recent(&app, &path, false);
     *state.last_activity.lock().map_err(|e| e.to_string())? = std::time::Instant::now();
     let _ = app.emit("vault-unlocked", serde_json::json!({ "vault_id": vault_id }));
+    crate::ai::spawn_index_repair(&app, Some(&vault_id));
     persist_open_vaults(&app, &state);
     Ok(result)
 }
@@ -5866,6 +5880,7 @@ pub async fn touchid_unlock(
     push_recent(&app, &path, false);
     *state.last_activity.lock().map_err(|e| e.to_string())? = std::time::Instant::now();
     let _ = app.emit("vault-unlocked", serde_json::json!({ "vault_id": vault_id }));
+    crate::ai::spawn_index_repair(&app, Some(&vault_id));
     persist_open_vaults(&app, &state);
     Ok(result)
 }

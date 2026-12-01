@@ -47,7 +47,7 @@ export function TextImportReview({
 }) {
   const t = useT();
   const { folders } = useVault();
-  const { analyze, keepReview, keptReview, commit, pendingCommit, commitFailed } = useTextImport();
+  const { analyze, isOwnRun, keepReview, keptReview, commit, pendingCommit, commitFailed } = useTextImport();
   // A remount (tab switch, minimize) resumes the review this import already
   // has: the edited state kept in the provider wins over a restored snapshot.
   // A commit still in flight keeps the panel in the committing phase, so the
@@ -159,6 +159,7 @@ export function TextImportReview({
 
   useEffect(() => {
     const un = listen<{
+      run_id: string;
       file_index: number;
       files_total: number;
       stage: string;
@@ -170,6 +171,7 @@ export function TextImportReview({
       chunk_total?: number;
     }>("ai_text_import_progress", (e) => {
       const d = e.payload;
+      if (!isOwnRun(d.run_id)) return;
       const next: ImportProgress = {
         fileIndex: d.file_index,
         filesTotal: d.files_total,
@@ -187,7 +189,7 @@ export function TextImportReview({
     return () => {
       void un.then((f) => f());
     };
-  }, []);
+  }, [isOwnRun]);
 
   useEffect(() => {
     if (minimized || variant === "panel") return;

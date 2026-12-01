@@ -170,6 +170,38 @@ pub fn load(path: &Path, subkey: &[u8; KEY_LEN], active_model_id: &str, active_d
     }
 }
 
+/// Whether the sidecar can be used with `subkey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarState {
+    Missing,
+    Readable,
+    /// Present but not openable with this key: the vault key changed since it
+    /// was written, or the file is damaged. Needs a full rebuild.
+    Unreadable,
+}
+
+pub fn sidecar_state(path: &Path, subkey: &[u8; KEY_LEN]) -> SidecarState {
+    match std::fs::read(path) {
+        Ok(bytes) if VectorStore::try_open(&bytes, subkey).is_some() => SidecarState::Readable,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SidecarState::Missing,
+        _ => SidecarState::Unreadable,
+    }
+}
+
+/// Re-encrypt the sidecar after a vault key change. Needs no embedding engine.
+/// A missing file is fine; one the old key cannot open is an error, and the
+/// file is left as it was.
+pub fn rekey(path: &Path, old: &[u8; KEY_LEN], new: &[u8; KEY_LEN]) -> Result<(), AiError> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let store = VectorStore::try_open(&bytes, old)
+        .ok_or_else(|| AiError::Backend("sidecar does not open with the previous key".into()))?;
+    save(path, &store, new)
+}
+
 /// Engine-free cleanup: drops every record `keep` rejects, without needing the
 /// active model (works while AI is off or the engine is not loaded). Returns
 /// whether the file changed. A missing, unreadable or foreign-keyed file is left
@@ -267,6 +299,41 @@ mod tests {
         for cut in [0usize, 1, 5, bytes.len().saturating_sub(2)] {
             assert!(VectorStore::deserialize(&bytes[..cut]).is_err(), "cut={cut} must Err, not panic");
         }
+    }
+
+    #[test]
+    fn rekey_keeps_the_records_under_the_new_key_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = ([4u8; crypto::KEY_LEN], [5u8; crypto::KEY_LEN]);
+        let path = store_path(dir.path(), "device-uuid-1");
+        save(&path, &sample(), &old).unwrap();
+        assert_eq!(sidecar_state(&path, &new), SidecarState::Unreadable);
+        rekey(&path, &old, &new).unwrap();
+        assert_eq!(sidecar_state(&path, &new), SidecarState::Readable);
+        assert_eq!(sidecar_state(&path, &old), SidecarState::Unreadable);
+        assert_eq!(load(&path, &new, "mid", 3).records, sample().records);
+    }
+
+    #[test]
+    fn rekey_of_a_missing_file_is_a_noop_and_of_a_foreign_one_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = ([4u8; crypto::KEY_LEN], [5u8; crypto::KEY_LEN]);
+        let path = store_path(dir.path(), "device-uuid-1");
+        rekey(&path, &old, &new).unwrap();
+        assert_eq!(sidecar_state(&path, &new), SidecarState::Missing);
+
+        save(&path, &sample(), &[9u8; crypto::KEY_LEN]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(rekey(&path, &old, &new).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "left as it was");
+    }
+
+    #[test]
+    fn sidecar_state_of_damaged_bytes_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path(), "device-uuid-1");
+        std::fs::write(&path, b"not a vec file").unwrap();
+        assert_eq!(sidecar_state(&path, &[4u8; crypto::KEY_LEN]), SidecarState::Unreadable);
     }
 
     #[test]
