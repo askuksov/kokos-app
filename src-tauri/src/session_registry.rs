@@ -2,6 +2,9 @@
 //! the keychain uses). One entry is `active`; commands with no explicit
 //! `vault_id` operate on it. Dep-free `Vec` backing: N is a handful, so linear
 //! scans are cheaper than pulling in a map crate and churning the MSRV policy.
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
+
 use kokos_core::session::Session;
 
 pub type VaultId = String;
@@ -142,6 +145,33 @@ impl SessionRegistry {
     }
 }
 
+/// Audits, saves and locks every open vault. Locking never depends on the
+/// audit or the save succeeding: a panic in one vault's save is contained, and
+/// a poisoned registry is locked without touching the vaults' contents, which
+/// may be half-changed.
+pub fn lock_all_vaults(sessions: &Mutex<SessionRegistry>) {
+    match sessions.lock() {
+        Ok(mut reg) => {
+            for s in reg.iter_mut() {
+                if let Some(v) = s.vault.as_mut() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let _ = kokos_core::vault::save_with_audit(v, "lock", None);
+                    }));
+                }
+            }
+            reg.lock_all();
+        }
+        Err(poisoned) => poisoned.into_inner().lock_all(),
+    }
+}
+
+/// Whether any session holds an unlocked vault, read even from a poisoned
+/// registry: the auto-lock watcher must still see the vault it has to lock.
+pub fn any_vault_open(sessions: &Mutex<SessionRegistry>) -> bool {
+    let reg = crate::state::lock_recovered(sessions);
+    reg.entries.iter().any(|e| e.session.vault.is_some())
+}
+
 impl Default for SessionRegistry {
     fn default() -> Self {
         Self::new()
@@ -253,6 +283,56 @@ mod tests {
         r.lock_all();
         r.insert("/a".into(), Session::new());
         assert!(r.contains("/a") && r.contains("/b"), "both remain present after a single-vault unlock");
+    }
+
+    /// A registry holding one really open vault, behind a mutex.
+    fn open_vault_registry(dir: &std::path::Path) -> Mutex<SessionRegistry> {
+        let fast = kokos_core::crypto::Argon2Params { memory_kib: 19_456, time_cost: 2, parallelism: 1 };
+        let path = dir.join("v.kokos");
+        let v = kokos_core::vault::create(&path, b"pw", "", fast, None).unwrap();
+        let mut s = Session::new();
+        s.vault = Some(v);
+        let mut r = SessionRegistry::new();
+        r.insert("/v".into(), s);
+        Mutex::new(r)
+    }
+
+    fn poison(m: &Mutex<SessionRegistry>) {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = m.lock().unwrap();
+            panic!("poison the registry");
+        }));
+        assert!(r.is_err());
+        assert!(m.is_poisoned());
+    }
+
+    #[test]
+    fn lock_all_vaults_audits_and_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = open_vault_registry(dir.path());
+        assert!(any_vault_open(&m));
+        lock_all_vaults(&m);
+        assert!(!any_vault_open(&m));
+        let v = kokos_core::vault::open(&dir.path().join("v.kokos"), b"pw", None).unwrap();
+        assert_eq!(kokos_core::audit::list(&v.conn, 1).unwrap()[0].event, "lock");
+    }
+
+    #[test]
+    fn a_poisoned_registry_is_still_locked_but_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = open_vault_registry(dir.path());
+        let before = std::fs::read(dir.path().join("v.kokos")).unwrap();
+        poison(&m);
+        assert!(any_vault_open(&m), "the open vault must be visible through the poison");
+        let epoch = crate::state::lock_recovered(&m).lock_epoch();
+        lock_all_vaults(&m);
+        assert!(!any_vault_open(&m));
+        assert_ne!(crate::state::lock_recovered(&m).lock_epoch(), epoch);
+        assert_eq!(
+            std::fs::read(dir.path().join("v.kokos")).unwrap(),
+            before,
+            "a possibly half-changed vault must not be written"
+        );
     }
 
     #[test]

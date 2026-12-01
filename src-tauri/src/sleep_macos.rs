@@ -4,7 +4,7 @@
 #[cfg(target_os = "macos")]
 pub fn install(handle: tauri::AppHandle) {
     use crate::state::AppState;
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
     use block2::RcBlock;
     use objc2_app_kit::{NSWorkspace, NSWorkspaceWillSleepNotification};
     use objc2_foundation::NSNotification;
@@ -12,23 +12,13 @@ pub fn install(handle: tauri::AppHandle) {
 
     let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
         let st = handle.state::<AppState>();
-        let want = st.settings.lock().map(|s| s.lock_on_sleep).unwrap_or(false);
+        let want = crate::state::lock_recovered(&st.settings).lock_on_sleep;
         if want {
             // Lock every open vault, not just the active tab: same as the
             // idle auto-lock in lib.rs. The "lock" audit row is not a content
             // change, so `save_with_audit` keeps the sync revision as is; a bump
             // here could make a stale local copy win over a newer remote one.
-            if let Ok(mut reg) = st.sessions.lock() {
-                for s in reg.iter_mut() {
-                    if let Some(v) = s.vault.as_mut() {
-                        let _ = kokos_core::vault::save_with_audit(v, "lock", None);
-                    }
-                }
-                reg.lock_all();
-                drop(reg);
-                let _ = handle.emit("vault-locked", serde_json::json!({ "vault_id": null }));
-                crate::nmh::invalidate_confirms(&handle);
-            }
+            let _ = crate::commands::lock_all_sessions(&handle);
         }
     });
     unsafe {

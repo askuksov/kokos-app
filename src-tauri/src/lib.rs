@@ -314,26 +314,21 @@ pub fn run() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let st = handle.state::<state::AppState>();
-                let minutes = st.settings.lock().map(|s| s.auto_lock_minutes).unwrap_or(0);
-                let elapsed = st
-                    .last_activity
-                    .lock()
-                    .map(|t| t.elapsed())
-                    .unwrap_or_default();
-                let any_open = st
-                    .sessions
-                    .lock()
-                    .map(|reg| {
-                        reg.open_paths()
-                            .iter()
-                            .any(|id| reg.get(id).map(|s| s.vault.is_some()).unwrap_or(false))
-                    })
-                    .unwrap_or(false);
-                if autolock::should_lock(any_open, elapsed, minutes) {
-                    let _ = commands::lock_all_sessions(&handle);
-                }
-                tray::sync(&handle);
+                // This thread is the only auto-lock there is: a panic in one
+                // tick must neither end it nor leave the vaults open.
+                autolock::run_tick(
+                    || {
+                        let st = handle.state::<state::AppState>();
+                        let minutes = state::lock_recovered(&st.settings).auto_lock_minutes;
+                        let elapsed = state::lock_recovered(&st.last_activity).elapsed();
+                        let any_open = session_registry::any_vault_open(&st.sessions);
+                        autolock::should_lock(any_open, elapsed, minutes)
+                    },
+                    || {
+                        let _ = commands::lock_all_sessions(&handle);
+                    },
+                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tray::sync(&handle)));
             });
 
             sleep_macos::install(app.handle().clone());
