@@ -147,12 +147,13 @@ fn presence(acct: &str) -> Presence {
     }
 }
 
-/// Whether the store certainly holds no entry for `acct`. Deleting one is then
-/// a success even if keyring reports an error, as it does with no secret
-/// service or no default collection.
+/// Whether the store answered that it holds no entry for `acct`. Deleting one
+/// is then a success even if keyring reports an error, as it does with no
+/// default collection. A store that cannot be reached proves nothing: an entry
+/// saved earlier may still be there, so the deletion has failed.
 #[cfg(target_os = "linux")]
 fn absent(acct: &str) -> bool {
-    presence(acct) == Presence::No
+    matches!(search(acct), Ok(m) if !m.unlocked && !m.locked)
 }
 
 /// The other backends report a missing entry as `NoEntry`.

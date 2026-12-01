@@ -1273,7 +1273,10 @@ fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) -> bo
     // the user never enabled.
     let mut current = requires_keyfile || keyring != Presence::Unknown;
     if ops.delete_keyring {
-        current &= crate::keyring_store::delete(path).is_ok();
+        // Run for every vault that has a key file now, so a Linux system without
+        // a secret service must not warn about a copy it cannot have.
+        let nothing_there = cfg!(target_os = "linux") && keyring == Presence::No;
+        current &= crate::keyring_store::delete(path).is_ok() || nothing_there;
     }
     if ops.delete_biometric {
         // Fails by definition where there is no Touch ID.
