@@ -25,6 +25,10 @@ idna = "=1.1.0"
 keepass = "0.8.7"
 csv = "1"
 
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK for opening a key file (keyfile.rs). Already locked, 0 new entries.
+libc = "0.2"
+
 [dev-dependencies]
 rpassword = "7"
 tempfile = "3"

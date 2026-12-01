@@ -1631,14 +1631,20 @@ fn path_matches_any(path: &str, known: &[String]) -> bool {
 /// be a known vault file. The general `allowed_paths` set is not enough: it
 /// also holds vaults from recent files and files picked for reading, such as
 /// key files and attachment sources, none of which may be overwritten.
-fn ensure_write_target(app: &tauri::AppHandle, state: &AppState, path: &str) -> CmdResult<()> {
-    if !crate::paths::take(&state.write_targets, path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
-    if is_known_vault_path(app, state, path) {
+/// The write itself goes through the returned grant, which is bound to the
+/// picked directory, never through `path`.
+fn ensure_write_target(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    path: &str,
+) -> CmdResult<crate::paths::safe_io::WriteGrant> {
+    let grant = crate::paths::take_write_grant(&state.write_targets, path)
+        .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
+    // The path the write is bound to, not `path`, which may resolve elsewhere by now.
+    if is_known_vault_path(app, state, &grant.path().to_string_lossy()) {
         return Err(VaultError::AlreadyExists.to_string());
     }
-    Ok(())
+    Ok(grant)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3717,9 +3723,8 @@ pub async fn upload_attachment(
     entry_id: String,
     path: String,
 ) -> CmdResult<AttachmentMetaDto> {
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    let picked = crate::paths::resolve_allowed(&state.allowed_paths, &path)
+        .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
     let (vid, mut v) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let vid = resolve_vault_id(&reg, vault_id.as_deref())?;
@@ -3733,10 +3738,10 @@ pub async fn upload_attachment(
     let (v, result) = tauri::async_runtime::spawn_blocking(move || {
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<kokos_core::attachments::AttachmentMeta, VaultError> {
-            // Open once; type/size are judged on the handle and the read is
-            // capped, so a file swapped or grown after the allowlist check
-            // cannot cause an oversized read.
-            let data = crate::paths::safe_io::read_regular_capped(&path, kokos_core::attachments::MAX_ATTACHMENT_SIZE as u64)?
+            // Opens exactly the authorised file, once; type/size are judged on
+            // the handle and the read is capped, so a file swapped or grown
+            // after the allowlist check cannot cause an oversized read.
+            let data = crate::paths::safe_io::read_picked_capped(&picked, kokos_core::attachments::MAX_ATTACHMENT_SIZE as u64)?
                 .ok_or(VaultError::AttachmentTooLarge)?;
             let filename = Path::new(&path)
                 .file_name()
@@ -3774,7 +3779,7 @@ pub async fn download_attachment(
     id: String,
     path: String,
 ) -> CmdResult<()> {
-    ensure_write_target(&app, &state, &path)?;
+    let grant = ensure_write_target(&app, &state, &path)?;
     let data = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let rid = resolve_vault_id(&reg, vault_id.as_deref())?;
@@ -3784,7 +3789,7 @@ pub async fn download_attachment(
             .map_err(|e| e.to_string())?
             .data
     };
-    tauri::async_runtime::spawn_blocking(move || write_owner_only(&path, &data))
+    tauri::async_runtime::spawn_blocking(move || grant.write(&data))
         .await
         .map_err(spawn_blocking_failed)?
         .map_err(|e| e.to_string())?;
@@ -3922,15 +3927,21 @@ pub async fn pick_folder(state: State<'_, AppState>) -> CmdResult<Option<String>
 
 /// Save-file picker for a write destination (attachment download, exports,
 /// Drive restore), seeded with `default_name`. Adds the chosen path to the
-/// one-shot `write_targets` set consumed by `ensure_write_target`, and to the
-/// general allowlist so a restored vault can then be opened from it.
+/// one-shot `write_targets` consumed by `ensure_write_target`, bound to its
+/// directory from here on, and to the general allowlist so a restored vault
+/// can then be opened from it.
 #[tauri::command]
 pub async fn pick_save_path(state: State<'_, AppState>, default_name: String) -> CmdResult<Option<String>> {
     let handle = rfd::AsyncFileDialog::new().set_file_name(&default_name).save_file().await;
     let Some(h) = handle else { return Ok(None) };
     let raw = h.path().to_string_lossy().to_string();
     crate::paths::allow(&state.allowed_paths, &raw);
-    crate::paths::allow(&state.write_targets, &raw);
+    let dest = PathBuf::from(&raw);
+    let grant = tauri::async_runtime::spawn_blocking(move || crate::paths::safe_io::WriteGrant::new(&dest))
+        .await
+        .map_err(spawn_blocking_failed)?
+        .map_err(|e| e.to_string())?;
+    crate::paths::add_write_grant(&state.write_targets, grant);
     Ok(Some(raw))
 }
 
@@ -3947,7 +3958,7 @@ fn write_owner_only(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 /// endpoints in the set).
 #[tauri::command]
 pub async fn export_json(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>, path: String, ids: Option<Vec<String>>) -> CmdResult<()> {
-    ensure_write_target(&app, &state, &path)?;
+    let grant = ensure_write_target(&app, &state, &path)?;
     let (vid, v) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let vid = resolve_vault_id(&reg, vault_id.as_deref())?;
@@ -3963,7 +3974,7 @@ pub async fn export_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
         let outcome = (|| -> Result<(), kokos_core::error::VaultError> {
             let bundle = kokos_core::portable::export(&v.conn, ids.as_deref(), env!("CARGO_PKG_VERSION"), now)?;
             let json = kokos_core::portable::to_json(&bundle)?;
-            write_owner_only(&path, json.as_bytes()).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
+            grant.write(json.as_bytes()).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
             let _ = v.audit("exported", Some(&format!("json:{}", bundle.data.entries.len())));
             Ok(())
         })();
@@ -3987,7 +3998,7 @@ pub async fn export_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
 /// session state), then copies the file byte-for-byte to `path`.
 #[tauri::command]
 pub async fn export_vault_copy(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>, path: String) -> CmdResult<()> {
-    ensure_write_target(&app, &state, &path)?;
+    let grant = ensure_write_target(&app, &state, &path)?;
     let (vid, mut v) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let vid = resolve_vault_id(&reg, vault_id.as_deref())?;
@@ -4002,7 +4013,7 @@ pub async fn export_vault_copy(app: tauri::AppHandle, state: State<'_, AppState>
         let outcome = (|| -> Result<(), kokos_core::error::VaultError> {
             if let (Ok(src), Ok(dst)) = (
                 crate::paths::normalise(&v.path),
-                crate::paths::normalise(std::path::Path::new(&path)),
+                crate::paths::normalise(&grant.path()),
             ) {
                 if src == dst {
                     return Err(kokos_core::error::VaultError::AlreadyExists);
@@ -4011,10 +4022,10 @@ pub async fn export_vault_copy(app: tauri::AppHandle, state: State<'_, AppState>
             vault::save(&mut v)?;
             // Ciphertext copy goes through the same atomic owner-only writer
             // as the other exports (no pathname-based copy onto the destination).
-            let bytes = crate::paths::safe_io::read_regular_capped(&v.path.to_string_lossy(), crate::paths::safe_io::MAX_VAULT_COPY_SIZE)
+            let bytes = crate::paths::safe_io::read_regular_capped(&v.path, crate::paths::safe_io::MAX_VAULT_COPY_SIZE)
                 .map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?
                 .ok_or_else(|| kokos_core::error::VaultError::Io("vault file is not a regular file or is too large".to_string()))?;
-            write_owner_only(&path, &bytes).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
+            grant.write(&bytes).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
             let _ = v.audit("exported", Some("kokos-copy"));
             Ok(())
         })();
@@ -4050,9 +4061,8 @@ fn import_file_within_cap(path: &str, max: u64) -> std::io::Result<bool> {
 /// call `vault::save`).
 #[tauri::command]
 pub async fn import_json(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>, path: String) -> CmdResult<kokos_core::portable::ImportReport> {
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    let picked = crate::paths::resolve_allowed(&state.allowed_paths, &path)
+        .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
     if !import_file_within_cap(&path, 100 * 1024 * 1024)
         .map_err(|e| VaultError::Io(e.to_string()).to_string())?
     {
@@ -4072,7 +4082,7 @@ pub async fn import_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<kokos_core::portable::ImportReport, kokos_core::error::VaultError> {
             // Open once + capped read (the pre-check above is only a fast fail).
-            let raw_bytes = crate::paths::safe_io::read_regular_capped(&path, 100 * 1024 * 1024)
+            let raw_bytes = crate::paths::safe_io::read_picked_capped(&picked, 100 * 1024 * 1024)
                 .map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?
                 .ok_or(kokos_core::error::VaultError::ImportUnsupported)?;
             let raw = String::from_utf8(raw_bytes).map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?;
@@ -4107,9 +4117,8 @@ pub async fn import_json(app: tauri::AppHandle, state: State<'_, AppState>, vaul
 /// is zeroized when the closure's `Zeroizing` drops.
 #[tauri::command]
 pub async fn import_kdbx(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>, path: String, password: String) -> CmdResult<kokos_core::portable::ImportReport> {
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    let picked = crate::paths::resolve_allowed(&state.allowed_paths, &path)
+        .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
     if !import_file_within_cap(&path, kokos_core::kdbx::MAX_KDBX_SIZE as u64)
         .map_err(|e| VaultError::Io(e.to_string()).to_string())?
     {
@@ -4129,7 +4138,7 @@ pub async fn import_kdbx(app: tauri::AppHandle, state: State<'_, AppState>, vaul
     let (v, result) = tauri::async_runtime::spawn_blocking(move || {
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<kokos_core::portable::ImportReport, kokos_core::error::VaultError> {
-            let bytes = crate::paths::safe_io::read_regular_capped(&path, kokos_core::kdbx::MAX_KDBX_SIZE as u64)
+            let bytes = crate::paths::safe_io::read_picked_capped(&picked, kokos_core::kdbx::MAX_KDBX_SIZE as u64)
                 .map_err(|e| kokos_core::error::VaultError::Io(e.to_string()))?
                 .ok_or(kokos_core::error::VaultError::KdbxTooLarge)?;
             let tree = kokos_core::kdbx::open(&bytes, &password)?;
@@ -4168,9 +4177,8 @@ pub async fn import_browser_csv(
     path: String,
 ) -> CmdResult<kokos_core::browser_csv::BrowserImportReport> {
     use kokos_core::browser_csv::MAX_BROWSER_CSV_SIZE;
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    let picked = crate::paths::resolve_allowed(&state.allowed_paths, &path)
+        .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
     if !import_file_within_cap(&path, MAX_BROWSER_CSV_SIZE as u64)
         .map_err(|e| VaultError::Io(e.to_string()).to_string())?
     {
@@ -4190,7 +4198,7 @@ pub async fn import_browser_csv(
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<kokos_core::browser_csv::BrowserImportReport, VaultError> {
             let bytes = zeroize::Zeroizing::new(
-                crate::paths::safe_io::read_regular_capped(&path, MAX_BROWSER_CSV_SIZE as u64)
+                crate::paths::safe_io::read_picked_capped(&picked, MAX_BROWSER_CSV_SIZE as u64)
                     .map_err(|e| VaultError::Io(e.to_string()))?
                     .ok_or(VaultError::BrowserCsvTooLarge)?,
             );
@@ -4230,9 +4238,8 @@ pub async fn import_bitwarden(
     path: String,
 ) -> CmdResult<kokos_core::bitwarden::BitwardenImportReport> {
     use kokos_core::bitwarden::MAX_BITWARDEN_EXPORT_SIZE;
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
-        return Err(VaultError::PathNotAllowed.to_string());
-    }
+    let picked = crate::paths::resolve_allowed(&state.allowed_paths, &path)
+        .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
     if !import_file_within_cap(&path, MAX_BITWARDEN_EXPORT_SIZE as u64)
         .map_err(|e| VaultError::Io(e.to_string()).to_string())?
     {
@@ -4252,7 +4259,7 @@ pub async fn import_bitwarden(
         let now = kokos_core::db::now_unix();
         let outcome = (|| -> Result<kokos_core::bitwarden::BitwardenImportReport, VaultError> {
             let bytes = zeroize::Zeroizing::new(
-                crate::paths::safe_io::read_regular_capped(&path, MAX_BITWARDEN_EXPORT_SIZE as u64)
+                crate::paths::safe_io::read_picked_capped(&picked, MAX_BITWARDEN_EXPORT_SIZE as u64)
                     .map_err(|e| VaultError::Io(e.to_string()))?
                     .ok_or(VaultError::BitwardenTooLarge)?,
             );
@@ -6902,7 +6909,7 @@ pub async fn gdrive_restore_download(
     file_id: String,
     local_path: String,
 ) -> CmdResult<()> {
-    ensure_write_target(&app, &state, &local_path)?;
+    let grant = ensure_write_target(&app, &state, &local_path)?;
     let refresh = {
         let pr = state.pending_restore.lock().map_err(|e| e.to_string())?;
         let p = pr.as_ref().ok_or("restore session expired".to_string())?;
@@ -6912,11 +6919,10 @@ pub async fn gdrive_restore_download(
         p.refresh_token.clone()
     };
     let fid = file_id.clone();
-    let lp = local_path.clone();
     let rotated = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
         let client = crate::gdrive::api::DriveClient::new(&refresh, crate::gdrive::api::FILE_NAME)?;
         let bytes = client.download(&fid)?;
-        write_owner_only(&lp, &bytes).map_err(|e| e.to_string())?;
+        grant.write(&bytes).map_err(|e| e.to_string())?;
         Ok(client.rotated_refresh().map(|s| s.to_string()))
     })
     .await
