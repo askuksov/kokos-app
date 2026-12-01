@@ -34,6 +34,8 @@ pub struct KdbxEntry {
     pub totp_key: Option<String>,
     pub custom: Vec<KdbxField>,
     pub binaries: Vec<KdbxBinary>,
+    /// Attachments the parser saw but could not read; see `lower_binaries`.
+    pub unread_binaries: usize,
     pub tags: Vec<String>,
 }
 
@@ -48,6 +50,7 @@ impl std::fmt::Debug for KdbxEntry {
             .field("totp_raw", &self.totp_raw.as_ref().map(|_| "<redacted>"))
             .field("custom", &self.custom)
             .field("binaries_count", &self.binaries.len())
+            .field("unread_binaries", &self.unread_binaries)
             .field("tags", &self.tags)
             .finish()
     }
@@ -187,6 +190,7 @@ fn lower_entry(e: &keepass::db::Entry) -> KdbxEntry {
         totp_key,
         custom,
         binaries: lower_binaries(e),
+        unread_binaries: e.binary_count,
         tags,
     }
 }
@@ -216,7 +220,8 @@ fn is_protected(v: &keepass::db::Value) -> bool {
 /// with a `// TODO reference into a binary field from the Meta` comment) and
 /// exposes no stable per-entry binary attachment field on `Entry`. So this
 /// always returns empty for this crate version; revisit if
-/// upstream adds the mapping.
+/// upstream adds the mapping. The vendored copy counts the references
+/// (`Entry::binary_count`), so the import can at least report them as skipped.
 fn lower_binaries(_e: &keepass::db::Entry) -> Vec<KdbxBinary> {
     vec![]
 }
@@ -381,6 +386,8 @@ fn import_entry(
             )?;
         }
     }
+    rep.skipped_attachments =
+        rep.skipped_attachments.saturating_add(u32::try_from(e.unread_binaries).unwrap_or(u32::MAX));
     for b in &e.binaries {
         match crate::attachments::add(tx, &entry_id, &b.filename, None, &b.data, now) {
             Ok(_) => {}
@@ -463,6 +470,7 @@ mod tests {
             totp_key: None,
             custom: vec![],
             binaries: vec![],
+            unread_binaries: 0,
             tags: vec![],
         }
     }
@@ -632,6 +640,34 @@ mod tests {
             .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn import_counts_attachments_the_parser_could_not_read() {
+        let conn = db::create_fresh().unwrap();
+        let mut two = entry("Two");
+        two.unread_binaries = 2;
+        let mut big = entry("One and one too big");
+        big.unread_binaries = 1;
+        big.binaries = vec![KdbxBinary {
+            filename: "big.bin".into(),
+            data: vec![0u8; crate::attachments::MAX_ATTACHMENT_SIZE + 1],
+        }];
+        let rep = import(&conn, &one(vec![two, big, entry("None")], vec![]), 1_000).unwrap();
+        assert_eq!(rep.entries, 3);
+        assert_eq!(rep.skipped_attachments, 4);
+    }
+
+    #[test]
+    fn lower_entry_counts_own_attachments_but_not_those_in_history() {
+        use keepass::db::{Entry, History};
+        let mut old = Entry::new();
+        old.binary_count = 5;
+        let mut e = Entry::new();
+        e.binary_count = 2;
+        e.history = Some(History { entries: vec![old] });
+        assert_eq!(lower_entry(&e).unread_binaries, 2);
+        assert_eq!(lower_entry(&Entry::new()).unread_binaries, 0);
     }
 
     #[test]
