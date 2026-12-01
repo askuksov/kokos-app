@@ -392,6 +392,7 @@ function AdHocFieldRow({
   const t = useT();
   const typeSelectId = useId();
   const templateSelectId = useId();
+  const securitySelectId = useId();
 
   if (!row.customChosen) {
     return (
@@ -443,6 +444,7 @@ function AdHocFieldRow({
       {entryType === "wifi" && row.name === WIFI_SECURITY_FIELD_NAME ? (
         <div className="kv-float has-value">
           <select
+            id={securitySelectId}
             className="kv-input"
             value={row.value}
             disabled={disabled}
@@ -454,7 +456,7 @@ function AdHocFieldRow({
               </option>
             ))}
           </select>
-          <label>{t("editor.valueLabel")}</label>
+          <label htmlFor={securitySelectId}>{t("editor.valueLabel")}</label>
         </div>
       ) : row.is_protected ? (
         <PasswordRow label={t("editor.valueLabel")} value={row.value} onChange={onChange} disabled={disabled} trailing={trailing} />
@@ -497,6 +499,7 @@ function EditableFieldRow({
   entryType: EntryType;
 }) {
   const t = useT();
+  const securitySelectId = useId();
   const generatorTrigger =
     row.field_type === "secret" && row.template_id === "tpl_password" ? (
       <button
@@ -556,6 +559,7 @@ function EditableFieldRow({
     return (
       <div className="kv-float has-value">
         <select
+          id={securitySelectId}
           className="kv-input"
           value={row.value}
           disabled={disabled}
@@ -567,7 +571,7 @@ function EditableFieldRow({
             </option>
           ))}
         </select>
-        <label>{row.name}</label>
+        <label htmlFor={securitySelectId}>{row.name}</label>
       </div>
     );
   }

@@ -13,6 +13,8 @@ interface PasswordFieldProps {
   disabled?: boolean;
   autoComplete?: string;
   id?: string;
+  /** Names the input where no label element does. */
+  ariaLabel?: string;
   /**
    * The value spans lines (an SSH key): edit it in a textarea, which shows a
    * mask and is read-only until revealed, since it cannot hide what it holds
@@ -29,6 +31,7 @@ export function PasswordField({
   disabled,
   autoComplete,
   id,
+  ariaLabel,
   multiline,
 }: PasswordFieldProps) {
   const t = useT();
@@ -45,6 +48,7 @@ export function PasswordField({
           id={inputId}
           className="kv-input"
           style={{ paddingRight: 40 }}
+          aria-label={ariaLabel}
           value={revealed ? textareaValue(value) : value && MULTILINE_MASK}
           readOnly={!revealed}
           onChange={(e) => onChange(e.target.value)}
@@ -60,6 +64,7 @@ export function PasswordField({
           id={inputId}
           className="kv-input"
           style={{ paddingRight: 40 }}
+          aria-label={ariaLabel}
           type={revealed ? "text" : "password"}
           value={value}
           onChange={(e) => onChange(e.target.value)}

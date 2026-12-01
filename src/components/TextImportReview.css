@@ -331,9 +331,12 @@
   cursor: pointer;
 }
 .kv-foldercombo-opt:hover,
-.kv-foldercombo-opt:focus-visible {
+.kv-foldercombo-opt.is-active {
   background: var(--bg-hover);
-  outline: none;
+}
+.kv-foldercombo-opt.is-active {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
 }
 .kv-foldercombo-create {
   color: var(--accent);
@@ -393,7 +396,7 @@
   padding: 8px 11px;
 }
 .kv-textimport .kv-input:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 .kv-textimport .kv-input:disabled {

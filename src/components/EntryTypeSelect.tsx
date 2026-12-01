@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
+import { useListbox } from "../hooks/useListbox";
 import { ENTRY_TYPES, entryTypeMeta, type EntryType } from "../lib/entryTypes";
 import { useT } from "../state/LangContext";
 import "./EntryTypeSelect.css";
@@ -20,40 +21,29 @@ export function EntryTypeSelect({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const labelId = useId();
 
-  useEffect(() => {
-    if (!open) return;
-    function onPointerDown(e: PointerEvent) {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
-    }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    }
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [open]);
+  const listbox = useListbox({
+    open,
+    onOpen: () => setOpen(true),
+    onClose: () => setOpen(false),
+    rootRef,
+    triggerRef,
+    count: ENTRY_TYPES.length,
+    selected: ENTRY_TYPES.indexOf(value),
+    onChoose: (i) => onChange(ENTRY_TYPES[i]),
+  });
 
   const current = entryTypeMeta(value);
 
   return (
-    <div className={(hideLabel ? "" : "kv-float has-value ") + "kv-typeselect"} ref={rootRef}>
+    <div className={(hideLabel ? "" : "kv-float has-value ") + "kv-typeselect"} ref={rootRef} {...listbox.rootProps}>
       <button
         type="button"
         ref={triggerRef}
         id={hideLabel ? undefined : labelId}
         className="kv-input kv-typeselect-trigger"
         disabled={disabled}
-        aria-haspopup="listbox"
-        aria-expanded={open}
         aria-label={hideLabel ? t("editor.type") : undefined}
-        onClick={() => setOpen((o) => !o)}
+        {...listbox.triggerProps}
       >
         <span className="kv-typeselect-dot" style={{ background: current.color }} aria-hidden="true" />
         <span className="kv-typeselect-current">{t(current.labelKey)}</span>
@@ -61,22 +51,15 @@ export function EntryTypeSelect({
       </button>
       {hideLabel ? null : <label htmlFor={labelId}>{t("editor.type")}</label>}
       {open ? (
-        <div className="kv-typeselect-pop" role="listbox" aria-label={t("editor.type")}>
+        <div className="kv-typeselect-pop" aria-label={t("editor.type")} {...listbox.listProps}>
           {ENTRY_TYPES.map((et, i) => {
             const meta = entryTypeMeta(et);
             return (
               <button
                 key={et}
-                type="button"
-                role="option"
                 aria-selected={et === value}
-                autoFocus={i === 0}
                 className={"kv-typeselect-option" + (et === value ? " is-active" : "")}
-                onClick={() => {
-                  onChange(et);
-                  setOpen(false);
-                  triggerRef.current?.focus();
-                }}
+                {...listbox.optionProps(i)}
               >
                 <span className="kv-typeselect-dot" style={{ background: meta.color }} aria-hidden="true" />
                 {t(meta.labelKey)}

@@ -42,7 +42,7 @@
   padding: 8px 11px;
 }
 .kv-settings .kv-input:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 .kv-settings .kv-input:disabled {
@@ -107,6 +107,11 @@
 .kv-grip:hover {
   color: var(--text-1);
   background: var(--bg-hover);
+}
+.kv-grip:focus-visible {
+  color: var(--text-1);
+  outline: 2px solid transparent;
+  box-shadow: 0 0 0 2px var(--accent-glow);
 }
 .kv-grip:active {
   cursor: grabbing;

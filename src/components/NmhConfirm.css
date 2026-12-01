@@ -81,7 +81,7 @@
   -webkit-appearance: none;
 }
 .kv-nmh-vault-select:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 

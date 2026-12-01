@@ -61,7 +61,7 @@
   color: var(--on-accent);
 }
 .kv-settings-seg-btn:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 
@@ -95,7 +95,7 @@
   -webkit-appearance: none;
 }
 .kv-settings-select:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 
@@ -268,7 +268,7 @@
   color: var(--accent);
 }
 .kv-settings-tab:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 .kv-settings-panel {

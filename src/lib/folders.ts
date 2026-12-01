@@ -44,3 +44,20 @@ export function flattenFolderNodes(nodes: FolderNode[], depth = 0): FlatFolderNo
 export function flattenFolders(nodes: FolderNode[]): FlatFolder[] {
   return flattenFolderNodes(nodes).map(({ node, depth }) => ({ id: node.id, name: node.name, depth }));
 }
+
+export interface FolderPosition {
+  parent: FolderNode | null;
+  siblings: FolderNode[];
+  index: number;
+}
+
+/** Where `id` sits in the tree: its parent (null at the top) and its place among its siblings. */
+export function locateFolder(nodes: FolderNode[], id: string, parent: FolderNode | null = null): FolderPosition | null {
+  const index = nodes.findIndex((n) => n.id === id);
+  if (index >= 0) return { parent, siblings: nodes, index };
+  for (const n of nodes) {
+    const found = locateFolder(n.children, id, n);
+    if (found) return found;
+  }
+  return null;
+}
