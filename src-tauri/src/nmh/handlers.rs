@@ -851,10 +851,14 @@ fn field_name_of(fields: &[kokos_core::entries::Field], id: &str) -> Option<Stri
 /// leak.
 /// Falls back to the entry's email when there is no username field, matching
 /// `logins::for_url` — an entry whose login is an email must not show an empty
-/// name in the prompt it is about to authorise.
+/// name in the prompt it is about to authorise. Blank values are skipped there
+/// and here alike.
 fn username_of(fields: &[kokos_core::entries::Field]) -> Option<String> {
     let by = |pred: &dyn Fn(&kokos_core::entries::Field) -> bool| {
-        fields.iter().find(|f| pred(f)).and_then(|f| f.value.clone())
+        fields
+            .iter()
+            .filter(|f| pred(f))
+            .find_map(|f| f.value.clone().filter(|v| !v.trim().is_empty()))
     };
     by(&|f| f.template_id.as_deref() == Some("tpl_username")).or_else(|| {
         by(&|f| f.template_id.as_deref() == Some("tpl_email") || f.field_type == "email")
@@ -3567,6 +3571,19 @@ mod anchor_tests {
 
         let typed = vec![mk_field("f-e", None, "Email", "email", false, Some("bob@example.com"))];
         assert_eq!(username_of(&typed).as_deref(), Some("bob@example.com"));
+    }
+
+    #[test]
+    fn username_of_skips_a_blank_username_and_keeps_the_value_untrimmed() {
+        for blank in ["", "  ", "\t\n", "\u{a0}"] {
+            let fields = vec![
+                mk_field("f-u", Some("tpl_username"), "Username", "text", false, Some(blank)),
+                mk_field("f-e", Some("tpl_email"), "Email", "email", false, Some(" ann@example.com ")),
+            ];
+            assert_eq!(username_of(&fields).as_deref(), Some(" ann@example.com "), "{blank:?}");
+        }
+        let blank = vec![mk_field("f-u", Some("tpl_username"), "Username", "text", false, Some(" "))];
+        assert!(username_of(&blank).is_none());
     }
 
     #[test]
