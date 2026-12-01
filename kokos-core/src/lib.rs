@@ -18,6 +18,7 @@ pub mod hibp;
 pub mod kdbx;
 pub mod portable;
 pub mod keyfile;
+mod login_match;
 pub mod logins;
 pub mod mcp_view;
 pub mod nmh_grants;

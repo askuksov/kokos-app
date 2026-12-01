@@ -460,6 +460,7 @@ export const en: Record<string, string> = {
   "settings.browserCsvErrTooLarge": "This file is too large to import.",
   "settings.browserCsvErrGeneric": "Import failed.",
   "settings.browserCsvErrBitwarden": "This is a Bitwarden export — use “Import from Bitwarden” instead.",
+  "settings.importErrTooManyItems": "This file has too many items to import (more than 50,000).",
   "settings.importBitwardenLabel": "Import from Bitwarden",
   "settings.importBitwardenHint": "An unencrypted .json or .csv export from Bitwarden: logins, secure notes, cards, identities and folders. Items already in this vault are skipped. Passkeys and organization collections are not imported.",
   "settings.importBitwardenBtn": "Choose file…",

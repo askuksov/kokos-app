@@ -1,5 +1,6 @@
 //! In-memory SQLite: the decrypted container lives here and nowhere else.
 
+pub(crate) mod fts;
 pub mod migrate;
 pub mod schema;
 mod wipe_alloc;
