@@ -15,6 +15,7 @@ import { useClipboard } from "../state/ClipboardContext";
 import { useTabs } from "../state/TabsContext";
 import { CopyToVaultDialog, copyTargets } from "./CopyToVaultDialog";
 import { EntryContextMenu } from "./EntryContextMenu";
+import { IconSvg } from "./IconSvg";
 import "./EntryList.css";
 
 function Monogram({ title }: { title: string }) {
@@ -62,20 +63,9 @@ function Icon({
   filled?: boolean;
 }) {
   return (
-    <svg
-      className={className}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill={filled ? "currentColor" : "none"}
-      stroke="currentColor"
-      strokeWidth={1.7}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} className={className} filled={filled}>
       <path d={ICON_PATHS[name]} />
-    </svg>
+    </IconSvg>
   );
 }
 

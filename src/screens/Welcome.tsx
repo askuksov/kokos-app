@@ -26,6 +26,7 @@ import { fileBasename, tildify } from "../lib/format";
 import { errorMessage, isUnlockSuperseded } from "../lib/errors";
 import { RestoreWizard } from "./RestoreWizard";
 import kokosLogo from "../assets/kokos-logo.png";
+import { IconSvg } from "../components/IconSvg";
 import "./Welcome.css";
 
 const DEFAULT_KDF = { memory_kib: 65536, time_cost: 3, parallelism: 4 };
@@ -86,20 +87,9 @@ function Icon({
   className?: string;
 }) {
   return (
-    <svg
-      className={className}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} className={className}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

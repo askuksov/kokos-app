@@ -6,6 +6,7 @@ import { useTabs } from "../state/TabsContext";
 import { useT } from "../state/LangContext";
 import type { EntrySummary, FolderNode, SemanticHit } from "../ipc/types";
 import { modKey } from "../lib/platform";
+import { IconSvg } from "./IconSvg";
 import "./CommandPalette.css";
 
 const ICON_PATHS = {
@@ -19,19 +20,9 @@ const ICON_PATHS = {
 
 function Icon({ name, size = 16 }: { name: keyof typeof ICON_PATHS; size?: number }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.7}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { cycleTheme, getThemeChoice } from "../lib/theme";
 import type { ThemeChoice } from "../lib/theme";
 import { useT } from "../state/LangContext";
+import { IconSvg } from "./IconSvg";
 
 const ICON_PATHS: Record<ThemeChoice, React.ReactNode> = {
   light: (
@@ -21,20 +22,9 @@ const ICON_PATHS: Record<ThemeChoice, React.ReactNode> = {
 
 function Icon({ name, className }: { name: ThemeChoice; className?: string }) {
   return (
-    <svg
-      className={className}
-      width={15}
-      height={15}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.7}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={15} className={className}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

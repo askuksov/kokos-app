@@ -11,6 +11,7 @@ import { useClipboard } from "../state/ClipboardContext";
 import { ThemeToggle } from "./ThemeToggle";
 import { SyncStatusIndicator } from "./SyncStatusIndicator";
 import { modKey } from "../lib/platform";
+import { IconSvg } from "./IconSvg";
 import "./Sidebar.css";
 
 const VIEWS: { id: View; labelKey: string; icon: SideIcon }[] = [
@@ -90,20 +91,9 @@ function Icon({
   className?: string;
 }) {
   return (
-    <svg
-      className={className}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} className={className}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 

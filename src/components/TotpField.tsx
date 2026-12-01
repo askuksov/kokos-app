@@ -3,6 +3,7 @@ import { totpCode } from "../ipc/commands";
 import { useClipboard } from "../state/ClipboardContext";
 import { useT } from "../state/LangContext";
 import { CountdownRing } from "./CountdownRing";
+import { IconSvg } from "./IconSvg";
 import "./TotpField.css";
 
 type TotpIcon = "shield" | "copy" | "check";
@@ -30,20 +31,9 @@ function Icon({
   className?: string;
 }) {
   return (
-    <svg
-      className={className}
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <IconSvg size={size} strokeWidth={strokeWidth} className={className}>
       {ICON_PATHS[name]}
-    </svg>
+    </IconSvg>
   );
 }
 
