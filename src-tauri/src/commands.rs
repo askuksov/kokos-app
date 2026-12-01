@@ -379,6 +379,20 @@ fn ensure_not_superseded(state: &AppState, epoch: u64) -> CmdResult<()> {
     }
 }
 
+/// `ensure_not_superseded` for an unlock that waits on a system prompt: also
+/// fails once the vault is open, or was unlocked another way since (see
+/// `SessionRegistry::unlock_mark`).
+fn ensure_unlock_wanted(state: &AppState, path: &str, epoch: u64, mark: u64) -> CmdResult<()> {
+    let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    if reg.lock_epoch() != epoch || reg.unlock_mark(path) != mark {
+        return Err(UNLOCK_SUPERSEDED.to_string());
+    }
+    match reg.get(path) {
+        Some(s) => ensure_no_vault_open(s),
+        None => Ok(()),
+    }
+}
+
 /// Wipes a vault whose unlock lost the race after its "unlock" audit row was
 /// saved: pairs that row with a "lock" one, like a lock-all would have, then
 /// drops the vault and its key. `save_with_audit` keeps the sync revision,
@@ -575,6 +589,14 @@ pub async fn open_vault(
         }
     };
     ensure_not_superseded(&state, epoch)?;
+    // A fast unlock of this vault can finish during the KDF. The copy read here
+    // must then not be written over what that session has already saved.
+    {
+        let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        if let Some(s) = reg.get(&path_for_recent) {
+            ensure_no_vault_open(s)?;
+        }
+    }
 
     let n = cfg_dir.as_ref().map(|dir| crate::auth_failures::take(dir, &path_for_recent)).unwrap_or(0);
     let detail = (n > 0).then(|| format!("{n} failed attempts since last success"));
@@ -1075,6 +1097,7 @@ pub async fn unlock_vault(
             s.vault = Some(v);
             s.last_path = None;
             s.last_header = None;
+            reg.note_unlock(&id);
             None
         }
     };
@@ -1237,25 +1260,32 @@ fn plan_reconcile(requires_keyfile: bool, has_keyring: bool, has_biometric: bool
 
 /// Thin executor: read the live presence flags, plan, then dispatch. Every
 /// call is best-effort — the re-key already succeeded, so a Keychain error
-/// here must not surface as a password-change failure.
-fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) {
-    let ops = plan_reconcile(
-        requires_keyfile,
-        crate::keyring_store::has(path),
-        crate::biometric_macos::has_biometric(path),
-    );
+/// here must not surface as a password-change failure. Returns `false` when a
+/// copy could not be rewritten or removed, or it is unknown whether there is
+/// one: it may no longer match the vault, and the user has to be told.
+/// Blocking; on Linux a locked keyring asks the user first.
+fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) -> bool {
+    use crate::keyring_store::Presence;
+    let keyring = crate::keyring_store::probe(path);
+    let has_biometric = crate::biometric_macos::has_biometric(path);
+    let ops = plan_reconcile(requires_keyfile, keyring == Presence::Yes, has_biometric);
+    // Nothing is stored for an unknown copy: that could turn on a fast unlock
+    // the user never enabled.
+    let mut current = requires_keyfile || keyring != Presence::Unknown;
     if ops.delete_keyring {
-        let _ = crate::keyring_store::delete(path);
+        current &= crate::keyring_store::delete(path).is_ok();
     }
     if ops.delete_biometric {
-        let _ = crate::biometric_macos::delete_biometric(path);
+        // Fails by definition where there is no Touch ID.
+        current &= crate::biometric_macos::delete_biometric(path).is_ok() || !has_biometric;
     }
     if ops.store_keyring {
-        let _ = crate::keyring_store::store(path, new_pw);
+        current &= crate::keyring_store::store(path, new_pw).is_ok();
     }
     if ops.store_biometric {
-        let _ = crate::biometric_macos::store_biometric(path, new_pw);
+        current &= crate::biometric_macos::store_biometric(path, new_pw).is_ok();
     }
+    current
 }
 
 /// Whether a rotation changed the vault's key file, as opposed to merely
@@ -1273,6 +1303,16 @@ fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) {
 /// `#[tauri::command]` body would otherwise be untestable by construction.
 fn keyfile_was_changed(action: &KeyfileActionDto) -> bool {
     matches!(action, KeyfileActionDto::Set { .. } | KeyfileActionDto::Remove)
+}
+
+/// What a successful `change_master_password` left behind.
+#[derive(Serialize)]
+pub struct MasterPasswordChange {
+    /// File name of the transient backup when it could not be deleted: that
+    /// copy still opens with the old credentials.
+    pub stale_backup: Option<String>,
+    /// `false` when a saved fast-unlock copy could not be brought in line.
+    pub fast_unlock_current: bool,
 }
 
 /// Async + spawn_blocking, not a plain `fn`: `vault::change_password` always
@@ -1297,9 +1337,6 @@ fn keyfile_was_changed(action: &KeyfileActionDto) -> bool {
 /// key-file vault) in the same blocking call, right before the change: the frontend's
 /// `verify_password` step alone would let a compromised WebView skip it and lock the owner
 /// out. This covers every rotation the command does, key file Set/Remove included.
-///
-/// Returns the file name of the transient backup when it could not be deleted: the change
-/// itself has happened, but that copy still opens with the old credentials.
 #[tauri::command]
 pub async fn change_master_password(
     app: tauri::AppHandle,
@@ -1310,7 +1347,7 @@ pub async fn change_master_password(
     new_password: String,
     new_hint: Option<String>,
     keyfile: KeyfileActionDto,
-) -> CmdResult<Option<String>> {
+) -> CmdResult<MasterPasswordChange> {
     ensure_keyfile_allowed(&state.allowed_paths, current_keyfile.as_deref())?;
     if let KeyfileActionDto::Set { path } | KeyfileActionDto::Resupply { path } = &keyfile {
         ensure_keyfile_allowed(&state.allowed_paths, Some(path))?;
@@ -1365,22 +1402,31 @@ pub async fn change_master_password(
         None
     };
 
-    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-    reg.get_mut(&vid)
-        .ok_or_else(|| "no_vault".to_string())?
-        .end_borrow(v);
-    drop(reg);
+    {
+        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        reg.get_mut(&vid)
+            .ok_or_else(|| "no_vault".to_string())?
+            .end_borrow(v);
+    }
 
     if !vectors_ok {
         crate::ai::spawn_index_repair(&app, Some(&vid));
     }
 
-    if let Some((path, requires_keyfile)) = reconcile {
-        reconcile_fast_unlock(&path, &pw_for_reconcile, requires_keyfile);
-    }
+    let fast_unlock_current = match reconcile {
+        Some((path, requires_keyfile)) => tauri::async_runtime::spawn_blocking(move || {
+            reconcile_fast_unlock(&path, &pw_for_reconcile, requires_keyfile)
+        })
+        .await
+        .unwrap_or(false),
+        None => true,
+    };
 
     let stale_backup = result.map_err(|e| e.to_string())?;
-    Ok(stale_backup.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
+    Ok(MasterPasswordChange {
+        stale_backup: stale_backup.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        fast_unlock_current,
+    })
 }
 
 /// Backend gate of `change_master_password`. The key file counts only when the
@@ -1694,11 +1740,13 @@ pub async fn pick_vault_path(
 /// Wired at three call sites: `create_vault`, `open_vault`, `unlock_vault`.
 /// The fast-unlock pair, `keychain_unlock` and `touchid_unlock`, deliberately
 /// still map their `VaultError` with a bare `.to_string()`. `keychain_unlock`
-/// reads a Secret Service item, which a strictly confined snap cannot reach —
-/// `packaging/snap/snapcraft.yaml` declares no `password-manager-service`
-/// plug — so the keychain affordance is not expected to come up there in the
-/// first place. `touchid_unlock` is macOS-only in effect (`biometric_macos`'s
-/// non-macOS twin is a stub), and snap does not exist on macOS, so the
+/// reads a Secret Service item, which a strictly confined snap reaches only
+/// through the `password-manager-service` plug. The plug is declared in
+/// `packaging/snap/snapcraft.yaml` but never auto-connects, so until the user
+/// runs `snap connect kokos:password-manager-service` the probe finds nothing
+/// and the keychain affordance does not come up there; once connected it can
+/// only come up for a vault that snap has already opened. `touchid_unlock` is
+/// macOS-only in effect (`biometric_macos`'s non-macOS twin is a stub), and snap does not exist on macOS, so the
 /// snap-flavoured explanation this function adds would never fire for it
 /// either way. Neither omission needs fixing; both are recorded here so the
 /// gap reads as a choice, not an oversight.
@@ -5120,6 +5168,7 @@ fn browser_ids_after_install(_current: &[String], id: &str) -> Vec<String> {
 pub struct NmhStatusDto {
     pub enabled: bool,
     pub running: bool,
+    pub name_taken: bool,
     pub chrome_registered: bool,
     pub firefox_registered: bool,
     pub host_path: Option<String>,
@@ -5163,6 +5212,7 @@ pub struct NmhStatusDto {
 pub fn nmh_status(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<NmhStatusDto> {
     let settings = state.settings.lock().map_err(|_| "internal".to_string())?.clone();
     let running = *state.nmh.core.running.lock().map_err(|_| "internal".to_string())?;
+    let name_taken = *state.nmh.core.name_taken.lock().map_err(|_| "internal".to_string())?;
     let (chrome_registered, firefox_registered) = match nmh_home() {
         Some(home) => (
             crate::nmh::manifest::is_installed(kokos_nmh::origin::Browser::Chrome, &home),
@@ -5175,6 +5225,7 @@ pub fn nmh_status(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResul
     Ok(NmhStatusDto {
         enabled: settings.nmh_enabled,
         running,
+        name_taken,
         chrome_registered,
         firefox_registered,
         host_path,
@@ -5613,7 +5664,9 @@ pub async fn keychain_enable(state: State<'_, AppState>, master_password: String
     };
     fast_unlock_keyfile_guard(requires_keyfile)?;
     let master_password = Zeroizing::new(master_password);
-    crate::keyring_store::store(&path, &master_password)
+    tauri::async_runtime::spawn_blocking(move || crate::keyring_store::store(&path, &master_password))
+        .await
+        .map_err(spawn_blocking_failed)?
         .map_err(|_| "fast_unlock_store_failed".to_string())?;
     let borrowed = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
@@ -5652,7 +5705,10 @@ pub async fn keychain_disable(state: State<'_, AppState>) -> CmdResult<()> {
             .to_string();
         (id, path)
     };
-    crate::keyring_store::delete(&path).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || crate::keyring_store::delete(&path))
+        .await
+        .map_err(spawn_blocking_failed)?
+        .map_err(|e| e.to_string())?;
     let borrowed = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         reg.get_mut(&id).and_then(|s| s.begin_borrow())
@@ -5679,13 +5735,16 @@ pub async fn keychain_disable(state: State<'_, AppState>) -> CmdResult<()> {
 /// `path` before querying the OS keyring. Allowlist-gated exactly like its
 /// `keychain_unlock` sibling: a path the Rust side never handed
 /// out returns `Ok(false)` (not an Err), so the button simply hides instead
-/// of surfacing an error for an arbitrary guessed path.
+/// of surfacing an error for an arbitrary guessed path. Off the main thread:
+/// on Linux the probe waits for a D-Bus reply.
 #[tauri::command]
-pub fn keychain_has(state: State<'_, AppState>, path: String) -> CmdResult<bool> {
+pub async fn keychain_has(state: State<'_, AppState>, path: String) -> CmdResult<bool> {
     if !crate::paths::is_allowed(&state.allowed_paths, &path) {
         return Ok(false);
     }
-    Ok(crate::keyring_store::has(&path))
+    tauri::async_runtime::spawn_blocking(move || crate::keyring_store::has(&path))
+        .await
+        .map_err(spawn_blocking_failed)
 }
 
 /// Fast-unlock: read the stored master password from the OS keyring and open
@@ -5709,17 +5768,29 @@ pub async fn keychain_unlock(
             ensure_no_vault_open(s)?;
         }
     }
+    // Before the fetch: it can wait on a system prompt for as long as the user
+    // likes, and a lock or an unlock by password meanwhile must still win.
+    let (epoch, mark) = {
+        let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        (reg.lock_epoch(), reg.unlock_mark(&path))
+    };
     let pw = {
-        let fetched = crate::keyring_store::fetch(&path).map_err(|e| e.to_string())?;
+        let key_path = path.clone();
+        let fetched = tauri::async_runtime::spawn_blocking(move || crate::keyring_store::fetch(&key_path))
+            .await
+            .map_err(spawn_blocking_failed)?
+            .map_err(|_| "fast_unlock_read_failed".to_string())?;
         Zeroizing::new(fetched.ok_or("no saved password")?.into_bytes())
     };
+    ensure_unlock_wanted(&state, &path, epoch, mark)?;
     let open_path = PathBuf::from(&path);
-    let epoch = lock_epoch(&state)?;
     let mut v = tauri::async_runtime::spawn_blocking(move || vault::open(&open_path, &pw, None))
         .await
         .map_err(spawn_blocking_failed)?
         .map_err(|e| e.to_string())?;
-    ensure_not_superseded(&state, epoch)?;
+    // Again after the KDF, before anything is written: a session opened
+    // meanwhile owns the file.
+    ensure_unlock_wanted(&state, &path, epoch, mark)?;
 
     let v = tauri::async_runtime::spawn_blocking(move || {
         let _ = v.audit("unlock", None);
@@ -5738,6 +5809,9 @@ pub async fn keychain_unlock(
         } else {
             if let Some(s) = reg.get(&path) {
                 ensure_no_vault_open(s)?;
+            }
+            if reg.unlock_mark(&path) != mark {
+                return Err(UNLOCK_SUPERSEDED.to_string());
             }
             let mut session = Session::new();
             session.vault = Some(v);
@@ -6388,6 +6462,19 @@ fn run_oauth_pkce() -> Result<String, String> {
         .ok_or("Google did not return a refresh_token (re-consent required)".to_string())
 }
 
+/// Save the Drive refresh_token off the async runtime: the credential store
+/// can wait on a system prompt. A failure is a stable token the front end
+/// translates; nothing is bound then, since a target without a stored token
+/// could never sync again after a restart.
+async fn store_gdrive_token(vault_path: &str, refresh: String) -> CmdResult<()> {
+    let vault_path = vault_path.to_string();
+    let refresh = Zeroizing::new(refresh);
+    tauri::async_runtime::spawn_blocking(move || crate::keyring_store::gdrive_store(&vault_path, &refresh))
+        .await
+        .map_err(spawn_blocking_failed)?
+        .map_err(|_| "gdrive_token_store_failed".to_string())
+}
+
 /// Run the Google Drive OAuth PKCE flow end-to-end for the currently open
 /// vault: bind a loopback listener, open the consent page once the port is
 /// known, block for the redirect, exchange the code, and persist the
@@ -6410,7 +6497,7 @@ pub async fn gdrive_connect(app: tauri::AppHandle, state: State<'_, AppState>, v
         .await
         .map_err(spawn_blocking_failed)??;
 
-    crate::keyring_store::gdrive_store(&vault_path, &refresh).map_err(|e| e.to_string())?;
+    store_gdrive_token(&vault_path, refresh).await?;
     crate::sync_config::save(
         &dir,
         &vault_path,
@@ -6442,11 +6529,19 @@ pub fn gdrive_connect_cancel() {
     OAUTH_CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Tear down the Gdrive sync target: drop the keyring refresh_token (best
-/// effort — a missing entry is not an error) and clear this vault's sync
-/// target back to `None`.
+/// What `gdrive_disconnect` managed to do.
+#[derive(Serialize)]
+pub struct GdriveDisconnect {
+    /// `false` when the saved refresh_token is still in the OS keyring.
+    pub token_removed: bool,
+}
+
+/// Tear down the Gdrive sync target: drop the keyring refresh_token (a missing
+/// entry is not an error) and clear this vault's sync target back to `None`.
+/// A token that cannot be removed, e.g. because the user dismissed the keyring
+/// prompt, does not keep the vault connected, but is reported.
 #[tauri::command]
-pub async fn gdrive_disconnect(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<()> {
+pub async fn gdrive_disconnect(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<GdriveDisconnect> {
     use tauri::Manager;
     let (id, vault_path) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
@@ -6456,7 +6551,6 @@ pub async fn gdrive_disconnect(app: tauri::AppHandle, state: State<'_, AppState>
         (id, v.path.to_string_lossy().to_string())
     };
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let _ = crate::keyring_store::gdrive_delete(&vault_path);
     crate::sync_config::save(&dir, &vault_path, &crate::sync_config::SyncTarget::None)
         .map_err(|e| e.to_string())?;
     {
@@ -6465,7 +6559,12 @@ pub async fn gdrive_disconnect(app: tauri::AppHandle, state: State<'_, AppState>
             let _ = v.audit("sync_disconnected", None);
         }
     }
-    Ok(())
+    // Last: the prompt of a locked keyring can stay unanswered.
+    let token_removed = matches!(
+        tauri::async_runtime::spawn_blocking(move || crate::keyring_store::gdrive_delete(&vault_path)).await,
+        Ok(Ok(()))
+    );
+    Ok(GdriveDisconnect { token_removed })
 }
 
 /// Set (or clear, with an empty string) the user-facing backup note for this
@@ -6499,6 +6598,7 @@ pub async fn gdrive_set_note(app: tauri::AppHandle, state: State<'_, AppState>, 
         let vault_path2 = vault_path.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
             let name = remote_name.as_deref().unwrap_or(crate::gdrive::api::FILE_NAME);
+            crate::keyring_store::gdrive_unlock(&vault_path2).map_err(|e| e.to_string())?;
             let client = gdrive_client_for(&vault_path2, name)?;
             client.patch_app_properties(&fid, &note)
         })
@@ -6567,6 +6667,7 @@ fn mode_may_reconcile(mode: PullMode) -> bool {
 
 /// Build a DriveClient from the vault's stored refresh_token, persisting a
 /// rotated refresh_token back to the keyring if Google returned a new one.
+/// Never prompts: a locked keyring is an error (see `gdrive_unlock`).
 /// Blocking — call inside spawn_blocking.
 fn gdrive_client_for(vault_path: &str, file_name: &str) -> Result<crate::gdrive::api::DriveClient, String> {
     let refresh = crate::keyring_store::gdrive_fetch(vault_path)
@@ -6574,7 +6675,12 @@ fn gdrive_client_for(vault_path: &str, file_name: &str) -> Result<crate::gdrive:
         .ok_or_else(|| "no gdrive token".to_string())?;
     let client = crate::gdrive::api::DriveClient::new(&refresh, file_name)?;
     if let Some(rotated) = client.rotated_refresh() {
-        let _ = crate::keyring_store::gdrive_store(vault_path, rotated);
+        // This sync goes on with the access token it already has. If Google
+        // has retired the old refresh token, the next manual one reports an
+        // error and reconnecting replaces it.
+        if crate::keyring_store::gdrive_store(vault_path, rotated).is_err() {
+            eprintln!("[sync] rotated Google Drive token not saved");
+        }
     }
     Ok(client)
 }
@@ -6744,6 +6850,13 @@ pub async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>, vault_i
             Ok(outcome)
         }
         crate::sync_config::SyncTarget::Gdrive { .. } => {
+            // Before the borrow: a vault locked while the prompt is up must
+            // drop its key at once, not when the user answers.
+            let key_path = vault_path.clone();
+            tauri::async_runtime::spawn_blocking(move || crate::keyring_store::gdrive_unlock(&key_path))
+                .await
+                .map_err(spawn_blocking_failed)?
+                .map_err(|e| e.to_string())?;
             let borrowed = {
                 let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
                 reg.get_mut(&id).and_then(|s| s.begin_borrow())
@@ -6958,7 +7071,7 @@ pub async fn gdrive_restore_bind(app: tauri::AppHandle, state: State<'_, AppStat
     let refresh = p.refresh_token;
     let file_id = p.chosen_file_id.ok_or("no file chosen".to_string())?;
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    crate::keyring_store::gdrive_store(&vault_path, &refresh).map_err(|e| e.to_string())?;
+    store_gdrive_token(&vault_path, refresh).await?;
     crate::sync_config::save(&dir, &vault_path, &crate::sync_config::SyncTarget::Gdrive {
         file_id: Some(file_id),
         rev,

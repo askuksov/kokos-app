@@ -2,6 +2,7 @@
 //! the keychain uses). One entry is `active`; commands with no explicit
 //! `vault_id` operate on it. Dep-free `Vec` backing: N is a handful, so linear
 //! scans are cheaper than pulling in a map crate and churning the MSRV policy.
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 
@@ -22,11 +23,13 @@ pub struct SessionRegistry {
     /// in between (Lock All, idle lock, sleep, hide-to-tray with lock on
     /// close) is not undone by an unlock that started earlier.
     lock_epoch: u64,
+    /// How often each vault was unlocked, see `unlock_mark`.
+    unlocks: HashMap<VaultId, u64>,
 }
 
 impl SessionRegistry {
     pub fn new() -> Self {
-        Self { entries: Vec::new(), active: None, lock_epoch: 0 }
+        Self { entries: Vec::new(), active: None, lock_epoch: 0, unlocks: HashMap::new() }
     }
 
     fn pos(&self, id: &str) -> Option<usize> {
@@ -41,6 +44,7 @@ impl SessionRegistry {
     /// becomes active. Re-inserting an existing id swaps its session in place
     /// and does NOT change order or active.
     pub fn insert(&mut self, id: VaultId, session: Session) {
+        self.note_unlock(&id);
         match self.pos(&id) {
             Some(i) => self.entries[i].session = session,
             None => {
@@ -120,6 +124,21 @@ impl SessionRegistry {
 
     pub fn lock_epoch(&self) -> u64 {
         self.lock_epoch
+    }
+
+    /// Changes with every unlock of `id`, also across closing its tab. An
+    /// unlock that waits on a system prompt compares it: the vault may have
+    /// been unlocked by password meanwhile and locked again, which neither
+    /// `lock_epoch` nor the `AlreadyOpen` check shows.
+    pub fn unlock_mark(&self, id: &str) -> u64 {
+        self.unlocks.get(id).copied().unwrap_or(0)
+    }
+
+    /// For an unlock that puts the vault into an existing session; `insert`
+    /// does this itself.
+    pub fn note_unlock(&mut self, id: &str) {
+        let n = self.unlocks.entry(id.to_string()).or_default();
+        *n = n.wrapping_add(1);
     }
 
     pub fn open_paths(&self) -> Vec<String> {
@@ -265,6 +284,19 @@ mod tests {
         assert_ne!(after, before, "an unlock started before lock-all must see a changed epoch");
         r.insert("/c".into(), Session::new());
         assert_eq!(r.lock_epoch(), after, "an unlock after lock-all keeps the new epoch and goes through");
+    }
+
+    #[test]
+    fn unlock_mark_tells_an_unlock_since_even_after_a_lock() {
+        let mut r = reg_with(&["/a", "/b"]);
+        let (a, b) = (r.unlock_mark("/a"), r.unlock_mark("/b"));
+        r.lock_one("/a");
+        assert_eq!(r.unlock_mark("/a"), a, "locking is not an unlock");
+        r.insert("/a".into(), Session::new());
+        r.lock_one("/a");
+        assert_ne!(r.unlock_mark("/a"), a);
+        assert_eq!(r.unlock_mark("/b"), b, "other vaults are not affected");
+        assert_eq!(r.unlock_mark("/never"), 0);
     }
 
     #[test]

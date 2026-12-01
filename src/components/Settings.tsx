@@ -386,7 +386,9 @@ export function Settings() {
       }
       await refreshSync();
     } catch (e) {
-      setSyncMsg(String(e).includes("oauth_cancelled") ? null : t("sync.error"));
+      const raw = String(e);
+      if (raw.includes("oauth_cancelled")) setSyncMsg(null);
+      else setSyncMsg(raw.includes("gdrive_token_store_failed") ? errorMessage(e, t) : t("sync.error"));
       await refreshSync();
     } finally {
       setOauthWaiting(false);
@@ -401,8 +403,10 @@ export function Settings() {
   };
   const onGdriveDisconnect = async () => {
     setSyncBusy(true);
+    setSyncMsg(null);
     try {
-      await gdriveDisconnect();
+      const { token_removed } = await gdriveDisconnect();
+      if (!token_removed) setSyncMsg(t("sync.tokenNotRemoved"));
       await refreshSync();
     } finally {
       setSyncBusy(false);
@@ -679,8 +683,9 @@ export function Settings() {
         kfAction === "remove" ? { kind: "remove" } : { kind: "set", path: kfNewKeyfile! };
       const finalPw = kfNewPw || kfCurPw;
 
+      let fastUnlockCurrent = true;
       try {
-        const file = await changeMasterPassword(
+        const { stale_backup: file, fast_unlock_current } = await changeMasterPassword(
           kfCurPw,
           requiresKeyfile ? kfCurKeyfile : null,
           finalPw,
@@ -688,6 +693,7 @@ export function Settings() {
           action,
           targetVaultId,
         );
+        fastUnlockCurrent = fast_unlock_current;
         setStaleBackup(file === null ? null : { file, from: "kf" });
       } catch (err) {
         setKfError(errorMessage(err, t));
@@ -695,6 +701,7 @@ export function Settings() {
       }
 
 
+      if (!fastUnlockCurrent) setError(t(kfAction === "set" ? "errors.fastUnlockLeftover" : "errors.fastUnlockStale"));
       setKfAction(null);
       setKfCurPw("");
       setKfCurKeyfile(null);
@@ -762,8 +769,9 @@ export function Settings() {
       const action: KeyfileAction = requiresKeyfile
         ? { kind: "resupply", path: mpCurKeyfile! }
         : { kind: "keep" };
+      let fastUnlockCurrent = true;
       try {
-        const file = await changeMasterPassword(
+        const { stale_backup: file, fast_unlock_current } = await changeMasterPassword(
           mpCurPw,
           requiresKeyfile ? mpCurKeyfile : null,
           mpNewPw,
@@ -771,6 +779,7 @@ export function Settings() {
           action,
           targetVaultId,
         );
+        fastUnlockCurrent = fast_unlock_current;
         setStaleBackup(file === null ? null : { file, from: "mp" });
       } catch (err) {
         setMpError(errorMessage(err, t));
@@ -778,6 +787,7 @@ export function Settings() {
       }
 
       onMpClose();
+      if (!fastUnlockCurrent) setError(t(requiresKeyfile ? "errors.fastUnlockLeftover" : "errors.fastUnlockStale"));
       setKfReload((n) => n + 1);
       setHeaderReload((n) => n + 1);
       setAuditReload((n) => n + 1);
@@ -2250,7 +2260,7 @@ export function Settings() {
 
           {nmhListenerDown && (
             <p className="kv-settings-warn" role="alert">
-              {t("settings.nmhListenerDown")}
+              {t(nmhSt?.name_taken ? "settings.nmhNameTaken" : "settings.nmhListenerDown")}
             </p>
           )}
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   openVault,
   keychainHas,
@@ -13,7 +13,7 @@ import {
 import { useT } from "../state/LangContext";
 import { PasswordField } from "./PasswordField";
 import { KeyfileField } from "./KeyfileField";
-import { errorMessage, isUnlockSuperseded } from "../lib/errors";
+import { errorMessage, keepsSavedPassword } from "../lib/errors";
 
 // The unlock controls for one vault: hint, Touch ID, saved password, master
 // password (+ key file). Shared by the locked tab screen and the extension
@@ -32,6 +32,12 @@ export function UnlockForm({
   const t = useT();
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  // The saved password was asked for. Kept apart from `busy`: the system may
+  // wait on a prompt the user lost, and typing the password must stay possible.
+  const [asking, setAsking] = useState(false);
+  // Bumped by every unlock attempt, so a saved-password request that fails
+  // after a newer one is not reported.
+  const attemptRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [hasSaved, setHasSaved] = useState(false);
@@ -89,16 +95,18 @@ export function UnlockForm({
   }
 
   async function onFastUnlock() {
-    setError(null); setBusy(true);
+    const attempt = ++attemptRef.current;
+    setError(null); setAsking(true);
     try {
       await keychainUnlock(path);
       await afterOpen();
     } catch (err) {
+      if (attempt !== attemptRef.current) return;
       if (handledMissing(err)) return;
-      if (!isUnlockSuperseded(err)) setHasSaved(false);
+      if (!keepsSavedPassword(err)) setHasSaved(false);
       setError(errorMessage(err, t));
     }
-    finally { setBusy(false); }
+    finally { setAsking(false); }
   }
 
   async function onTouchIdUnlock() {
@@ -114,6 +122,7 @@ export function UnlockForm({
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    attemptRef.current += 1;
     setError(null); setBusy(true);
     try {
       await openVault(path, password, keyfile);
@@ -127,13 +136,13 @@ export function UnlockForm({
     <>
       {hint && <p className="kv-lock-hint">{t("common.hint", { hint })}</p>}
       {hasBiometric && !requiresKeyfile && (
-        <button type="button" className="kv-btn is-primary is-lg is-block" onClick={onTouchIdUnlock} disabled={busy}>
+        <button type="button" className="kv-btn is-primary is-lg is-block" onClick={onTouchIdUnlock} disabled={busy || asking}>
           {t("common.unlockTouchId")}
         </button>
       )}
       {hasSaved && !requiresKeyfile && (
-        <button type="button" className={`kv-btn is-lg is-block ${hasBiometric ? "is-ghost" : "is-primary"}`} onClick={onFastUnlock} disabled={busy}>
-          {t("common.unlockSavedPassword")}
+        <button type="button" className={`kv-btn is-lg is-block ${hasBiometric ? "is-ghost" : "is-primary"}`} onClick={onFastUnlock} disabled={busy || asking}>
+          {asking ? t("lock.unlocking") : t("common.unlockSavedPassword")}
         </button>
       )}
       <form className="kv-lock-form" onSubmit={onSubmit}>

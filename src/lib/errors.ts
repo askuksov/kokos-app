@@ -5,6 +5,8 @@ const ERROR_TOKENS: ReadonlyArray<readonly [string, string]> = [
   ["biometric_store_failed", "errors.biometricStoreFailed"],
   ["fast_unlock_keyfile_unsupported", "errors.fastUnlockKeyfileUnsupported"],
   ["fast_unlock_store_failed", "errors.fastUnlockStoreFailed"],
+  ["fast_unlock_read_failed", "errors.fastUnlockReadFailed"],
+  ["gdrive_token_store_failed", "errors.gdriveTokenStoreFailed"],
   ["schema_version_invalid", "errors.schemaVersionInvalid"],
   ["unlock_superseded", "errors.unlockSuperseded"],
   ["vault_not_found", "errors.vaultNotFound"],
@@ -13,11 +15,19 @@ const ERROR_TOKENS: ReadonlyArray<readonly [string, string]> = [
 
 /**
  * The vault was locked (Lock All, auto-lock, sleep, closing to the tray) while
- * this unlock was still running. Not a credential problem: a saved password
- * is still good, so callers keep offering it.
+ * this unlock was still running. Not a credential problem.
  */
 export function isUnlockSuperseded(err: unknown): boolean {
   return String(err).includes("unlock_superseded");
+}
+
+/**
+ * The unlock failed without the saved password itself being tried (locked
+ * meanwhile, or the system keyring did not hand it over), so callers keep
+ * offering it.
+ */
+export function keepsSavedPassword(err: unknown): boolean {
+  return isUnlockSuperseded(err) || String(err).includes("fast_unlock_read_failed");
 }
 
 /** Translate a known backend error token, else show the raw error verbatim. */
