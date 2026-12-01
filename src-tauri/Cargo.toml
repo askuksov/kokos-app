@@ -73,6 +73,10 @@ sha2 = "0.10"
 # al.), so 0 new lock entries; unix-only because the whole NMH listener is
 # unix-only (see src/nmh/mod.rs's `serve`/`start` cfg-gating).
 libc = "0.2"
+# openat/renameat relative to a held directory and opens that follow no symlink
+# (safe_io.rs). Same rustix 1.1 tempfile and zbus already pull in, 0 new lock
+# entries.
+rustix = { version = "1.1.4", features = ["fs"] }
 
 # Close-to-tray: a second launch focuses the running instance. macOS gets
 # that from LaunchServices, so the plugin is Windows/Linux only. Held at 2.4:
@@ -122,5 +126,6 @@ windows-sys = { version = "0.60", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
     "Win32_System_Registry",
 ] }
