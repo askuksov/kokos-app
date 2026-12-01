@@ -1,6 +1,9 @@
 import { useId, useState } from "react";
 import { useT } from "../state/LangContext";
+import { textareaValue } from "../lib/multiline";
 import "./PasswordField.css";
+
+const MULTILINE_MASK = "•".repeat(10);
 
 interface PasswordFieldProps {
   value: string;
@@ -10,6 +13,12 @@ interface PasswordFieldProps {
   disabled?: boolean;
   autoComplete?: string;
   id?: string;
+  /**
+   * The value spans lines (an SSH key): edit it in a textarea, which shows a
+   * mask and is read-only until revealed, since it cannot hide what it holds
+   * the way a password input does.
+   */
+  multiline?: boolean;
 }
 
 export function PasswordField({
@@ -20,6 +29,7 @@ export function PasswordField({
   disabled,
   autoComplete,
   id,
+  multiline,
 }: PasswordFieldProps) {
   const t = useT();
   const [revealed, setRevealed] = useState(false);
@@ -27,22 +37,41 @@ export function PasswordField({
   const inputId = id ?? generatedId;
 
   return (
-    <div className="kv-password-field">
-      <input
-        id={inputId}
-        className="kv-input"
-        style={{ paddingRight: 40 }}
-        type={revealed ? "text" : "password"}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        autoFocus={autoFocus}
-        disabled={disabled}
-        autoComplete={autoComplete}
-        autoCapitalize="off"
-        autoCorrect="off"
-        spellCheck={false}
-      />
+    <div className={"kv-password-field" + (multiline ? " is-multiline" : "")}>
+      {multiline ? (
+        // Keyed, so undo in the revealed text never brings the mask back as the value.
+        <textarea
+          key={revealed ? "text" : "mask"}
+          id={inputId}
+          className="kv-input"
+          style={{ paddingRight: 40 }}
+          value={revealed ? textareaValue(value) : value && MULTILINE_MASK}
+          readOnly={!revealed}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          disabled={disabled}
+          autoComplete="off"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+      ) : (
+        <input
+          id={inputId}
+          className="kv-input"
+          style={{ paddingRight: 40 }}
+          type={revealed ? "text" : "password"}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          autoFocus={autoFocus}
+          disabled={disabled}
+          autoComplete={autoComplete}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+      )}
       <button
         type="button"
         className="kv-btn is-icon kv-pw-reveal"
