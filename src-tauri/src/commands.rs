@@ -1297,6 +1297,9 @@ fn keyfile_was_changed(action: &KeyfileActionDto) -> bool {
 /// key-file vault) in the same blocking call, right before the change: the frontend's
 /// `verify_password` step alone would let a compromised WebView skip it and lock the owner
 /// out. This covers every rotation the command does, key file Set/Remove included.
+///
+/// Returns the file name of the transient backup when it could not be deleted: the change
+/// itself has happened, but that copy still opens with the old credentials.
 #[tauri::command]
 pub async fn change_master_password(
     app: tauri::AppHandle,
@@ -1307,7 +1310,7 @@ pub async fn change_master_password(
     new_password: String,
     new_hint: Option<String>,
     keyfile: KeyfileActionDto,
-) -> CmdResult<()> {
+) -> CmdResult<Option<String>> {
     ensure_keyfile_allowed(&state.allowed_paths, current_keyfile.as_deref())?;
     if let KeyfileActionDto::Set { path } | KeyfileActionDto::Resupply { path } = &keyfile {
         ensure_keyfile_allowed(&state.allowed_paths, Some(path))?;
@@ -1376,7 +1379,8 @@ pub async fn change_master_password(
         reconcile_fast_unlock(&path, &pw_for_reconcile, requires_keyfile);
     }
 
-    result.map_err(|e| e.to_string())
+    let stale_backup = result.map_err(|e| e.to_string())?;
+    Ok(stale_backup.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
 }
 
 /// Backend gate of `change_master_password`. The key file counts only when the

@@ -8,7 +8,7 @@
 //! as an ALTER in SQLite, so those columns go through a drop-and-rename table
 //! rebuild in place.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::schema::{self, SCHEMA_VERSION};
 use crate::error::{Result, VaultError};
@@ -22,11 +22,15 @@ use crate::error::{Result, VaultError};
 /// equality check, fall through, and get its FTS shape rebuilt to the older
 /// v2 layout and its version stamped back down to `"2"` — destroying data on
 /// a downgrade. Parsing lets a future version be told apart from a legacy one
-/// and refused instead. A value that fails to parse is treated the same way
-/// an absent one always has been: as legacy, safe to migrate.
+/// and refused instead. An absent row is legacy and migrates; a row that is
+/// present but not a number is damaged and refused the same way, because
+/// nothing says which layout the data is in.
 pub fn migrate(conn: &Connection) -> Result<bool> {
     let current: u32 = SCHEMA_VERSION.parse().expect("SCHEMA_VERSION must be a plain integer");
-    let stored = current_version(conn)?.and_then(|v| v.parse::<u32>().ok());
+    let stored = match current_version(conn)? {
+        Some(v) => Some(v.parse::<u32>().map_err(|_| VaultError::SchemaVersionInvalid)?),
+        None => None,
+    };
 
     match stored {
         Some(found) if found == current => return Ok(false),
@@ -156,10 +160,11 @@ fn rebuild_fts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The schema_version recorded in `metadata`, or `None` if the container
-/// predates the `metadata` table entirely (there is no such fixture in
-/// practice — the Go app always creates `metadata` — but this keeps
-/// `migrate` from panicking on a container that somehow lacks it).
+/// The schema_version recorded in `metadata`, or `None` if the row is absent
+/// or the container predates the `metadata` table entirely (there is no such
+/// fixture in practice — the Go app always creates `metadata` — but this keeps
+/// `migrate` from panicking on a container that somehow lacks it). A NULL
+/// value is a present row and reads as "". Any other read error propagates.
 fn current_version(conn: &Connection) -> Result<Option<String>> {
     let exists: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='metadata'",
@@ -169,10 +174,10 @@ fn current_version(conn: &Connection) -> Result<Option<String>> {
     if exists == 0 {
         return Ok(None);
     }
-    let v: Option<String> = conn
+    let v: Option<Option<String>> = conn
         .query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0))
-        .ok();
-    Ok(v)
+        .optional()?;
+    Ok(v.map(|v| v.unwrap_or_default()))
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -255,6 +260,48 @@ mod tests {
         let ver: String =
             conn.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
         assert_eq!(ver, "9");
+    }
+
+    fn stored_version(conn: &Connection) -> Option<String> {
+        conn.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn absent_schema_version_is_legacy() {
+        let conn = crate::db::create_fresh().unwrap();
+        conn.execute("DELETE FROM metadata WHERE key='schema_version'", []).unwrap();
+        assert!(migrate(&conn).unwrap());
+        assert_eq!(stored_version(&conn).as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn unparsable_schema_version_is_refused_and_left_alone() {
+        for bad in ["", "abc", "9x", "-1", "1.0", "4294967296"] {
+            let conn = crate::db::create_fresh().unwrap();
+            conn.execute("UPDATE metadata SET value=?1 WHERE key='schema_version'", [bad]).unwrap();
+            let changes = conn.total_changes();
+            assert!(
+                matches!(migrate(&conn), Err(VaultError::SchemaVersionInvalid)),
+                "{bad:?} must be refused"
+            );
+            assert_eq!(stored_version(&conn).as_deref(), Some(bad), "must not be stamped over");
+            assert_eq!(conn.total_changes(), changes, "a refusal writes nothing");
+        }
+    }
+
+    #[test]
+    fn null_schema_version_is_refused() {
+        let conn = crate::db::create_fresh().unwrap();
+        conn.execute("UPDATE metadata SET value=NULL WHERE key='schema_version'", []).unwrap();
+        assert!(matches!(migrate(&conn), Err(VaultError::SchemaVersionInvalid)));
+        assert_eq!(stored_version(&conn), None);
+    }
+
+    #[test]
+    fn schema_version_read_error_propagates() {
+        let conn = crate::db::create_fresh().unwrap();
+        conn.execute("UPDATE metadata SET value=X'39' WHERE key='schema_version'", []).unwrap();
+        assert!(matches!(migrate(&conn), Err(VaultError::Db(_))));
     }
 
     #[test]

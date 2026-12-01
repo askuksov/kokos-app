@@ -48,8 +48,14 @@ pub fn open_in_memory(image: &[u8]) -> Result<Connection> {
 /// rusqlite/SQLite and are freed without zeroing. That memory is out of
 /// reach from this module.
 pub fn serialize(conn: &mut Connection) -> Result<Zeroizing<Vec<u8>>> {
+    with_image(conn, |image| Ok(Zeroizing::new(image.to_vec())))
+}
+
+/// `serialize` without the extra copy: lends the image to `f`. The image is
+/// plaintext, and any copy `f` makes is its own to wipe.
+pub(crate) fn with_image<T>(conn: &mut Connection, f: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let data = conn.serialize(rusqlite::MAIN_DB)?;
-    Ok(Zeroizing::new(data.to_vec()))
+    f(&data)
 }
 
 pub fn create_fresh() -> Result<Connection> {

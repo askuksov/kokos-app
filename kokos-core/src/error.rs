@@ -13,6 +13,15 @@ pub enum VaultError {
     #[error("unsupported format version: {found}; update the application")]
     UnsupportedVersion { found: u32 },
 
+    /// The decrypted database's `schema_version` row is there but is not a
+    /// number: a damaged vault, not a legacy one.
+    #[error("schema_version_invalid")]
+    SchemaVersionInvalid,
+
+    /// Saving would write a container larger than `open` accepts.
+    #[error("vault_too_large")]
+    VaultTooLarge,
+
     #[error("vault header is malformed")]
     HeaderMalformed,
 

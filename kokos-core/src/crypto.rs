@@ -14,8 +14,8 @@
 //! tests below (checked against Go's own output) fail if this mapping drifts.
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -142,6 +142,37 @@ pub fn decrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphertext: &[u8]) 
     Ok(Zeroizing::new(plain))
 }
 
+/// Same construction as `encrypt` (no AAD) over `buf` itself; the caller
+/// appends the returned tag.
+pub(crate) fn encrypt_in_place(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    buf: &mut [u8],
+) -> Result<[u8; TAG_LEN]> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .encrypt_in_place_detached(XNonce::from_slice(nonce), b"", buf)
+        .map(Into::into)
+        .map_err(|_| VaultError::InvalidCredentialsOrCorrupt)
+}
+
+/// Decrypts `buf` (ciphertext followed by the tag) over itself and returns
+/// the plaintext part. The tag is checked before anything is decrypted, so on
+/// error `buf` still holds only ciphertext.
+pub(crate) fn decrypt_in_place<'a>(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    buf: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let split = buf.len().checked_sub(TAG_LEN).ok_or(VaultError::InvalidCredentialsOrCorrupt)?;
+    let (body, tag) = buf.split_at_mut(split);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt_in_place_detached(XNonce::from_slice(nonce), b"", body, Tag::from_slice(tag))
+        .map_err(|_| VaultError::InvalidCredentialsOrCorrupt)?;
+    Ok(body)
+}
+
 pub fn random_salt() -> [u8; SALT_LEN] {
     let mut s = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut s);
@@ -207,6 +238,40 @@ mod tests {
         assert_eq!(ct.len(), b"secret payload".len() + TAG_LEN);
         let pt = decrypt(&key, &nonce, &ct).unwrap();
         assert_eq!(pt.as_slice(), b"secret payload");
+    }
+
+    #[test]
+    fn in_place_matches_the_allocating_api_both_ways() {
+        let key = [1u8; KEY_LEN];
+        let nonce = [2u8; NONCE_LEN];
+        for plain in [&b""[..], b"secret payload"] {
+            let ct = encrypt(&key, &nonce, plain).unwrap();
+
+            let mut buf = plain.to_vec();
+            let tag = encrypt_in_place(&key, &nonce, &mut buf).unwrap();
+            buf.extend_from_slice(&tag);
+            assert_eq!(buf, ct);
+
+            assert_eq!(decrypt_in_place(&key, &nonce, &mut buf).unwrap(), plain);
+        }
+    }
+
+    #[test]
+    fn decrypt_in_place_leaves_the_ciphertext_on_failure() {
+        let nonce = [2u8; NONCE_LEN];
+        let ct = encrypt(&[1u8; KEY_LEN], &nonce, b"payload").unwrap();
+        let mut buf = ct.clone();
+        assert!(matches!(
+            decrypt_in_place(&[9u8; KEY_LEN], &nonce, &mut buf),
+            Err(VaultError::InvalidCredentialsOrCorrupt)
+        ));
+        assert_eq!(buf, ct);
+        for short in [0, TAG_LEN - 1] {
+            assert!(matches!(
+                decrypt_in_place(&[1u8; KEY_LEN], &nonce, &mut vec![0u8; short]),
+                Err(VaultError::InvalidCredentialsOrCorrupt)
+            ));
+        }
     }
 
     #[test]
