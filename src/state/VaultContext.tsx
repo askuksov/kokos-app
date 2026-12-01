@@ -20,6 +20,15 @@ export interface SearchUiFilters {
   regex: boolean;
 }
 
+// A save, a sync or a credential change takes the open vault out of its session
+// for as long as it runs, and a search meanwhile finds no vault there.
+const SEARCH_RETRY_MS = [250, 500, 1000, 2000, 2000, 2000];
+
+function isVaultUnavailable(err: unknown): boolean {
+  const raw = String(err);
+  return ["vault_busy", "no_vault", "no vault is open"].some((token) => raw.includes(token));
+}
+
 const serverView = (nav: Nav): View => (nav.kind === "view" ? nav.view : "all");
 
 export type RouteGuard = (to: Route, proceed: () => void) => boolean;
@@ -113,6 +122,8 @@ export function VaultProvider({ children, vaultId }: { children: React.ReactNode
   const [searchResults, setSearchResults] = useState<EntrySummary[]>([]);
   const [filters, setFilters] = useState<SearchUiFilters>({ favoritesOnly: false, regex: false });
   const reqTokenRef = useRef(0);
+  /// The query `searchResults` answers; null when there is none.
+  const resultsKeyRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const focusSearch = useCallback(() => {
     const el = searchInputRef.current;
@@ -179,28 +190,43 @@ export function VaultProvider({ children, vaultId }: { children: React.ReactNode
     const q = search.trim();
     const token = ++reqTokenRef.current;
     if (!status?.open || !q) {
+      resultsKeyRef.current = null;
       setSearchResults((prev) => (prev.length ? [] : prev));
       return;
     }
-    const handle = setTimeout(() => {
-      const payload: SearchFilters = {
-        folder_id: nav.kind === "folder" ? nav.id : null,
-        tag_id: nav.kind === "tag" ? nav.id : null,
-        favorites_only: filters.favoritesOnly || (nav.kind === "view" && nav.view === "favorites"),
-        regex: filters.regex,
-      };
+    const payload: SearchFilters = {
+      folder_id: nav.kind === "folder" ? nav.id : null,
+      tag_id: nav.kind === "tag" ? nav.id : null,
+      favorites_only: filters.favoritesOnly || (nav.kind === "view" && nav.view === "favorites"),
+      regex: filters.regex,
+    };
+    const key = JSON.stringify([q, payload, vaultId]);
+    let handle: ReturnType<typeof setTimeout>;
+    const run = (attempt: number) => {
       searchEntries(q, payload, vaultId)
         .then((res) => {
-          if (token === reqTokenRef.current) setSearchResults(res);
+          if (token !== reqTokenRef.current) return;
+          resultsKeyRef.current = key;
+          setSearchResults(res);
         })
         .catch((e) => {
-          if (token === reqTokenRef.current) {
-            console.error("search_entries failed:", e);
+          if (token !== reqTokenRef.current) return;
+          if (attempt === 0) console.error("search_entries failed:", e);
+          // A failed rerun keeps this query's own results on screen; results of
+          // another query must not pass for matches of this one.
+          if (resultsKeyRef.current !== key) {
+            resultsKeyRef.current = null;
             setSearchResults([]);
           }
+          const delay = SEARCH_RETRY_MS[attempt];
+          if (delay !== undefined && isVaultUnavailable(e)) handle = setTimeout(() => run(attempt + 1), delay);
         });
-    }, 150);
-    return () => clearTimeout(handle);
+    };
+    handle = setTimeout(() => run(0), 150);
+    return () => {
+      clearTimeout(handle);
+      reqTokenRef.current += 1;
+    };
     // `entries`: a change from outside this screen (a copy from another vault,
     // the extension, MCP) reruns the active query.
   }, [search, nav, filters, status?.open, vaultId, entries]);
