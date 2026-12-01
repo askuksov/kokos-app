@@ -494,10 +494,12 @@ mod tests {
         g.resolve(&b.req_id, Outcome::Cancelled, now);
         assert!(g.take_rehide(&b, Outcome::Cancelled));
         assert!(g.claim_restore(&b));
-        // The user reopens the window; C opens over it and times out.
-        let c = slot_of(g.join(false, now));
+        // The user reopens the window; C opens over it, once the refusal after
+        // B's cancel is over, and times out.
+        let later = now + CANCEL_COOLDOWN;
+        let c = slot_of(g.join(false, later));
         c.set_was_hidden(false);
-        g.resolve(&c.req_id, Outcome::TimedOut, now);
+        g.resolve(&c.req_id, Outcome::TimedOut, later);
         assert!(!g.take_rehide(&c, Outcome::TimedOut));
         assert!(!g.claim_restore(&a), "B's restore already ran");
     }

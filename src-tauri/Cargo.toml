@@ -76,7 +76,7 @@ libc = "0.2"
 
 # Close-to-tray: a second launch focuses the running instance. macOS gets
 # that from LaunchServices, so the plugin is Windows/Linux only. Held at 2.4:
-# 2.5 needs tauri 2.12 and Rust 1.90 (above the 1.89 MSRV).
+# 2.5 needs tauri 2.12.
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "~2.4.5"
 

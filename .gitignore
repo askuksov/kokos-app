@@ -25,6 +25,7 @@ dist-ssr
 
 # Rust build output (workspace root)
 /target
+/src-tauri/target
 
 # gdrive OAuth client secret (installed-app; loaded at runtime, never committed)
 .gdrive_client_secret
