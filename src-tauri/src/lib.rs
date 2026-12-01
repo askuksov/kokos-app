@@ -32,6 +32,11 @@ pub fn run() {
     if let Some(mode) = uninstall::mode_from_args(std::env::args_os()) {
         std::process::exit(uninstall::run(mode));
     }
+    // Before the webview: on Linux its own SQLite use can bind to the copy in
+    // this executable, and once SQLite is initialised this has no effect.
+    if !kokos_core::db::install_wiping_allocator() {
+        eprintln!("[vault] SQLite was already in use, its memory will not be wiped");
+    }
     let builder = tauri::Builder::default();
     // A second launch (shortcut, Start menu, double-clicked .kokos file)
     // brings back the running instance instead of starting another one. Must
