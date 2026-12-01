@@ -7,7 +7,8 @@
 # --upload <tag> attaches it and updates SHA256SUMS), so the CI build only
 # proves that macOS still builds and is not attached. Before publishing:
 # upload a detached signature of the final SHA256SUMS.
-# A pull request that changes this file runs the builds without a release.
+# A pull request to main that changes Rust code or this file runs the builds
+# without a release.
 #
 # No build cache is used: a release of a password manager is built from a
 # clean checkout every time.
@@ -17,7 +18,13 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: ['.github/workflows/release.yml']
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
 
 permissions:
   contents: read
