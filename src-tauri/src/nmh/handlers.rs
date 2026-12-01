@@ -654,7 +654,8 @@ pub fn generate_password(req: &Request) -> Response {
     }
 }
 
-/// Appends a security event to the open vault's audit log. Best-effort: a
+/// Appends a security event to the active vault's audit log. Only for events
+/// that concern no particular vault; see `audit_event_in`. Best-effort: a
 /// locked vault has nowhere to write, and a failed append must never fail the
 /// action. `detail` is a browser name or an eTLD+1 — NEVER a field value.
 pub fn audit_event(app: &tauri::AppHandle, event: &str, detail: Option<&str>) {
@@ -669,7 +670,8 @@ pub fn audit_event(app: &tauri::AppHandle, event: &str, detail: Option<&str>) {
 }
 
 /// `audit_event` into a named vault: the one an action actually read or
-/// wrote, which need not be the active vault.
+/// wrote, which need not be the active vault. Dropped when that vault is no
+/// longer unlocked, rather than written into another vault's log.
 pub fn audit_event_in(app: &tauri::AppHandle, vault_id: &str, event: &str, detail: Option<&str>) {
     let st = app.state::<crate::state::AppState>();
     if let Ok(mut reg) = st.sessions.lock() {
@@ -1410,7 +1412,9 @@ fn secret_gate(
         )),
         ScopeDecision::NotInScope => {
             let denial = format!("{action}@{domain}");
-            super::audit_denial(app, &denial, &denial);
+            // Empty when no unlocked vault holds the entry.
+            let vault = (!vault_id.is_empty()).then_some(vault_id.as_str());
+            super::audit_denial(app, vault, &denial, &denial);
             Err(Response::err(
                 &req.id,
                 codes::NOT_IN_SCOPE,
@@ -1466,7 +1470,7 @@ pub fn get_secret(
     ) {
         let detail = format!("get_secret@{}", gate.domain);
         let key = format!("confirm:{detail}");
-        super::audit_denial(app, &key, &detail);
+        super::audit_denial(app, Some(&gate.vault_id), &key, &detail);
         return Response::err(&req.id, codes::DENIED, "confirmation was denied");
     }
 
@@ -1541,7 +1545,7 @@ pub fn get_totp(
     ) {
         let detail = format!("get_totp@{}", gate.domain);
         let key = format!("confirm:{detail}");
-        super::audit_denial(app, &key, &detail);
+        super::audit_denial(app, Some(&gate.vault_id), &key, &detail);
         return Response::err(&req.id, codes::DENIED, "confirmation was denied");
     }
 
@@ -1905,7 +1909,7 @@ pub fn save_login(app: &tauri::AppHandle, req: &Request, origin: &str) -> Respon
     let Some(target_vault) = target_vault else {
         let detail = format!("save_login@{domain}");
         let key = format!("confirm:{detail}");
-        super::audit_denial(app, &key, &detail);
+        super::audit_denial(app, Some(&default_vault), &key, &detail);
         return Response::err(&req.id, codes::DENIED, "confirmation was denied");
     };
 
@@ -2055,7 +2059,7 @@ pub fn update_login(
     ) {
         let detail = format!("update_login@{}", gate.domain);
         let key = format!("confirm:{detail}");
-        super::audit_denial(app, &key, &detail);
+        super::audit_denial(app, Some(&gate.vault_id), &key, &detail);
         return Response::err(&req.id, codes::DENIED, "confirmation was denied");
     }
 
@@ -2125,7 +2129,7 @@ pub fn update_login(
         );
         let detail = format!("update_login@{}", gate.domain);
         let key = format!("confirm:{detail}");
-        super::audit_denial(app, &key, &detail);
+        super::audit_denial(app, Some(&gate.vault_id), &key, &detail);
         return resp;
     }
 
@@ -2143,7 +2147,7 @@ pub fn update_login(
             ),
         );
         let denial = format!("update_login@{}", gate.domain);
-        super::audit_denial(app, &denial, &denial);
+        super::audit_denial(app, Some(&gate.vault_id), &denial, &denial);
         return resp;
     }
 
@@ -2288,7 +2292,7 @@ pub fn login_password_matches(
         let url = optional_url_arg(&req.payload).ok().flatten();
         let domain = domain_for(url.as_deref(), scope.last_domain.as_deref());
         let detail = format!("login_password_matches@{domain}");
-        super::audit_denial(app, &detail, &detail);
+        super::audit_denial(app, scope.vault_of(&args.entry_id), &detail, &detail);
         return Response::err(&req.id, codes::DENIED, "too many password checks");
     }
 
@@ -2324,7 +2328,7 @@ pub fn login_password_matches(
             drop(reg);
             if code == codes::NOT_IN_SCOPE {
                 let denial = format!("login_password_matches@{}", gate.domain);
-                super::audit_denial(app, &denial, &denial);
+                super::audit_denial(app, Some(&gate.vault_id), &denial, &denial);
                 return Response::err(&req.id, code, "entry is not in scope for this connection");
             }
             return Response::err(&req.id, code, "no password field found");

@@ -408,23 +408,41 @@ fn should_audit_denial(
 /// `not_in_scope` on the wire -- is always unconditional; this only decides
 /// whether an audit ROW is written.
 ///
+/// `vault_id` names the vault the refused action was about; its row goes there
+/// and is dropped if that vault is no longer unlocked. `None` for a denial that
+/// concerns no particular vault (handshake, revocation): active vault. The
+/// `suppressed:N` summary counts denials of any kind, so it always goes to the
+/// active one.
+///
 /// Not cfg-gated: handler-side callers live in `handlers.rs`, which compiles
 /// on every platform (see that file's own cfg-pairing note), so this
 /// function needs a non-unix consumer too, same as `should_audit_denial`/
 /// `DENY_AUDIT_WINDOW` above.
-fn audit_denial(app: &tauri::AppHandle, key: &str, detail: &str) {
+fn audit_denial(app: &tauri::AppHandle, vault_id: Option<&str>, key: &str, detail: &str) {
     let st = app.state::<crate::state::AppState>();
     let now = std::time::Instant::now();
-    if st.nmh.take_denial_log(key, now) {
+    if st.nmh.take_denial_log(&denial_key(vault_id, key), now) {
         match st.nmh.take_deny_budget(now) {
             DenyBudgetVerdict::Allow(summary) => {
                 if let Some(n) = summary {
                     handlers::audit_event(app, "extension_denied", Some(&format!("suppressed:{n}")));
                 }
-                handlers::audit_event(app, "extension_denied", Some(detail));
+                match vault_id {
+                    Some(id) => handlers::audit_event_in(app, id, "extension_denied", Some(detail)),
+                    None => handlers::audit_event(app, "extension_denied", Some(detail)),
+                }
             }
             DenyBudgetVerdict::Suppress => {}
         }
+    }
+}
+
+/// Dedupe key of a denial bound to a vault. Rows land in different logs, so a
+/// refusal in one vault must not hide the same refusal's first row in another.
+fn denial_key(vault_id: Option<&str>, key: &str) -> String {
+    match vault_id {
+        Some(id) => format!("{key}#{id}"),
+        None => key.to_string(),
     }
 }
 
@@ -626,8 +644,8 @@ pub fn whitelist_removed_origins(old: &[String], new: &[String], browser: &str) 
 }
 
 /// Deletes every persistent `nmh_grants` row for each origin in `removed`
-/// (the output of `whitelist_removed_origins`), returning how many rows were
-/// actually removed across the whole batch. This is the security-load-bearing
+/// (the output of `whitelist_removed_origins`), returning the ids of the vaults
+/// that actually lost a row. This is the security-load-bearing
 /// half of the whitelist-removal cascade: a removed extension must not retain
 /// a `remember_site` grant it can no longer even reach. Called wherever a
 /// browser's whitelist SHRINKS -- `commands::nmh_uninstall` (clears a
@@ -641,8 +659,8 @@ pub fn whitelist_removed_origins(old: &[String], new: &[String], browser: &str) 
 ///
 /// Deliberately does NOT audit itself: the caller already knows which
 /// browser's removed set it just passed in (every call site above operates
-/// on one browser at a time), so it writes the single `extension_grant_revoked`
-/// row itself, with `detail` = that browser's name, when this returns > 0.
+/// on one browser at a time), so it writes the `extension_grant_revoked` row
+/// itself, with `detail` = that browser's name, one into each returned vault.
 ///
 /// A closed or locked vault has no `nmh_grants` table reachable at all
 /// (persistent grants live inside the encrypted vault) -- it is skipped
@@ -650,29 +668,40 @@ pub fn whitelist_removed_origins(old: &[String], new: &[String], browser: &str) 
 /// extension removed from the whitelist while a vault is locked keeps
 /// whatever persistent grant it had until that vault is next opened and some
 /// cascade or a manual "Forget" actually runs).
-pub fn cascade_forget_origins(app: &tauri::AppHandle, removed: &[String]) -> usize {
+pub fn cascade_forget_origins(app: &tauri::AppHandle, removed: &[String]) -> Vec<String> {
     if removed.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let st = app.state::<crate::state::AppState>();
-    let Ok(mut reg) = st.sessions.lock() else {
-        return 0;
+    let Ok(reg) = st.sessions.lock() else {
+        return Vec::new();
     };
+    forget_origins_in(&reg, removed)
+}
+
+/// `cascade_forget_origins` without the app handle.
+fn forget_origins_in(
+    reg: &crate::session_registry::SessionRegistry,
+    removed: &[String],
+) -> Vec<String> {
     // Every open session, not just the active one: an inactive-but-open vault
     // keeps its own `nmh_grants` rows, and a stale row would suppress the
     // confirmation prompt once that origin is re-allowed and the vault is
     // selected again.
-    let mut total = 0;
-    for s in reg.iter_mut() {
-        let Some(v) = s.vault.as_ref() else {
+    let mut affected = Vec::new();
+    for id in reg.open_paths() {
+        let Some(v) = reg.get(&id).and_then(|s| s.vault.as_ref()) else {
             continue;
         };
-        total += removed
+        let rows: usize = removed
             .iter()
             .filter_map(|origin| kokos_core::nmh_grants::delete_by_origin(&v.conn, origin).ok())
-            .sum::<usize>();
+            .sum();
+        if rows > 0 {
+            affected.push(id);
+        }
     }
-    total
+    affected
 }
 
 pub fn dispatch(
@@ -709,7 +738,7 @@ impl crate::ipc_listener::Channel for Nmh {
     }
 
     fn peer_denied(app: &tauri::AppHandle, detail: &str) {
-        audit_denial(app, "peercred", detail);
+        audit_denial(app, None, "peercred", detail);
     }
 
     #[cfg(any(unix, windows))]
@@ -772,7 +801,7 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
 
     let current_token = crate::ipc_listener::current_token::<Nmh>(&app);
     if !token_matches(&hello_frame.hello.token, current_token.as_deref()) {
-        audit_denial(&app, "token", "handshake_token_mismatch");
+        audit_denial(&app, None, "token", "handshake_token_mismatch");
         return;
     }
 
@@ -803,6 +832,7 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
     ) else {
         audit_denial(
             &app,
+            None,
             &invalid_origin_key(caller.browser.as_str()),
             &handshake_denial_detail(caller.browser.as_str(), &caller.origin),
         );
@@ -838,6 +868,7 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
         ) {
             audit_denial(
                 &app,
+                None,
                 &caller.origin,
                 &format!("revoked@{}", caller.browser.as_str()),
             );
@@ -871,6 +902,7 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
         ) {
             audit_denial(
                 &app,
+                None,
                 &caller.origin,
                 &format!("revoked@{}", caller.browser.as_str()),
             );
@@ -1384,6 +1416,40 @@ mod tests {
     #[test]
     fn invalid_origin_key_ignores_the_peer_origin() {
         assert_eq!(invalid_origin_key("chrome"), "invalid_origin@chrome");
+    }
+
+    #[test]
+    fn a_denial_in_one_vault_does_not_hide_the_same_denial_in_another() {
+        let st = NmhState::default();
+        let now = std::time::Instant::now();
+        let key = "get_secret@example.com";
+        assert!(st.take_denial_log(&denial_key(Some("/a"), key), now));
+        assert!(!st.take_denial_log(&denial_key(Some("/a"), key), now));
+        assert!(st.take_denial_log(&denial_key(Some("/b"), key), now));
+        assert_eq!(denial_key(None, key), key);
+    }
+
+    #[test]
+    fn forgetting_origins_names_exactly_the_vaults_that_lost_a_grant() {
+        use kokos_core::session::Session;
+        let dir = tempfile::tempdir().unwrap();
+        let fast = kokos_core::crypto::Argon2Params { memory_kib: 19_456, time_cost: 2, parallelism: 1 };
+        let origin = "chrome-extension://abc/";
+        let mut reg = crate::session_registry::SessionRegistry::new();
+        for (id, granted) in [("/a", true), ("/b", false), ("/c", true)] {
+            let path = dir.path().join(format!("{}.kokos", &id[1..]));
+            let v = kokos_core::vault::create(&path, b"pw", "", fast, None).unwrap();
+            if granted {
+                kokos_core::nmh_grants::upsert(&v.conn, origin, "example.com", 1).unwrap();
+            }
+            let mut s = Session::new();
+            s.vault = Some(v);
+            reg.insert(id.into(), s);
+        }
+        reg.insert("/locked".into(), Session::new());
+        let removed = vec![origin.to_string(), "other@example.org".to_string()];
+        assert_eq!(forget_origins_in(&reg, &removed), ["/a", "/c"]);
+        assert!(forget_origins_in(&reg, &removed).is_empty(), "nothing is left to forget");
     }
 
     #[test]
