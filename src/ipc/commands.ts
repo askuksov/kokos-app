@@ -38,11 +38,14 @@ export type KeyfileAction =
 export const verifyPassword = (password: string, keyfilePath: string | null, vaultId?: string) =>
   invoke<boolean>("verify_password", { password, keyfilePath, vaultId });
 
-/**
- * `currentPassword`/`currentKeyfile` are re-checked by the backend before the change.
- * Resolves to the file name of a backup copy that still has the old credentials and
- * could not be deleted, else null.
- */
+export interface MasterPasswordChange {
+  /** A backup copy that still has the old credentials and could not be deleted. */
+  stale_backup: string | null;
+  /** False when a saved fast-unlock copy could not be brought in line. */
+  fast_unlock_current: boolean;
+}
+
+/** `currentPassword`/`currentKeyfile` are re-checked by the backend before the change. */
 export const changeMasterPassword = (
   currentPassword: string,
   currentKeyfile: string | null,
@@ -51,7 +54,7 @@ export const changeMasterPassword = (
   keyfile: KeyfileAction,
   vaultId?: string,
 ) =>
-  invoke<string | null>("change_master_password", {
+  invoke<MasterPasswordChange>("change_master_password", {
     currentPassword,
     currentKeyfile,
     newPassword,
@@ -294,7 +297,9 @@ export const syncSetFolder = (vaultId?: string) => invoke<void>("sync_set_folder
 export const syncDisable = (vaultId?: string) => invoke<void>("sync_disable", { vaultId });
 
 export const gdriveConnect = (vaultId?: string) => invoke<void>("gdrive_connect", { vaultId });
-export const gdriveDisconnect = (vaultId?: string) => invoke<void>("gdrive_disconnect", { vaultId });
+/** `token_removed` is false when the saved Drive token is still in the system credential store. */
+export const gdriveDisconnect = (vaultId?: string) =>
+  invoke<{ token_removed: boolean }>("gdrive_disconnect", { vaultId });
 export const gdriveConnectCancel = () => invoke<void>("gdrive_connect_cancel");
 
 export const gdriveSetNote = (note: string, vaultId?: string) =>
@@ -324,6 +329,7 @@ export const nmhUnlockReply = (reqId: string, unlocked: boolean) =>
 export type NmhStatus = {
   enabled: boolean;
   running: boolean;
+  name_taken: boolean;
   chrome_registered: boolean;
   firefox_registered: boolean;
   host_path: string | null;

@@ -40,7 +40,7 @@ the project).
 | Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext; re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`). SQLite's heap blocks are zeroed before they are freed (`kokos-core/src/db/wipe_alloc.rs`); for the limits see "Memory remnants after lock" under "Accepted / deferred risks" |
 | Optional key file | User-supplied file on disk; only its SHA-256 digest is mixed into the KDF input (`kokos-core/src/keyfile.rs`) | The file's raw bytes are read into a `Zeroizing<Vec<u8>>` and never stored by Kokos |
 | TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | Display uses `totp_code`, which returns only the current 6/8-digit code, the remaining seconds and the period. The seed itself crosses the Rust↔JS IPC boundary when the user enters or saves it, and on an explicit "Reveal to edit" through `reveal_field` (protected fields of an unlocked vault only; see "Frontend XSS surface" under "Accepted / deferred risks") |
-| Keychain-stored master password (macOS fast unlock) | macOS Keychain, service `Kokos` (`src-tauri/src/keyring_store.rs`) | OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7) |
+| Saved master password (fast unlock) and Google Drive refresh token | macOS Keychain, service `Kokos`; Windows Credential Manager; Linux Secret Service (`src-tauri/src/keyring_store.rs`) | macOS: OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7). Windows and Linux have no per-app binding: any process of the same user can typically read the credential, or the Secret Service item while its keyring is unlocked (see the UDS peer-auth entry under "Accepted / deferred risks") |
 | Touch-ID-gated secret | A separate macOS Keychain item, service `Kokos-Biometric` (`src-tauri/src/biometric_macos.rs`) | `SecAccessControl` with `BIOMETRY_CURRENT_SET`, protection class `AccessibleWhenPasscodeSetThisDeviceOnly` (device-bound, no iCloud sync) |
 
 ## Trust boundaries
@@ -235,9 +235,15 @@ and the access-control primitives it can use differ.
   live on the pipe itself (`kokos-nmh/src/transport/named_pipe.rs`): an
   explicit *protected* security descriptor whose DACL is a single ACE granting
   only the current user's SID (never a NULL DACL, which would grant everyone),
-  `PIPE_REJECT_REMOTE_CLIENTS` so the name is not reachable over SMB, and
-  `FILE_FLAG_FIRST_PIPE_INSTANCE` so a squatter cannot pre-create the name and
-  receive connections meant for the app. The kernel enforces the DACL on every
+  `PIPE_REJECT_REMOTE_CLIENTS` so the name is not reachable over SMB, and an
+  explicit owner, the same SID. Pipe names are machine-wide, so another local
+  account can create this one before the app starts; two checks keep that a
+  denial of service. `FILE_FLAG_FIRST_PIPE_INSTANCE` makes the app refuse an
+  occupied name instead of joining a stranger's pipe (Settings then says the
+  name is taken), and both clients, the native-messaging host and the MCP
+  sidecar, compare the owner of the pipe they opened with their own user
+  before the first write: on a mismatch they close it and answer
+  `app_not_running`, with no token or request sent. The kernel enforces the DACL on every
   open, before any of our code runs, which makes it the structural counterpart
   of the `0600` socket. The rotating token is unchanged and platform-neutral.
   What has NO counterpart today is the `getpeereid(2)` gate — see the Windows
@@ -538,7 +544,12 @@ it inherits the ACL of the user profile directory) checks.
 - **Windows peer-auth is one notch weaker than unix (ACCEPTED; follow-ups
   named in the code):** the pipe DACL restricts connections to this user's SID
   and the rotating token still binds a connection to the current listener
-  generation, but two unix protections have no Windows counterpart yet:
+  generation. The server side is authenticated: clients talk only to a pipe
+  owned by their own user, so another account that holds the name first gets
+  nothing. An app from before the pipe had an explicit owner fails that check
+  when it runs elevated, because Windows then defaults the owner to the
+  Administrators group; it shows as not running until it is restarted at the
+  current version. Two unix protections have no Windows counterpart yet:
     1. **No peer-SID comparison.** `serve` refuses only a peer it cannot
        identify at all (`peer_is_identifiable`, via
        `GetNamedPipeClientProcessId`); it does not compare the client's user
