@@ -37,28 +37,35 @@ pub fn machine_id(dir: &Path) -> std::io::Result<String> {
     let json = serde_json::to_string_pretty(&Stored { device_id: id.clone() })
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     std::fs::create_dir_all(dir)?;
-    let path = file(dir);
-    let tmp = dir.join("device.json.tmp");
-    std::fs::write(&tmp, json.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, &path)?;
+    crate::paths::safe_io::write_atomic_inherited_acl(&file(dir), json.as_bytes())?;
     Ok(id)
 }
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
-static CACHED: OnceLock<String> = OnceLock::new();
+static CACHED: Mutex<Option<String>> = Mutex::new(None);
 
-/// Per-process cached machine id. Runs `machine_id(dir)` exactly once — which
-/// also closes the first-call `device.json.tmp` write race — and returns the
-/// cached value on every later call (`dir` is ignored after the first). Empty
-/// string only if both the read and the mint fail.
+/// Per-process cached machine id. Runs `machine_id(dir)` until it succeeds
+/// once, one caller at a time — two racing first calls must not mint two ids —
+/// and returns the cached value on every later call (`dir` is ignored then).
+/// Empty string only if both the read and the mint fail; a failure is not
+/// cached, so the next call tries again.
 pub fn cached(dir: &Path) -> String {
-    CACHED.get_or_init(|| machine_id(dir).unwrap_or_default()).clone()
+    cached_in(&CACHED, dir)
+}
+
+fn cached_in(slot: &Mutex<Option<String>>, dir: &Path) -> String {
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(id) = slot.as_ref() {
+        return id.clone();
+    }
+    match machine_id(dir) {
+        Ok(id) => {
+            *slot = Some(id.clone());
+            id
+        }
+        Err(_) => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -103,5 +110,29 @@ mod tests {
         let a = cached(dir.path());
         assert!(!a.is_empty());
         assert_eq!(a, cached(dir.path()));
+    }
+
+    #[test]
+    fn a_failed_first_call_is_retried_and_a_success_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = Mutex::new(None);
+        let blocked = dir.path().join("cfg");
+        std::fs::write(&blocked, b"a file where the directory should be").unwrap();
+        assert_eq!(cached_in(&slot, &blocked), "");
+        std::fs::remove_file(&blocked).unwrap();
+        let id = cached_in(&slot, &blocked);
+        assert_eq!(id.len(), 36);
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(cached_in(&slot, other.path()), id);
+        assert!(!file(other.path()).exists(), "a cached id must not be minted again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_json_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        machine_id(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(file(dir.path())).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

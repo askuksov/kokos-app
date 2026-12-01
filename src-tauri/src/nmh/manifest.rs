@@ -18,8 +18,9 @@
 //!    id-SHAPE validation (32 a-p letters) is the Tauri command layer's job,
 //!    not this module's — this is only a floor against this
 //!    module itself manufacturing a malformed entry.
-//!  - the file is written via temp-file + rename and `0o600` under
-//!    `#[cfg(unix)]`, mirroring `settings::save`.
+//!  - the file is written via temp-file + rename, the temp file created
+//!    `0o600` under `#[cfg(unix)]`. On Windows it keeps its directory's ACL:
+//!    the browser must be able to read it.
 //!  - Windows registration is two-part (file + HKCU key, see `registry_key`),
 //!    and the two halves are ordered so a partial failure fails CLOSED:
 //!    `install` writes the file first and rolls it back if the key write
@@ -30,9 +31,6 @@ pub use kokos_nmh::origin::Browser;
 
 use std::io;
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
@@ -379,8 +377,7 @@ pub fn json_for(browser: Browser, host_path: &str, extension_id: &str) -> String
 
 /// Writes the manifest file for `browser` into `dir_for`'s directory under
 /// `home`, creating the directory if needed and overwriting any existing
-/// manifest. Mirrors `settings::save`: write to a temp file, `0o600` it under
-/// `#[cfg(unix)]`, then atomically `rename` into place — so a reader (the
+/// manifest, atomically (`write_atomic_inherited_acl`) — so a reader (the
 /// browser) never observes a partially-written manifest. Returns the
 /// manifest's final path. `Err(Unsupported)` when `dir_for` returns `None`
 /// for this platform.
@@ -399,12 +396,8 @@ fn write_manifest(
     };
     std::fs::create_dir_all(&dir)?;
     let path = manifest_path(&dir);
-    let tmp = dir.join(format!("{}.json.tmp", kokos_nmh::transport::HOST_NAME));
     let data = json_for(browser, host_path, extension_id);
-    std::fs::write(&tmp, data)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, &path)?;
+    crate::paths::safe_io::write_atomic_inherited_acl(&path, data.as_bytes())?;
     Ok(path)
 }
 
@@ -492,8 +485,23 @@ pub fn remove(browser: Browser, home: &Path) -> io::Result<()> {
 /// registration with a path we no longer control.
 #[cfg(windows)]
 fn remove_at(browser: Browser, home: &Path, registry_root: &str) -> io::Result<()> {
-    delete_host_key(&registry_key(browser, registry_root))?;
+    remove_registration_at(browser, registry_root)?;
     remove_manifest_file(browser, home)
+}
+
+/// Only the HKCU key half of `remove`, for a caller that cannot tell where the
+/// manifest file is (`%APPDATA%` unset). It revokes the channel on its own; a
+/// manifest file left behind is inert without the key.
+#[cfg(windows)]
+pub fn remove_registration(browser: Browser) -> io::Result<()> {
+    remove_registration_at(browser, LIVE_REGISTRY_ROOT)
+}
+
+/// `remove_registration` with the HKCU root left open for the tests (see
+/// `registry_key`).
+#[cfg(windows)]
+fn remove_registration_at(browser: Browser, registry_root: &str) -> io::Result<()> {
+    delete_host_key(&registry_key(browser, registry_root))
 }
 
 /// Whether a manifest file for `browser` already exists under `home`. Reads
@@ -727,6 +735,23 @@ mod tests {
         remove(Browser::Chrome, home.path()).unwrap();
         assert!(!is_installed(Browser::Chrome, home.path()));
         remove(Browser::Chrome, home.path()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_registration_can_be_removed_without_knowing_where_the_file_is() {
+        let home = tempfile::tempdir().unwrap();
+        let p = install(
+            Browser::Chrome,
+            home.path(),
+            "/x/kokos-nmh",
+            "abcdefghijklmnop",
+        )
+        .unwrap();
+        remove_registration_at(Browser::Chrome, &test_registry_root()).unwrap();
+        assert!(!is_installed(Browser::Chrome, home.path()));
+        assert!(p.is_file(), "the file half is left alone");
+        remove_registration_at(Browser::Chrome, &test_registry_root()).unwrap();
     }
 
     #[test]

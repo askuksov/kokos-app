@@ -202,10 +202,12 @@ mod platform {
     }
 
     pub fn unregister_browser(browser: Browser) -> std::io::Result<()> {
-        let home = crate::commands::nmh_home().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is not set")
-        })?;
-        manifest::remove(browser, &home)
+        match crate::commands::nmh_home() {
+            Some(home) => manifest::remove(browser, &home),
+            // Without APPDATA the manifest file cannot be located, but the key
+            // is what the browser follows and must not outlive the app.
+            None => manifest::remove_registration(browser),
+        }
     }
 
     /// # Safety

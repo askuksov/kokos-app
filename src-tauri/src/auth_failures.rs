@@ -36,7 +36,7 @@ fn write(dir: &Path, map: &HashMap<String, Record>) {
         return;
     }
     if let Ok(json) = serde_json::to_string(map) {
-        let _ = std::fs::write(file(dir), json);
+        let _ = crate::paths::safe_io::write_atomic_inherited_acl(&file(dir), json.as_bytes());
     }
 }
 
@@ -74,6 +74,17 @@ mod tests {
         bump(dir.path(), "/tmp/a.vault");
         assert_eq!(take(dir.path(), "/tmp/a.vault"), 3);
         assert_eq!(take(dir.path(), "/tmp/a.vault"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only_even_over_an_older_wider_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(file(dir.path()), b"{}").unwrap();
+        std::fs::set_permissions(file(dir.path()), std::fs::Permissions::from_mode(0o644)).unwrap();
+        bump(dir.path(), "/tmp/a.vault");
+        assert_eq!(std::fs::metadata(file(dir.path())).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
