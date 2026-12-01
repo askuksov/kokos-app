@@ -14,10 +14,13 @@ pub use wipe_alloc::install as install_wiping_allocator;
 use crate::error::Result;
 
 /// The only way this crate opens SQLite: the allocator has to be configured
-/// before SQLite is first used.
+/// before SQLite is first used, and a large sort must not spill decrypted rows
+/// to a temporary file, as it would by default even for an in-memory database.
 fn connect() -> rusqlite::Result<Connection> {
     install_wiping_allocator();
-    Connection::open_in_memory()
+    let conn = Connection::open_in_memory()?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
 }
 
 /// Loads a decrypted SQLite image into memory.
@@ -178,6 +181,16 @@ pub fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_data_stays_in_memory_on_every_connection() {
+        let mut fresh = create_fresh().unwrap();
+        let image = serialize(&mut fresh).unwrap();
+        for conn in [fresh, open_in_memory(&image).unwrap()] {
+            let store: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+            assert_eq!(store, 2, "2 is MEMORY");
+        }
+    }
 
     #[test]
     fn fresh_db_has_target_schema() {
