@@ -88,6 +88,14 @@ tauri-plugin-single-instance = "~2.4.5"
 # tray.rs). Same dbus 0.9 tao already pulls in on Linux, 0 new lock entries.
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = "0.9"
+# The persistent Linux backend. Without a Linux store feature keyring aliases
+# its default backend to the in-memory mock here, so a remembered password or
+# a Drive token would report success and be gone after a restart. The sync
+# variant talks over the same dbus 0.9 as above (libdbus-1.so.3, which tao
+# already links, so packages gain no runtime dependency); the async one would
+# bring a second zbus. crypto-rust encrypts secrets in transit on the bus
+# without linking OpenSSL.
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

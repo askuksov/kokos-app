@@ -43,6 +43,15 @@ platforms:
 #
 # Until connected, enabling browser integration fails at the manifest write;
 # everything else in the app keeps working.
+#
+# The saved master password and the Google Drive sign-in live in the desktop's
+# Secret Service, reached through `password-manager-service`. It does not
+# auto-connect either:
+#
+#   sudo snap connect kokos:password-manager-service
+#
+# Until connected, fast unlock is not offered and turning it on (or connecting
+# Google Drive) reports that the credential store is not available.
 plugs:
   chrome-native-messaging:
     interface: personal-files
@@ -76,6 +85,8 @@ apps:
       - opengl
       - chrome-native-messaging
       - firefox-native-messaging
+      # Not auto-connected, see the note above `plugs:`.
+      - password-manager-service
 
   # The browser launches the sidecar itself, so it needs a path that resolves
   # OUTSIDE the sandbox. Declaring it as an app is what makes snapd generate

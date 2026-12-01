@@ -23,7 +23,7 @@ import { useTabs } from "../state/TabsContext";
 import { useT } from "../state/LangContext";
 import { PasswordField } from "../components/PasswordField";
 import { fileBasename, tildify } from "../lib/format";
-import { errorMessage, isUnlockSuperseded } from "../lib/errors";
+import { errorMessage, keepsSavedPassword } from "../lib/errors";
 import { RestoreWizard } from "./RestoreWizard";
 import kokosLogo from "../assets/kokos-logo.png";
 import { IconSvg } from "../components/IconSvg";
@@ -102,6 +102,13 @@ export function WelcomeScreen() {
   const [hint, setHint] = useState("");
   const [createKeyfile, setCreateKeyfile] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The vault whose saved password was asked for. Kept apart from `busy`: the
+  // system may wait on a prompt the user lost, and typing the password (or
+  // picking another vault) must stay possible.
+  const [askingPath, setAskingPath] = useState<string | null>(null);
+  // Bumped by every unlock attempt and change of vault, so a saved-password
+  // request that fails after that is not reported.
+  const attemptRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [recents, setRecents] = useState<RecentFile[]>([]);
   const [home, setHome] = useState<string | null>(null);
@@ -197,6 +204,7 @@ export function WelcomeScreen() {
   }, [pending?.kind, pending?.path]);
 
   function reset() {
+    attemptRef.current += 1;
     setPending(null);
     setPendingMissing(false);
     setPassword("");
@@ -210,6 +218,7 @@ export function WelcomeScreen() {
     setError(null);
     const path = await pickVaultPath(kind === "open" ? "open" : "save");
     if (!path) return;
+    attemptRef.current += 1;
     setPassword("");
     setHint("");
     setCreateKeyfile(null);
@@ -232,6 +241,7 @@ export function WelcomeScreen() {
   }, [addIntent, clearAddIntent]);
 
   function openRecent(path: string, missing = false) {
+    attemptRef.current += 1;
     setError(null);
     setPassword("");
     setHint("");
@@ -312,16 +322,19 @@ export function WelcomeScreen() {
 
   async function onFastUnlock() {
     if (pending?.kind !== "open") return;
+    const { path } = pending;
+    const attempt = ++attemptRef.current;
     setError(null);
-    setBusy(true);
+    setAskingPath(path);
     try {
-      await keychainUnlock(pending.path);
+      await keychainUnlock(path);
       await refreshStatus();
     } catch (err) {
-      if (!isUnlockSuperseded(err)) setPendingHasSaved(false);
+      if (attempt !== attemptRef.current) return;
+      if (!keepsSavedPassword(err)) setPendingHasSaved(false);
       setError(errorMessage(err, t));
     } finally {
-      setBusy(false);
+      setAskingPath((p) => (p === path ? null : p));
     }
   }
 
@@ -342,6 +355,7 @@ export function WelcomeScreen() {
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!pending || !password) return;
+    attemptRef.current += 1;
     setError(null);
     setBusy(true);
     try {
@@ -368,6 +382,8 @@ export function WelcomeScreen() {
       setBusy(false);
     }
   }
+
+  const asking = pending !== null && askingPath === pending.path;
 
   return (
     <div className="kv-onboard">
@@ -422,7 +438,7 @@ export function WelcomeScreen() {
                   type="button"
                   className="kv-btn is-primary is-lg is-block"
                   onClick={onTouchIdUnlock}
-                  disabled={busy}
+                  disabled={busy || asking}
                 >
                   {t("common.unlockTouchId")}
                 </button>
@@ -432,9 +448,9 @@ export function WelcomeScreen() {
                   type="button"
                   className={`kv-btn is-lg is-block ${pendingHasBiometric ? "is-ghost" : "is-primary"}`}
                   onClick={onFastUnlock}
-                  disabled={busy}
+                  disabled={busy || asking}
                 >
-                  {t("common.unlockSavedPassword")}
+                  {asking ? t("lock.unlocking") : t("common.unlockSavedPassword")}
                 </button>
               )}
               {pending.kind === "open" && openHint && (
