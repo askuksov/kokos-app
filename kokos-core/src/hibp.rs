@@ -9,7 +9,7 @@
 
 use rusqlite::Connection;
 use sha1::{Digest, Sha1};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::error::Result;
 
@@ -18,13 +18,20 @@ use crate::error::Result;
 const HIBP_RANGE_BASE: &str = "https://api.pwnedpasswords.com/range";
 
 /// SHA-1 the password, hex-uppercase, split into `(prefix5, suffix35)`.
-pub fn split(password: &str) -> (String, String) {
+/// Everything that identifies the password beyond the prefix is wiped on drop.
+fn split(password: &str) -> (String, Zeroizing<String>) {
     let mut hasher = Sha1::new();
     hasher.update(password.as_bytes());
-    let digest: [u8; 20] = hasher.finalize().into();
-    let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
+    let digest: Zeroizing<[u8; 20]> = Zeroizing::new(hasher.finalize().into());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    // Exact capacity, so no reallocation leaves a partial copy behind.
+    let mut hex = Zeroizing::new(String::with_capacity(40));
+    for b in digest.iter() {
+        hex.push(HEX[usize::from(b >> 4)] as char);
+        hex.push(HEX[usize::from(b & 0x0F)] as char);
+    }
     let (prefix, suffix) = hex.split_at(5);
-    (prefix.to_string(), suffix.to_string())
+    (prefix.to_string(), Zeroizing::new(suffix.to_string()))
 }
 
 /// The request URL for a prefix. This is the ONLY thing that egresses, so
@@ -39,7 +46,7 @@ pub fn range_url(prefix: &str) -> Option<String> {
 /// Match a suffix against an HIBP range response body (`SUFFIX:COUNT` lines,
 /// CRLF-separated, uppercase). Case-insensitive; malformed lines are skipped;
 /// a matched line with count `0` (Add-Padding filler) is NOT a breach.
-pub fn match_suffix(suffix: &str, body: &str) -> Option<u32> {
+fn match_suffix(suffix: &str, body: &str) -> Option<u32> {
     for line in body.lines() {
         let Some((suf, count)) = line.split_once(':') else {
             continue;
@@ -52,14 +59,14 @@ pub fn match_suffix(suffix: &str, body: &str) -> Option<u32> {
 }
 
 /// One password's range query. `prefix` is public (goes in the URL); `suffix`
-/// is PRIVATE so no caller outside this module can rebuild the full hash.
-#[derive(Clone)]
+/// is PRIVATE so no caller outside this module can rebuild the full hash, and
+/// wiped on drop. Not `Clone`: one scan makes one copy.
 pub struct HibpQuery {
     pub entry_id: String,
     pub title: String,
     pub field_name: String,
     pub prefix: String,
-    suffix: String,
+    suffix: Zeroizing<String>,
 }
 
 impl std::fmt::Debug for HibpQuery {
@@ -106,11 +113,10 @@ pub fn scan_queries(conn: &Connection) -> Result<Vec<HibpQuery>> {
     let mut queries = Vec::new();
     for row in rows {
         let (entry_id, title, field_name, value) = row?;
-        let Some(mut value) = value.filter(|s| !s.is_empty()) else {
+        let Some(value) = value.filter(|s| !s.is_empty()).map(Zeroizing::new) else {
             continue;
         };
         let (prefix, suffix) = split(&value);
-        value.zeroize();
         queries.push(HibpQuery {
             entry_id,
             title,
@@ -133,7 +139,7 @@ mod tests {
     fn split_uppercase_prefix5_suffix35() {
         let (prefix, suffix) = split("password");
         assert_eq!(prefix, "5BAA6");
-        assert_eq!(suffix, "1E4C9B93F3F0682250B6CF8331B7EE68FD8");
+        assert_eq!(suffix.as_str(), "1E4C9B93F3F0682250B6CF8331B7EE68FD8");
         assert_eq!(prefix.len(), 5);
         assert_eq!(suffix.len(), 35);
     }
@@ -144,11 +150,11 @@ mod tests {
         let url = range_url(&prefix).unwrap();
         assert!(url.ends_with("/5BAA6"), "url = {url}");
         assert!(
-            !url.contains(&suffix),
+            !url.contains(suffix.as_str()),
             "the suffix must NEVER be in the URL"
         );
         assert!(
-            !url.to_uppercase().contains(&format!("{prefix}{suffix}")),
+            !url.to_uppercase().contains(&format!("{prefix}{}", suffix.as_str())),
             "no full hash"
         );
     }
@@ -167,7 +173,7 @@ mod tests {
         ] {
             assert_eq!(range_url(bad), None, "{bad:?} must be refused");
         }
-        assert_eq!(range_url(&format!("{prefix}{suffix}")), None, "full hash refused");
+        assert_eq!(range_url(&format!("{prefix}{}", suffix.as_str())), None, "full hash refused");
         assert!(range_url("5baa6").is_some(), "lowercase hex is still a 5-char prefix");
     }
 
@@ -190,7 +196,7 @@ mod tests {
     #[test]
     fn match_suffix_zero_count_padding_is_not_compromised() {
         let (_p, suffix) = split("password");
-        let body = format!("{suffix}:0\r\n");
+        let body = format!("{}:0\r\n", suffix.as_str());
         assert_eq!(
             match_suffix(&suffix, &body),
             None,
@@ -201,7 +207,7 @@ mod tests {
     #[test]
     fn match_suffix_tolerates_malformed_lines() {
         let (_p, suffix) = split("password");
-        let body = format!("garbage-no-colon\r\nNOTAHEX:notanumber\r\n{suffix}:5\r\n\r\n");
+        let body = format!("garbage-no-colon\r\nNOTAHEX:notanumber\r\n{}:5\r\n\r\n", suffix.as_str());
         assert_eq!(match_suffix(&suffix, &body), Some(5));
     }
 

@@ -16,21 +16,20 @@ pub const LEGACY_MAGIC: [u8; 8] = *b"VAULTDB\0";
 pub const FLAG_KEYFILE: u8 = 0b0000_0001;
 pub const CURRENT_VERSION: u32 = 3;
 
-/// Enough for magic + version + flags + a generous hint + KDF + salt + nonce.
-const HEADER_READ_LIMIT: usize = 4096;
+/// Everything in a header but the hint: 8 magic + 4 version + 1 flags + 2 hint
+/// length + 9 KDF + 32 salt + 24 nonce.
+const FIXED_HEADER_LEN: usize = 8 + 4 + 1 + 2 + 9 + SALT_LEN + NONCE_LEN;
+
+/// The largest header `Header::parse` accepts: the hint length is a u16.
+const HEADER_READ_LIMIT: usize = FIXED_HEADER_LEN + u16::MAX as usize;
 
 /// Maximum hint length in **bytes** (UTF-8), enforced by `vault::create`,
 /// `vault::change_password`, and `vault::set_hint`.
 ///
-/// The cap exists so a hint can never make `read_header_only` fail: that
-/// function reads at most `HEADER_READ_LIMIT` bytes (it must never touch the
-/// encrypted body), and the fixed part of the header is 80 bytes — 8 magic +
-/// 4 version + 1 flags + 2 hint length + 9 KDF + 32 salt + 24 nonce. A hint
-/// beyond the remaining budget yields a vault whose PRE-OPEN probe cannot
-/// parse, so `Welcome`/`TabLock` silently lose both the hint line and the
-/// "needs a key file" line while `open` — which reads the whole file — keeps
-/// working. 255 leaves an enormous margin and is far more than a usable hint
-/// needs.
+/// The length field is a u16, so a longer hint could not be written at all;
+/// older builds had no cap and could store anything up to that, which is why
+/// `read_header_only` reads up to `HEADER_READ_LIMIT` and not just enough for
+/// this. 255 is far more than a usable hint needs.
 ///
 /// Bytes, not characters: Cyrillic is 2 bytes per character in UTF-8, so any
 /// character-based limit in the UI would misreport the real budget.
@@ -114,7 +113,8 @@ impl Header {
     }
 }
 
-/// Reads only the header — the file body is never touched.
+/// Reads only the header — at most `HEADER_READ_LIMIT` bytes, however large
+/// the file is.
 ///
 /// Uses `Read::take` + `read_to_end` rather than a single `read()` call:
 /// `Read::read` is permitted by the trait contract to return fewer bytes
@@ -122,10 +122,10 @@ impl Header {
 /// so one call is not guaranteed to fill the buffer. `take(N).read_to_end`
 /// loops until either `N` bytes have been read or EOF, while still never
 /// requesting a single byte past `HEADER_READ_LIMIT` from the underlying
-/// file — the body remains untouched.
+/// file.
 pub fn read_header_only(path: &Path) -> Result<Header> {
     let f = std::fs::File::open(path)?;
-    let mut buf = Vec::with_capacity(HEADER_READ_LIMIT);
+    let mut buf = Vec::new();
     f.take(HEADER_READ_LIMIT as u64).read_to_end(&mut buf)?;
     Header::parse(&buf).map(|(h, _)| h)
 }
@@ -189,6 +189,35 @@ mod tests {
         h.write(&mut out);
         let (parsed, _) = Header::parse(&out).unwrap();
         assert_eq!(parsed, h);
+    }
+
+    #[test]
+    fn read_header_only_accepts_the_longest_hint_parse_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        for len in [MAX_HINT_LEN, 4096, u16::MAX as usize] {
+            let mut h = sample_header(CURRENT_VERSION);
+            h.hint = "h".repeat(len);
+            let mut out = Vec::new();
+            h.write(&mut out);
+            assert_eq!(out.len(), FIXED_HEADER_LEN + len);
+            out.extend_from_slice(&[0u8; 64]);
+            let p = dir.path().join(format!("{len}.kokos"));
+            std::fs::write(&p, &out).unwrap();
+            assert_eq!(read_header_only(&p).unwrap(), h, "hint of {len} bytes");
+        }
+    }
+
+    #[test]
+    fn read_header_only_fails_on_a_truncated_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = sample_header(CURRENT_VERSION);
+        h.hint = "h".repeat(5000);
+        let mut out = Vec::new();
+        h.write(&mut out);
+        out.truncate(4096);
+        let p = dir.path().join("cut.kokos");
+        std::fs::write(&p, &out).unwrap();
+        assert!(matches!(read_header_only(&p), Err(VaultError::HeaderMalformed)));
     }
 
     #[test]
