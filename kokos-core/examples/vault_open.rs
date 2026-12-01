@@ -4,8 +4,8 @@
 use zeroize::Zeroizing;
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: vault_open <path> [keyfile]");
-    let keyfile = std::env::args().nth(2);
+    let path = std::env::args_os().nth(1).expect("usage: vault_open <path> [keyfile]");
+    let keyfile = std::env::args_os().nth(2);
 
     let pw = Zeroizing::new(rpassword::prompt_password("password: ").expect("failed to read password"));
 
