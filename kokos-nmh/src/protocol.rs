@@ -23,6 +23,9 @@ pub mod codes {
     pub const TIMEOUT: &str = "timeout";
     pub const UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
     pub const INTERNAL: &str = "internal";
+    /// The app read the request on a connection from before a listener restart
+    /// and did NOT dispatch it, so it is safe to re-send on a fresh one.
+    pub const STALE_STREAM: &str = "stale_stream";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
