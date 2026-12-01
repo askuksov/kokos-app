@@ -5,7 +5,7 @@ use std::io;
 
 use kokos_nmh::framing::{read_frame, write_frame};
 use kokos_nmh::mcp_wire::{timeout_for, McpHello, McpHelloFrame};
-use kokos_nmh::protocol::{Request, Response, PROTOCOL_VERSION};
+use kokos_nmh::protocol::{codes, Request, Response, PROTOCOL_VERSION};
 use kokos_nmh::transport::{self, Conn};
 use serde_json::Value;
 
@@ -133,8 +133,11 @@ impl Bridge {
         let mut retried = false;
         let resp = loop {
             match self.round_trip(action, &bytes) {
-                Ok(r) if is_stale_stream(&r) && !retried => {
+                Ok(r) if is_stale_stream(&r) => {
                     self.conn = None;
+                    if retried {
+                        return Err(not_running());
+                    }
                     retried = true;
                 }
                 Ok(r) => break r,
@@ -159,13 +162,11 @@ impl Bridge {
     }
 }
 
-/// The app read this request on a stream from before a listener restart and
-/// refused it WITHOUT dispatching (see `serve_session` in the app's `mcp`
-/// module), so re-sending it on a fresh connection cannot repeat an action.
-const STALE_STREAM: &str = "stale_stream";
-
+/// The app refused the request WITHOUT dispatching it (see `serve_session` in
+/// the app's `mcp` module), so re-sending it on a fresh connection cannot
+/// repeat an action.
 fn is_stale_stream(r: &Response) -> bool {
-    !r.ok && r.error.as_ref().is_some_and(|e| e.code == STALE_STREAM)
+    !r.ok && r.error.as_ref().is_some_and(|e| e.code == codes::STALE_STREAM)
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -312,7 +313,7 @@ mod tests {
                 write_frame(&mut s1, &ok_reply(&req)).unwrap();
                 // The listener restarted: refuse the next request undispatched.
                 let req2: Request = serde_json::from_slice(&read_frame(&mut s1).unwrap().unwrap()).unwrap();
-                let stale = Response::err(&req2.id, STALE_STREAM, "listener restarted");
+                let stale = Response::err(&req2.id, codes::STALE_STREAM, "listener restarted");
                 write_frame(&mut s1, &serde_json::to_vec(&stale).unwrap()).unwrap();
             });
             std::thread::spawn(move || {
@@ -324,6 +325,25 @@ mod tests {
             assert!(b.call("propose_changes", serde_json::json!({})).is_ok());
             let second = b.call("propose_changes", serde_json::json!({}));
             assert!(second.is_ok(), "{:?}", second.err());
+            assert_eq!(*dials.lock().unwrap(), 2);
+        }
+
+        #[test]
+        fn a_second_stale_stream_answer_is_reported_as_not_running() {
+            let (c1, s1) = UnixStream::pair().unwrap();
+            let (c2, s2) = UnixStream::pair().unwrap();
+            let (c, dials) = connector(vec![c2, c1]);
+            for mut s in [s1, s2] {
+                std::thread::spawn(move || {
+                    let _hello = read_frame(&mut s).unwrap();
+                    let req: Request = serde_json::from_slice(&read_frame(&mut s).unwrap().unwrap()).unwrap();
+                    let stale = Response::err(&req.id, codes::STALE_STREAM, "listener restarted");
+                    write_frame(&mut s, &serde_json::to_vec(&stale).unwrap()).unwrap();
+                });
+            }
+            let mut b = Bridge::with_connector("t".into(), c);
+            let e = b.call("propose_changes", serde_json::json!({})).unwrap_err();
+            assert_eq!(e.code, "app_not_running");
             assert_eq!(*dials.lock().unwrap(), 2);
         }
     }

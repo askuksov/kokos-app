@@ -154,13 +154,6 @@ fn encode(resp: &Response) -> Vec<u8> {
     }
 }
 
-/// Error code for a request read on a stream that is no longer live (MCP
-/// turned off, or off and on again, while the read was parked). It promises
-/// the request was not dispatched; the sidecar's bridge matches this exact
-/// string to re-send on a fresh connection.
-#[cfg(any(unix, windows))]
-const STALE_STREAM: &str = "stale_stream";
-
 #[cfg(any(unix, windows))]
 fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
     use session::HelloError;
@@ -210,7 +203,7 @@ fn serve_session<S: Read + Write>(app: tauri::AppHandle, stream: &mut S) {
             // answer proves the request was NOT dispatched; the sidecar
             // re-dials and re-sends it once.
             let id = parsed.as_ref().map(|r| r.id.as_str()).unwrap_or("");
-            let _ = write_frame(stream, &encode(&Response::err(id, STALE_STREAM, "this connection is no longer current; reconnect")));
+            let _ = write_frame(stream, &encode(&Response::err(id, codes::STALE_STREAM, "this connection is no longer current; reconnect")));
             break;
         }
         let resp = match parsed {
