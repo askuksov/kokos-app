@@ -68,11 +68,10 @@ recipe_sum="${sha256sums[0]:-}"
 # The download URL is the one artifact-identity field nothing else here gates:
 # the local-copy bypass below means makepkg in this test never downloads, so a
 # wrong URL (e.g. a casing mismatch against what the pool actually published)
-# would otherwise sail through every check in this file. --no-url-check exists
-# for synthetic fixtures that are never published under this name, so there is
-# nothing real to fetch.
+# would otherwise sail through every check in this file. --no-url-check is
+# for a real .deb that is not attached to a release yet.
 if [ "$NO_URL_CHECK" -eq 1 ]; then
-  echo "NOTE: --no-url-check set — skipping the source-URL fetch (fixture run)."
+  echo "NOTE: --no-url-check set — skipping the source-URL fetch (unpublished artifact)."
 else
   command -v curl >/dev/null || { echo "FAIL: curl not found"; exit 1; }
   url="${source[0]#*::}"
@@ -131,7 +130,9 @@ fi
 find /usr/share/icons/hicolor -iname "*kokos*" | head -1 | grep -q . \
   || echo "NOTE: no hicolor icon in the payload"
 [ -f /usr/share/licenses/kokos-bin/LICENSE ] \
-  || echo "NOTE: no licence file — the deb carried no usr/share/doc/*/copyright"
+  || { echo "FAIL: no licence file in the package"; fail=1; }
+[ -f /usr/share/licenses/kokos-bin/THIRD-PARTY-NOTICES.md ] \
+  || { echo "FAIL: no third-party notices in the package"; fail=1; }
 
 pacman -Qi kokos-bin | grep -q "webkit2gtk-4.1" || { echo "FAIL: webkit2gtk-4.1 absent from the installed depends"; fail=1; }
 exit "$fail"
