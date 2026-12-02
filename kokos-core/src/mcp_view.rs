@@ -119,7 +119,10 @@ fn normalize(v: &str) -> String {
 /// punycode `host_of` compares by.
 pub fn strip_url(raw: &str) -> String {
     let host = host_of(raw.trim()).filter(|h| plausible_host(h)).unwrap_or_default();
-    if raw.is_ascii() {
+    // Whether the name itself was written in its own script; the path does not count.
+    let authority = raw.trim().split_once("://").map_or(raw.trim(), |(_, rest)| rest);
+    let written = authority.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    if written.is_ascii() {
         return host;
     }
     match idna::domain_to_unicode(&host) {
@@ -369,7 +372,9 @@ pub fn find_duplicates(conn: &Connection) -> Result<Vec<DuplicateGroup>> {
         id: String,
         password: Option<String>,
     }
-    let mut groups: BTreeMap<(String, String), Vec<Member>> = BTreeMap::new();
+    // Keyed by the ASCII host, so one site written in two scripts is one group;
+    // the name shown is the first member's.
+    let mut groups: BTreeMap<(String, String), (String, Vec<Member>)> = BTreeMap::new();
     for e in live_entries(conn)? {
         if e.entry_type != "login" {
             continue;
@@ -381,8 +386,9 @@ pub fn find_duplicates(conn: &Connection) -> Result<Vec<DuplicateGroup>> {
             .fields
             .iter()
             .filter(|f| f.template_id.as_deref() == Some(TPL_URL) && allowed_value(&e.entry_type, f, false))
-            .find_map(|f| f.value.as_deref().map(strip_url).filter(|h| !h.is_empty()));
-        let Some(host) = host else { continue };
+            .find_map(|f| f.value.as_deref().filter(|v| !strip_url(v).is_empty()));
+        let Some(url) = host else { continue };
+        let (host, shown) = (host_of(url.trim()).unwrap_or_default(), strip_url(url));
         let login = e
             .fields
             .iter()
@@ -403,12 +409,12 @@ pub fn find_duplicates(conn: &Connection) -> Result<Vec<DuplicateGroup>> {
             .optional()?
             .flatten()
             .filter(|v: &String| !v.is_empty());
-        groups.entry((host, login)).or_default().push(Member { id: e.id, password });
+        groups.entry((host, login)).or_insert_with(|| (shown, Vec::new())).1.push(Member { id: e.id, password });
     }
     Ok(groups
         .into_iter()
-        .filter(|(_, m)| m.len() >= 2)
-        .map(|((host, _), m)| {
+        .filter(|(_, (_, m))| m.len() >= 2)
+        .map(|(_, (host, m))| {
             let first = m[0].password.as_deref();
             let same_password = first.is_some() && m.iter().all(|x| x.password.as_deref() == first);
             DuplicateGroup { entry_ids: m.into_iter().map(|x| x.id).collect(), host, same_password }
@@ -578,6 +584,7 @@ mod tests {
         assert_eq!(strip_url("http://192.168.1.1/admin?x=1"), "192.168.1.1");
         assert_eq!(strip_url("https://[::1]:8080/a"), "[::1]");
         assert_eq!(strip_url("https://пример.рф/вход"), "пример.рф");
+        assert_eq!(strip_url("https://xn--bcher-kva.de/ü"), "xn--bcher-kva.de", "the path does not decide the script");
     }
 
     #[test]
