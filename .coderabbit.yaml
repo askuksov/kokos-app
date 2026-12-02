@@ -15,5 +15,11 @@ reviews:
     - "!THIRD-PARTY-NOTICES.md"
     - "!**/icons/**"
     - "!public/icon/**"
+    # Kept out to stay under the review size limit; reviewed by hand.
+    - "!**/*.css"
+    - "!src/lib/i18n/**"
+    - "!packaging/**"
+    - "!tools/**"
+    - "!docs/**"
 chat:
   auto_reply: true
