@@ -732,22 +732,24 @@ pub(crate) fn is_csv_header(header: &[String]) -> bool {
 /// first field is kept under an empty name. Slices of the cell, one at a time:
 /// the file is untrusted, so nothing is stored per field.
 fn csv_custom_fields<'a>(cell: &'a str, mut each: impl FnMut(&'a str, &'a str)) {
-    let mut emit = |name: &'a str, value: &'a str| match name {
-        "" => {
+    // `None` for the loose text before the first field; a field with an empty
+    // name is `Some("")` and keeps its value as written.
+    let mut emit = |name: Option<&'a str>, value: &'a str| match name {
+        None => {
             let loose = value.trim_matches(['\r', '\n']);
             if !loose.trim().is_empty() {
                 each("", loose);
             }
         }
-        _ => each(name, value.trim_end_matches(['\r', '\n'])),
+        Some(name) => each(name, value.trim_end_matches(['\r', '\n'])),
     };
     // Name and start of the field being read.
-    let mut current = ("", 0);
+    let mut current = (None, 0);
     let mut pos = 0;
     for line in cell.split_inclusive('\n') {
         if let Some((name, _)) = line.split_once(": ") {
             emit(current.0, &cell[current.1..pos]);
-            current = (name, pos + name.len() + 2);
+            current = (Some(name), pos + name.len() + 2);
         }
         pos += line.len();
     }
@@ -800,6 +802,10 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         let folder = get(cols.folder);
         let favorite = matches!(get(cols.favorite).trim(), "1" | "true" | "TRUE" | "True");
         let mut b = ItemBuilder::new();
+        // Every row counts, as in the JSON export: unsupported ones too.
+        if items.len() + skipped_unsupported as usize >= MAX_BITWARDEN_ITEMS {
+            return Err(VaultError::BitwardenTooManyItems);
+        }
         let (entry_type, title, notes) = match get(Some(cols.kind)).trim().to_lowercase().as_str() {
             // A row with no type is a login, as Bitwarden itself reads it.
             "login" | "" => {
@@ -827,9 +833,6 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         // The field type is lost in the CSV export, so every custom field
         // comes back as text.
         csv_custom_fields(get(Some(cols.fields)), |fname, fvalue| b.custom(fname, fvalue, false));
-        if items.len() >= MAX_BITWARDEN_ITEMS {
-            return Err(VaultError::BitwardenTooManyItems);
-        }
         items.push(b.finish(entry_type, title, notes, favorite, folder));
     }
     Ok(BitwardenExport { format: BitwardenFormat::Csv, items, skipped_unsupported, passkeys_not_imported: 0, histories_not_imported: 0 })
@@ -1197,6 +1200,11 @@ mod tests {
         let rows = format!("{CSV_HEADER}\n{}", "a\n".repeat(MAX_BITWARDEN_ITEMS + 1));
         let err = parse(rows.replace("\na", "\na,,note").as_bytes());
         assert!(matches!(err, Err(VaultError::BitwardenTooManyItems)));
+        let supported = format!("{CSV_HEADER}\n{}", "a\n".repeat(MAX_BITWARDEN_ITEMS));
+        assert!(parse(supported.as_bytes()).is_ok());
+        let with_unsupported = format!("{supported},,card\n");
+        let err = parse(with_unsupported.as_bytes());
+        assert!(matches!(err, Err(VaultError::BitwardenTooManyItems)), "unsupported rows count too");
     }
 
     #[test]
@@ -1374,6 +1382,7 @@ mod tests {
         );
         assert!(fields(" \n").is_empty());
         assert_eq!(fields("A: 1\n: 2\nB: 3"), vec![("A", "1"), ("", "2"), ("B", "3")]);
+        assert_eq!(fields(": \nsecond line"), vec![("", "\nsecond line")], "a field opened by the separator keeps its value");
     }
 
     #[test]

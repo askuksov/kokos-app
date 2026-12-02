@@ -398,7 +398,7 @@ fn import_entry(
     for b in &e.binaries {
         match crate::attachments::add(tx, &entry_id, &b.filename, None, &b.data, now) {
             Ok(_) => {}
-            Err(VaultError::AttachmentTooLarge) => rep.skipped_attachments += 1,
+            Err(VaultError::AttachmentTooLarge) => rep.skipped_attachments = rep.skipped_attachments.saturating_add(1),
             Err(err) => return Err(err),
         }
     }
