@@ -121,15 +121,32 @@ pub(crate) fn field_detail(template_id: Option<&str>, field_type: &str, name: &s
     Some(detail("field", name, value))
 }
 
+/// Verbatim: both importers store notes as they come, so indentation that is
+/// not in the vault yet is something an import would add.
 pub(crate) fn notes_detail(notes: &str) -> Option<Detail> {
-    let notes = notes.trim();
-    (!notes.is_empty()).then(|| detail("notes", "", notes))
+    (!notes.trim().is_empty()).then(|| detail("notes", "", notes))
+}
+
+/// One known login exactly: a key with the full set of its details, in an
+/// order-independent form.
+fn exact(key: &[u8; 32], details: &HashSet<Detail>) -> [u8; 32] {
+    let mut sorted: Vec<&Detail> = details.iter().collect();
+    sorted.sort_unstable();
+    let mut h = Sha256::new();
+    h.update(key);
+    for d in sorted {
+        h.update(d);
+    }
+    h.finalize().into()
 }
 
 /// Logins to compare with: those in the vault, then those just imported.
 pub(crate) struct KnownLogins {
     details: Vec<HashSet<Detail>>,
     by_key: HashMap<[u8; 32], Vec<usize>>,
+    /// `exact` of every key of every login, beyond the candidate limit too: an
+    /// unchanged re-import must find its logins however many share a key.
+    exact: HashSet<[u8; 32]>,
 }
 
 /// The parts of a vault login its duplicate keys are made of.
@@ -148,7 +165,7 @@ struct LoginParts {
 
 impl LoginParts {
     fn add(&mut self, template_id: Option<&str>, field_type: &str, name: &str, protected: bool, value: Zeroizing<String>) {
-        if template_id == Some("tpl_username") && !value.is_empty() {
+        if template_id == Some("tpl_username") && !value.trim().is_empty() {
             self.usernames.push(value.clone());
         }
         if template_id == Some("tpl_password") && self.password.is_empty() {
@@ -166,6 +183,7 @@ impl LoginParts {
                 || (template_id.is_none()
                     && field_type == "text"
                     && matches!(name.to_lowercase().as_str(), "username" | "login" | "user" | "user name")))
+            && !value.trim().is_empty()
         {
             self.fallback_names.push(value);
         }
@@ -193,7 +211,8 @@ impl LoginParts {
         sites.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
         sites.dedup_by(|a, b| a.as_str() == b.as_str());
 
-        let username = self.usernames.first().map_or("", |u| u.as_str());
+        // The login it is known by: its username, else what stands in for one.
+        let username = self.usernames.first().or(self.fallback_names.first()).map_or("", |u| u.as_str());
         for s in &sites {
             f(site_key(s, username, &self.password));
         }
@@ -213,7 +232,7 @@ impl LoginParts {
 impl KnownLogins {
     /// Reads the live logins; only keys in `wanted` (the export's own) are kept.
     pub(crate) fn load(conn: &Connection, wanted: &HashSet<[u8; 32]>) -> Result<Self> {
-        let mut known = KnownLogins { details: Vec::new(), by_key: HashMap::new() };
+        let mut known = KnownLogins { details: Vec::new(), by_key: HashMap::new(), exact: HashSet::new() };
         let mut stmt = conn.prepare(
             "SELECT e.id, e.notes, f.template_id, f.field_type, f.name, f.value, f.is_protected, e.title
              FROM entries e LEFT JOIN entry_fields f ON f.entry_id = e.id
@@ -264,6 +283,9 @@ impl KnownLogins {
     /// Whether a known login with one of `keys` already holds all of `details`.
     /// Each candidate is compared once, at most `MAX_LOGIN_CANDIDATES` in all.
     pub(crate) fn covers(&self, keys: &[[u8; 32]], details: &HashSet<Detail>) -> bool {
+        if keys.iter().any(|k| self.exact.contains(&exact(k, details))) {
+            return true;
+        }
         let mut checked = HashSet::new();
         for &i in keys.iter().filter_map(|k| self.by_key.get(k)).flatten() {
             if !checked.insert(i) {
@@ -285,6 +307,7 @@ impl KnownLogins {
         let i = self.details.len();
         let mut kept = false;
         for k in keys {
+            self.exact.insert(exact(&k, &details));
             let list = self.by_key.entry(k).or_default();
             if list.len() < MAX_LOGIN_CANDIDATES {
                 list.push(i);
@@ -331,6 +354,49 @@ mod tests {
     }
 
     #[test]
+    fn an_email_login_is_not_known_by_an_empty_username() {
+        let mut p = LoginParts::default();
+        p.add(Some("tpl_url"), "url", "URL", false, value("https://a.com"));
+        p.add(Some("tpl_email"), "email", "Email", false, value("alice@example.com"));
+        p.add(Some("tpl_password"), "secret", "Password", true, value("pw"));
+        let k = keys(&p);
+        assert!(k.contains(&dup_key("https://a.com", "alice@example.com", "pw")));
+        assert!(!k.contains(&dup_key("https://a.com", "", "pw")), "a password-only row is another login");
+        let mut bare = LoginParts::default();
+        bare.add(Some("tpl_url"), "url", "URL", false, value("https://a.com"));
+        bare.add(Some("tpl_password"), "secret", "Password", true, value("pw"));
+        assert!(keys(&bare).contains(&dup_key("https://a.com", "", "pw")), "without any login it is the empty one");
+    }
+
+    #[test]
+    fn a_blank_username_lets_the_email_count() {
+        let mut p = LoginParts::default();
+        p.add(Some("tpl_url"), "url", "URL", false, value("https://a.com"));
+        p.add(Some("tpl_username"), "text", "Username", false, value("\u{a0} "));
+        p.add(Some("tpl_email"), "email", "Email", false, value(" alice@example.com"));
+        p.add(Some("tpl_password"), "secret", "Password", true, value("pw"));
+        let k = keys(&p);
+        assert!(k.contains(&dup_key("https://a.com", " alice@example.com", "pw")), "kept verbatim");
+        assert!(!k.contains(&dup_key("https://a.com", "\u{a0} ", "pw")));
+    }
+
+    #[test]
+    fn notes_differing_only_in_indentation_are_different() {
+        assert_ne!(notes_detail("command\nnext"), notes_detail("    command\nnext"));
+        assert_eq!(notes_detail(" \n "), None);
+    }
+
+    #[test]
+    fn an_unchanged_login_is_found_beyond_the_candidate_limit() {
+        let mut known = known();
+        for i in 0..=MAX_LOGIN_CANDIDATES {
+            known.add([key(0)], one(i));
+        }
+        assert!(known.covers(&[key(0)], &one(MAX_LOGIN_CANDIDATES)), "the 65th is found exactly");
+        assert!(!known.covers(&[key(0)], &one(MAX_LOGIN_CANDIDATES + 1)));
+    }
+
+    #[test]
     fn keys_per_entry_are_capped() {
         let mut p = LoginParts::default();
         p.add(Some("tpl_username"), "text", "Username", false, value("me"));
@@ -346,7 +412,7 @@ mod tests {
     }
 
     fn known() -> KnownLogins {
-        KnownLogins { details: Vec::new(), by_key: HashMap::new() }
+        KnownLogins { details: Vec::new(), by_key: HashMap::new(), exact: HashSet::new() }
     }
 
     fn one(n: usize) -> HashSet<Detail> {
