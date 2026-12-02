@@ -159,6 +159,10 @@ struct LoginParts {
     usernames: Vec<Zeroizing<String>>,
     /// Emails and login-like fields: they only count without a username.
     fallback_names: Vec<Zeroizing<String>>,
+    /// The first email: the login of an entry without a username. An
+    /// untemplated login-like field is not, an importer keeps such a field as
+    /// it found it next to an empty username.
+    email: Zeroizing<String>,
     passwords: Vec<Zeroizing<String>>,
     password: Zeroizing<String>,
 }
@@ -185,6 +189,9 @@ impl LoginParts {
                     && matches!(name.to_lowercase().as_str(), "username" | "login" | "user" | "user name")))
             && !value.trim().is_empty()
         {
+            if self.email.is_empty() && (template_id == Some("tpl_email") || field_type == "email") {
+                self.email = value.clone();
+            }
             self.fallback_names.push(value);
         }
     }
@@ -211,8 +218,8 @@ impl LoginParts {
         sites.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
         sites.dedup_by(|a, b| a.as_str() == b.as_str());
 
-        // The login it is known by: its username, else what stands in for one.
-        let username = self.usernames.first().or(self.fallback_names.first()).map_or("", |u| u.as_str());
+        // The login it is known by: its username, else its email.
+        let username = self.usernames.first().map_or(self.email.as_str(), |u| u.as_str());
         for s in &sites {
             f(site_key(s, username, &self.password));
         }
@@ -391,6 +398,15 @@ mod tests {
         bare.add(Some("tpl_url"), "url", "URL", false, value("https://a.com"));
         bare.add(Some("tpl_password"), "secret", "Password", true, value("pw"));
         assert!(keys(&bare).contains(&dup_key("https://a.com", "", "pw")), "without any login it is the empty one");
+    }
+
+    #[test]
+    fn a_login_like_field_does_not_replace_an_empty_username() {
+        let mut p = LoginParts::default();
+        p.add(Some("tpl_url"), "url", "URL", false, value("https://a.com"));
+        p.add(None, "text", "Login", false, value("other"));
+        p.add(Some("tpl_password"), "secret", "Password", true, value("pw"));
+        assert!(keys(&p).contains(&dup_key("https://a.com", "", "pw")), "as an importer stored it");
     }
 
     #[test]
