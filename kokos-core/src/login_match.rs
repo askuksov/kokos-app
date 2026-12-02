@@ -243,11 +243,17 @@ impl KnownLogins {
         let mut current: Option<String> = None;
         let mut parts = LoginParts::default();
         let mut details = HashSet::new();
+        let mut url_details = HashSet::new();
         while let Some(r) = rows.next()? {
             let id: String = r.get(0)?;
             if current.as_deref() != Some(id.as_str()) {
                 if current.is_some() {
-                    known.add_parts(std::mem::take(&mut parts), std::mem::take(&mut details), wanted);
+                    known.add_parts(
+                        std::mem::take(&mut parts),
+                        std::mem::take(&mut details),
+                        &std::mem::take(&mut url_details),
+                        wanted,
+                    );
                 }
                 let notes = Zeroizing::new(r.get::<_, Option<String>>(1)?.unwrap_or_default());
                 details.extend(notes_detail(&notes));
@@ -259,16 +265,29 @@ impl KnownLogins {
             let field_type = r.get::<_, Option<String>>(3)?.unwrap_or_default();
             let value = Zeroizing::new(r.get::<_, Option<String>>(5)?.unwrap_or_default());
             let protected = r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
-            details.extend(field_detail(template_id.as_deref(), &field_type, &name, &value));
+            let d = field_detail(template_id.as_deref(), &field_type, &name, &value);
+            if template_id.as_deref() == Some("tpl_url") || field_type == "url" {
+                url_details.extend(d);
+            }
+            details.extend(d);
             parts.add(template_id.as_deref(), &field_type, &name, protected, value);
         }
         if current.is_some() {
-            known.add_parts(parts, details, wanted);
+            known.add_parts(parts, details, &url_details, wanted);
         }
         Ok(known)
     }
 
-    fn add_parts(&mut self, parts: LoginParts, details: HashSet<Detail>, wanted: &HashSet<[u8; 32]>) {
+    /// `url_details` are the part of `details` a browser row cannot carry (its
+    /// URL is in the key): an unchanged browser re-import must find the entry
+    /// exactly without them too.
+    fn add_parts(
+        &mut self,
+        parts: LoginParts,
+        details: HashSet<Detail>,
+        url_details: &HashSet<Detail>,
+        wanted: &HashSet<[u8; 32]>,
+    ) {
         let mut keys: HashSet<[u8; 32]> = HashSet::new();
         parts.for_each_key(|k| {
             if wanted.contains(&k) {
@@ -276,6 +295,12 @@ impl KnownLogins {
             }
         });
         if !keys.is_empty() {
+            if !url_details.is_empty() {
+                let without_urls: HashSet<Detail> = details.difference(url_details).copied().collect();
+                for k in &keys {
+                    self.exact.insert(exact(k, &without_urls));
+                }
+            }
             self.add(keys, details);
         }
     }
@@ -419,6 +444,11 @@ mod tests {
         HashSet::from([detail("d", "", &n.to_string())])
     }
 
+    /// `one(n)` and something else besides.
+    fn more(n: usize) -> HashSet<Detail> {
+        HashSet::from([detail("d", "", &n.to_string()), detail("extra", "", "")])
+    }
+
     #[test]
     fn lists_and_details_stop_growing_at_the_limit() {
         let mut known = known();
@@ -439,7 +469,8 @@ mod tests {
         for i in 0..shared {
             known.add([key(0), key(1)], one(i));
         }
-        known.add([key(1)], one(shared));
+        // More than the query asks for, so only the subset comparison finds it.
+        known.add([key(1)], more(shared));
         assert!(known.covers(&[key(0), key(1)], &one(shared)));
         assert!(!known.covers(&[key(0)], &one(shared)));
     }
@@ -450,7 +481,7 @@ mod tests {
         for i in 0..MAX_LOGIN_CANDIDATES {
             known.add([key(0)], one(i));
         }
-        known.add([key(1)], one(MAX_LOGIN_CANDIDATES));
+        known.add([key(1)], more(MAX_LOGIN_CANDIDATES));
         let target = one(MAX_LOGIN_CANDIDATES);
         assert!(known.covers(&[key(1)], &target));
         assert!(!known.covers(&[key(0), key(1)], &target), "the first key used up the limit");
