@@ -105,7 +105,7 @@ export function WelcomeScreen() {
   // The vault whose saved password was asked for. Kept apart from `busy`: the
   // system may wait on a prompt the user lost, and typing the password (or
   // picking another vault) must stay possible.
-  const [askingPath, setAskingPath] = useState<string | null>(null);
+  const [askingRequest, setAskingRequest] = useState<{ path: string; attempt: number } | null>(null);
   // Bumped by every unlock attempt and change of vault, so a saved-password
   // request that fails after that is not reported.
   const attemptRef = useRef(0);
@@ -325,7 +325,7 @@ export function WelcomeScreen() {
     const { path } = pending;
     const attempt = ++attemptRef.current;
     setError(null);
-    setAskingPath(path);
+    setAskingRequest({ path, attempt });
     try {
       await keychainUnlock(path);
       await refreshStatus();
@@ -334,7 +334,8 @@ export function WelcomeScreen() {
       if (!keepsSavedPassword(err)) setPendingHasSaved(false);
       setError(errorMessage(err, t));
     } finally {
-      setAskingPath((p) => (p === path ? null : p));
+      // Only this request's own mark: a newer one for the same vault keeps its.
+      setAskingRequest((a) => (a?.attempt === attempt ? null : a));
     }
   }
 
@@ -383,7 +384,7 @@ export function WelcomeScreen() {
     }
   }
 
-  const asking = pending !== null && askingPath === pending.path;
+  const asking = pending !== null && askingRequest?.path === pending.path;
 
   return (
     <div className="kv-onboard">

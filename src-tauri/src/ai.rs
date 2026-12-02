@@ -376,12 +376,19 @@ pub async fn ai_model_download(app: AppHandle, state: State<'_, AppState>) -> Cm
     let model_id = state.settings.lock().map_err(|e| e.to_string())?.ai_model.clone();
     let def = registry::resolve(&model_id).ok_or_else(|| "unknown model".to_string())?;
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    if model_files_present(&dir, def.id) {
-        return Ok(());
-    }
     let mdir = model_dir(&dir, def.id);
     let model_dest = mdir.join(MODEL_FILE);
     let tok_dest = mdir.join(TOKENIZER_FILE);
+    // Present is not enough: a damaged file is what this command repairs.
+    let (m, t, msha, tsha) = (model_dest.clone(), tok_dest.clone(), def.sha256, def.tokenizer_sha256);
+    let intact = tauri::async_runtime::spawn_blocking(move || {
+        kokos_ai::download::file_matches(&t, tsha) && kokos_ai::download::file_matches(&m, msha)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if intact {
+        return Ok(());
+    }
 
     // One download at a time: a second call would reset the first one's
     // cancel flag and write the same `.part` files. The guard moves into the
