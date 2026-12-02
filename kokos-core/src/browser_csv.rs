@@ -562,6 +562,14 @@ mod tests {
     }
 
     #[test]
+    fn more_notes_than_candidates_reimport_without_doubles() {
+        let conn = db::create_fresh().unwrap();
+        let rows: String = (0..100).map(|i| format!("A,https://a.com,admin,pw,note {i}\n")).collect();
+        assert_eq!(import(&conn, &chromium(&rows), 1).unwrap().entries, 100);
+        assert_eq!(import(&conn, &chromium(&rows), 2).unwrap().skipped_duplicates, 100);
+    }
+
+    #[test]
     fn entry_with_a_blank_url_field_counts_as_without_a_site() {
         let conn = db::create_fresh().unwrap();
         import(&conn, &chromium("Router,,admin,pw,\n"), 1).unwrap();
