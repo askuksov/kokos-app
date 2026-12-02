@@ -121,7 +121,8 @@ pub fn strip_url(raw: &str) -> String {
     let host = host_of(raw.trim()).filter(|h| plausible_host(h)).unwrap_or_default();
     // Whether the name itself was written in its own script; the path does not count.
     let authority = raw.trim().split_once("://").map_or(raw.trim(), |(_, rest)| rest);
-    let written = authority.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let authority = authority.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let written = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     if written.is_ascii() {
         return host;
     }
@@ -585,6 +586,7 @@ mod tests {
         assert_eq!(strip_url("https://[::1]:8080/a"), "[::1]");
         assert_eq!(strip_url("https://пример.рф/вход"), "пример.рф");
         assert_eq!(strip_url("https://xn--bcher-kva.de/ü"), "xn--bcher-kva.de", "the path does not decide the script");
+        assert_eq!(strip_url("https://ü@xn--bcher-kva.de/a"), "xn--bcher-kva.de", "nor does the userinfo");
     }
 
     #[test]
