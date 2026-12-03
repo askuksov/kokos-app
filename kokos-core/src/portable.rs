@@ -512,10 +512,14 @@ pub fn import(conn: &Connection, b: &ExportBundle, now: i64) -> Result<ImportRep
                 }
                 _ => "text",
             };
+            // An export made before card numbers were protected still
+            // carries them in the clear; they come in protected.
+            let is_protected =
+                f.is_protected || crate::entries::is_card_number(entry_type, template_id.as_deref(), &f.name);
             tx.execute(
                 "INSERT INTO entry_fields (id, entry_id, template_id, name, value, is_protected, field_type, sort_order)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), new_entry, template_id, f.name, f.value, f.is_protected as i64, field_type, f.sort_order],
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), new_entry, template_id, f.name, f.value, is_protected as i64, field_type, f.sort_order],
             )?;
         }
         for old_tag in &e.tags {
@@ -912,6 +916,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored, "text");
+    }
+
+    #[test]
+    fn import_protects_a_card_number_exported_in_the_clear() {
+        let dst = db::create_fresh().unwrap();
+        let field = |name: &str, value: &str| ExportField {
+            template_id: None,
+            name: name.into(),
+            value: Some(value.into()),
+            is_protected: false,
+            field_type: "text".into(),
+            sort_order: 0,
+        };
+        let entry = |id: &str, entry_type: &str| ExportEntry {
+            id: id.into(),
+            folder_id: None,
+            title: id.into(),
+            notes: None,
+            is_favorite: false,
+            entry_type: entry_type.into(),
+            created_at: 1,
+            updated_at: 1,
+            fields: vec![field("Card number", "4111111111111111"), field("Cardholder name", "Jane Doe")],
+            tags: vec![],
+            history: vec![],
+        };
+        let bundle = ExportBundle {
+            format: "kokos-export".into(),
+            version: 1,
+            exported_at: 100,
+            app_version: "0.2.0".into(),
+            fidelity: "mid".into(),
+            data: ExportData {
+                folders: vec![],
+                tags: vec![],
+                templates: vec![],
+                entries: vec![entry("Visa", "card"), entry("Shop", "login")],
+                relations: vec![],
+            },
+        };
+        import(&dst, &bundle, 2).unwrap();
+        let protected = |title: &str, name: &str| -> i64 {
+            dst.query_row(
+                "SELECT f.is_protected FROM entry_fields f JOIN entries e ON e.id = f.entry_id
+                 WHERE e.title = ?1 AND f.name = ?2",
+                [title, name],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(protected("Visa", "Card number"), 1, "a card's number comes in protected");
+        assert_eq!(protected("Visa", "Cardholder name"), 0);
+        assert_eq!(protected("Shop", "Card number"), 0, "outside a card the flag is kept as exported");
     }
 
     #[test]
