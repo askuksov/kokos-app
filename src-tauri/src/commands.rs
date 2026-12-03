@@ -6339,37 +6339,66 @@ pub async fn copy_entries_to_vault(
 
 /// Enable folder sync for the CURRENTLY OPEN vault at its own path (open-in-place:
 /// the working vault IS the file in the synced folder — no picker, no move).
+/// Leaving Google Drive this way also drops its saved token, as `sync_disable` does.
 #[tauri::command]
-pub async fn sync_set_folder(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<()> {
-    use tauri::Manager;
-    let path = {
-        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-        let id = resolve_vault_id(&reg, vault_id.as_deref())?;
-        let s = reg.get_mut(&id).ok_or_else(|| "no_vault".to_string())?;
-        let v = s.vault.as_ref().ok_or(VaultError::NoVaultOpen.to_string())?;
-        v.path.to_string_lossy().to_string()
-    };
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    crate::sync_config::save(&dir, &path, &crate::sync_config::SyncTarget::Folder { path: path.clone() })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn sync_set_folder(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<GdriveDisconnect> {
+    let (id, path) = open_vault_path(&state, vault_id.as_deref())?;
+    let target = crate::sync_config::SyncTarget::Folder { path: path.clone() };
+    retarget(&app, &state, &id, path, &target, false).await
 }
 
-/// Clear this vault's sync target. (GDrive token teardown, when it exists, is
-/// handled by `gdrive_disconnect`; here we only clear the target.)
+/// Clear this vault's sync target. Leaving Google Drive also drops its saved
+/// refresh token: picking Google Drive again always runs the full sign-in and
+/// stores a new one, so the old token could never be used again.
 #[tauri::command]
-pub async fn sync_disable(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<()> {
+pub async fn sync_disable(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<GdriveDisconnect> {
+    let (id, path) = open_vault_path(&state, vault_id.as_deref())?;
+    retarget(&app, &state, &id, path, &crate::sync_config::SyncTarget::None, false).await
+}
+
+/// Id and path of the open vault `vault_id` resolves to.
+fn open_vault_path(state: &AppState, vault_id: Option<&str>) -> CmdResult<(String, String)> {
+    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    let id = resolve_vault_id(&reg, vault_id)?;
+    let s = reg.get_mut(&id).ok_or_else(|| "no_vault".to_string())?;
+    let v = s.vault.as_ref().ok_or(VaultError::NoVaultOpen.to_string())?;
+    Ok((id, v.path.to_string_lossy().to_string()))
+}
+
+/// Save `target` as the vault's sync target. When that moves the vault off
+/// Google Drive, or `disconnect` asks for it, the move is audited and the
+/// Drive refresh token removed from the OS keyring. The keyring is touched
+/// only then, so switching between other targets never raises a credential
+/// prompt. A token that cannot be
+/// removed, e.g. because the user dismissed the keyring prompt, does not undo
+/// the switch, but is reported.
+async fn retarget(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
+    vault_path: String,
+    target: &crate::sync_config::SyncTarget,
+    disconnect: bool,
+) -> CmdResult<GdriveDisconnect> {
     use tauri::Manager;
-    let path = {
-        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-        let id = resolve_vault_id(&reg, vault_id.as_deref())?;
-        let s = reg.get_mut(&id).ok_or_else(|| "no_vault".to_string())?;
-        let v = s.vault.as_ref().ok_or(VaultError::NoVaultOpen.to_string())?;
-        v.path.to_string_lossy().to_string()
-    };
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    crate::sync_config::save(&dir, &path, &crate::sync_config::SyncTarget::None).map_err(|e| e.to_string())?;
-    Ok(())
+    let was_gdrive = matches!(crate::sync_config::load(&dir, &vault_path), crate::sync_config::SyncTarget::Gdrive { .. });
+    crate::sync_config::save(&dir, &vault_path, target).map_err(|e| e.to_string())?;
+    if !disconnect && (!was_gdrive || matches!(target, crate::sync_config::SyncTarget::Gdrive { .. })) {
+        return Ok(GdriveDisconnect { token_removed: true });
+    }
+    {
+        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        if let Some(v) = reg.get_mut(id).and_then(|s| s.vault.as_ref()) {
+            let _ = v.audit("sync_disconnected", None);
+        }
+    }
+    // Last: the prompt of a locked keyring can stay unanswered.
+    let token_removed = matches!(
+        tauri::async_runtime::spawn_blocking(move || crate::keyring_store::gdrive_delete(&vault_path)).await,
+        Ok(Ok(()))
+    );
+    Ok(GdriveDisconnect { token_removed })
 }
 
 /// Report the current sync target + folder-mode conflict/soft-warning signals.
@@ -6536,35 +6565,13 @@ pub struct GdriveDisconnect {
     pub token_removed: bool,
 }
 
-/// Tear down the Gdrive sync target: drop the keyring refresh_token (a missing
-/// entry is not an error) and clear this vault's sync target back to `None`.
-/// A token that cannot be removed, e.g. because the user dismissed the keyring
-/// prompt, does not keep the vault connected, but is reported.
+/// Tear down the Gdrive sync target: clear this vault's sync target back to
+/// `None` and drop the keyring refresh_token (a missing entry is not an
+/// error); see `retarget`.
 #[tauri::command]
 pub async fn gdrive_disconnect(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<GdriveDisconnect> {
-    use tauri::Manager;
-    let (id, vault_path) = {
-        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-        let id = resolve_vault_id(&reg, vault_id.as_deref())?;
-        let s = reg.get_mut(&id).ok_or_else(|| "no_vault".to_string())?;
-        let v = s.vault.as_ref().ok_or(VaultError::NoVaultOpen.to_string())?;
-        (id, v.path.to_string_lossy().to_string())
-    };
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    crate::sync_config::save(&dir, &vault_path, &crate::sync_config::SyncTarget::None)
-        .map_err(|e| e.to_string())?;
-    {
-        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
-        if let Some(v) = reg.get_mut(&id).and_then(|s| s.vault.as_ref()) {
-            let _ = v.audit("sync_disconnected", None);
-        }
-    }
-    // Last: the prompt of a locked keyring can stay unanswered.
-    let token_removed = matches!(
-        tauri::async_runtime::spawn_blocking(move || crate::keyring_store::gdrive_delete(&vault_path)).await,
-        Ok(Ok(()))
-    );
-    Ok(GdriveDisconnect { token_removed })
+    let (id, path) = open_vault_path(&state, vault_id.as_deref())?;
+    retarget(&app, &state, &id, path, &crate::sync_config::SyncTarget::None, true).await
 }
 
 /// Set (or clear, with an empty string) the user-facing backup note for this
