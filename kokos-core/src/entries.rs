@@ -95,6 +95,47 @@ pub fn is_valid_entry_type(t: &str) -> bool {
     ENTRY_TYPES.contains(&t)
 }
 
+/// Name of the card number field in the card template and in imports.
+pub const CARD_NUMBER: &str = "Card number";
+
+/// Metadata key set once `protect_card_numbers` has run on a vault.
+const CARD_NUMBERS_PROTECTED_KEY: &str = "card_numbers_protected";
+
+/// Whether a field is a card's number, which is kept protected like its CVV:
+/// masked until revealed and left out of the search index.
+pub fn is_card_number(entry_type: &str, template_id: Option<&str>, name: &str) -> bool {
+    entry_type == "card" && template_id.is_none() && name == CARD_NUMBER
+}
+
+/// Protects the number of every card created before card numbers were
+/// protected. Runs once per vault: a metadata mark records it, so a number
+/// the user later chooses to unprotect stays that way. Leaves the schema
+/// version alone, so older versions of the app still open the vault. Like any
+/// change made at open time, it reaches the file with the next save.
+pub fn protect_card_numbers(conn: &Connection) -> Result<()> {
+    let done: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+        [CARD_NUMBERS_PROTECTED_KEY],
+        |r| r.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE entry_fields SET is_protected = 1
+         WHERE is_protected = 0 AND template_id IS NULL AND name = ?1
+           AND entry_id IN (SELECT id FROM entries WHERE entry_type = 'card')",
+        [CARD_NUMBER],
+    )?;
+    tx.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, '1')",
+        [CARD_NUMBERS_PROTECTED_KEY],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// The curated default field set a New-entry seeds for a given type.
 /// Login reuses the tpl_* ids so its Username feeds SUMMARY_COLS'
 /// username sub-select exactly as before; card/secure_note fields and
@@ -119,7 +160,7 @@ pub fn default_fields(entry_type: &str) -> Vec<NewField> {
         ],
         "card" => vec![
             f(None, "Cardholder name", None, false, "text"),
-            f(None, "Card number", None, false, "text"),
+            f(None, CARD_NUMBER, None, true, "text"),
             f(None, "Expiry (MM/YY)", None, false, "text"),
             f(None, "Security code (CVV)", None, true, "secret"),
         ],
@@ -1632,6 +1673,9 @@ mod tests {
         let cvv = card.iter().find(|f| f.name == "Security code (CVV)").unwrap();
         assert_eq!(cvv.field_type, "secret");
         assert!(cvv.is_protected);
+        let number = card.iter().find(|f| f.name == CARD_NUMBER).unwrap();
+        assert_eq!(number.field_type, "text");
+        assert!(number.is_protected, "a card number is protected like its CVV");
         let login = default_fields("login");
         assert_eq!(login[0].template_id.as_deref(), Some("tpl_username"));
         let wifi = default_fields("wifi");
@@ -1747,5 +1791,58 @@ mod tests {
         assert_eq!(by_title("Note B").password_field_id, None);
         assert_eq!(by_title("Otp C").password_field_id, None);
         assert_eq!(by_title("Protected D").password_field_id.as_deref(), Some(protected_d_id.as_str()));
+    }
+
+    fn protected(conn: &Connection, field_id: &str) -> bool {
+        conn.query_row("SELECT is_protected FROM entry_fields WHERE id = ?1", [field_id], |r| r.get::<_, i64>(0))
+            .unwrap()
+            != 0
+    }
+
+    #[test]
+    fn protect_card_numbers_protects_only_card_numbers_and_drops_them_from_search() {
+        let conn = db::create_fresh().unwrap();
+        crate::testutil::seed_entry(&conn, "card", "Visa", 0);
+        conn.execute("UPDATE entries SET entry_type = 'card' WHERE id = 'card'", []).unwrap();
+        seed_field(&conn, "num", "card", None, CARD_NUMBER, "4111111111111111", "text");
+        seed_field(&conn, "holder", "card", None, "Cardholder name", "Jane Doe", "text");
+        crate::testutil::seed_entry(&conn, "note", "Shop", 0);
+        seed_field(&conn, "other", "note", None, CARD_NUMBER, "5500005555555559", "text");
+        let hits = |q: &str| crate::search::search(&conn, q, &Default::default()).unwrap().len();
+        assert_eq!(hits("4111111111111111"), 1, "before: the number is searchable");
+
+        protect_card_numbers(&conn).unwrap();
+
+        assert!(protected(&conn, "num"), "a card's number is protected");
+        assert!(!protected(&conn, "holder"), "other card fields are left alone");
+        assert!(!protected(&conn, "other"), "a field of that name outside a card is left alone");
+        assert_eq!(hits("4111111111111111"), 0, "a protected number is out of the search index");
+        assert_eq!(hits("Jane"), 1, "the card is still found by its holder");
+    }
+
+    #[test]
+    fn protect_card_numbers_runs_once_per_vault() {
+        let conn = db::create_fresh().unwrap();
+        crate::testutil::seed_entry(&conn, "card", "Visa", 0);
+        conn.execute("UPDATE entries SET entry_type = 'card' WHERE id = 'card'", []).unwrap();
+        seed_field(&conn, "num", "card", None, CARD_NUMBER, "4111111111111111", "text");
+        protect_card_numbers(&conn).unwrap();
+        assert!(protected(&conn, "num"));
+
+        // The user unprotects it on purpose; the next open must not undo that.
+        conn.execute("UPDATE entry_fields SET is_protected = 0 WHERE id = 'num'", []).unwrap();
+        protect_card_numbers(&conn).unwrap();
+        assert!(!protected(&conn, "num"), "a second run changes nothing");
+    }
+
+    #[test]
+    fn opening_a_vault_marks_card_numbers_as_protected() {
+        for (label, conn) in crate::testutil::both_dbs() {
+            let mark: Option<String> = conn
+                .query_row("SELECT value FROM metadata WHERE key = 'card_numbers_protected'", [], |r| r.get(0))
+                .ok();
+            let expected = if label == "migrated" { Some("1".to_string()) } else { None };
+            assert_eq!(mark, expected, "[{label}] only an opened vault carries the mark");
+        }
     }
 }

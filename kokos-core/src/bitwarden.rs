@@ -621,7 +621,7 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
             let c = it.card.as_deref();
             let get = |f: fn(&JsonCard) -> &Option<String>| c.map(|c| s(f(c))).unwrap_or("");
             b.push(None, "Cardholder name", get(|c| &c.cardholder_name), false, "text");
-            b.push(None, "Card number", get(|c| &c.number), false, "text");
+            b.push(None, crate::entries::CARD_NUMBER, get(|c| &c.number), true, "text");
             let expiry = card_expiry(get(|c| &c.exp_month), get(|c| &c.exp_year));
             b.push(None, "Expiry (MM/YY)", &expiry, false, "text");
             b.push(None, "Security code (CVV)", get(|c| &c.code), true, "secret");
@@ -1302,6 +1302,8 @@ mod tests {
         assert_eq!(field(&conn, "Visa", "Expiry (MM/YY)").1, "03/29");
         let cvv = field(&conn, "Visa", "Security code (CVV)");
         assert_eq!((cvv.1.as_str(), cvv.3), ("123", 1));
+        let number = field(&conn, "Visa", "Card number");
+        assert_eq!((number.1.as_str(), number.2.as_str(), number.3), ("4111111111111111", "text", 1));
 
         // Identity
         assert_eq!(entry_type(&conn, "Me"), "secure_note");
