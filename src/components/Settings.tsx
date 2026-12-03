@@ -2634,6 +2634,7 @@ export function Settings() {
               <section className="kv-settings-section">
           <h2>{t("settings.data")}</h2>
 
+          <h3 className="kv-settings-subhead">{t("settings.dataExport")}</h3>
           <div className="kv-settings-row">
             <div className="kv-settings-row-text">
               <span className="kv-settings-row-label">{t("settings.exportJsonLabel")}</span>
@@ -2667,16 +2668,8 @@ export function Settings() {
             </button>
           </div>
 
-          <div className="kv-settings-row">
-            <div className="kv-settings-row-text">
-              <span className="kv-settings-row-label">{t("settings.importJsonLabel")}</span>
-              <span className="kv-settings-row-hint">{t("settings.importJsonHint")}</span>
-            </div>
-            <button type="button" className="kv-btn is-ghost" onClick={() => void doImport()}>
-              {t("settings.importJsonBtn")}
-            </button>
-          </div>
-
+          <h3 className="kv-settings-subhead">{t("settings.dataImport")}</h3>
+          <p className="kv-settings-group-label">{t("settings.importFromManagers")}</p>
           <div className="kv-settings-row">
             <div className="kv-settings-row-text">
               <span className="kv-settings-row-label">{t("settings.importKdbxLabel")}</span>
@@ -2687,6 +2680,22 @@ export function Settings() {
             </button>
           </div>
 
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.importBitwardenLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importBitwardenHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={bitwardenBusy}
+              onClick={() => void doImportBitwarden()}
+            >
+              {t("settings.importBitwardenBtn")}
+            </button>
+          </div>
+
+          <p className="kv-settings-group-label">{t("settings.importOwnData")}</p>
           <div className="kv-settings-row">
             <div className="kv-settings-row-text">
               <span className="kv-settings-row-label">{t("settings.importBrowserCsvLabel")}</span>
@@ -2704,16 +2713,11 @@ export function Settings() {
 
           <div className="kv-settings-row">
             <div className="kv-settings-row-text">
-              <span className="kv-settings-row-label">{t("settings.importBitwardenLabel")}</span>
-              <span className="kv-settings-row-hint">{t("settings.importBitwardenHint")}</span>
+              <span className="kv-settings-row-label">{t("settings.importJsonLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importJsonHint")}</span>
             </div>
-            <button
-              type="button"
-              className="kv-btn is-ghost"
-              disabled={bitwardenBusy}
-              onClick={() => void doImportBitwarden()}
-            >
-              {t("settings.importBitwardenBtn")}
+            <button type="button" className="kv-btn is-ghost" onClick={() => void doImport()}>
+              {t("settings.importJsonBtn")}
             </button>
           </div>
 

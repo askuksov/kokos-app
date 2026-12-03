@@ -11,6 +11,28 @@
   margin: 0;
 }
 
+/* Blocks inside one section (Data: Export / Import) and groups inside a block. */
+.kv-settings-subhead {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin: 18px 0 2px;
+  padding: 14px 4px 0;
+  border-top: 1px solid var(--line);
+}
+.kv-settings-section h2 + .kv-settings-subhead {
+  margin-top: 6px;
+  padding-top: 0;
+  border-top: none;
+}
+.kv-settings-group-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  margin: 8px 0 0;
+  padding: 0 4px;
+}
+
 .kv-settings-row {
   display: flex;
   align-items: center;
