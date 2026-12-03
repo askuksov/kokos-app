@@ -143,6 +143,9 @@ pub fn create(
     };
 
     let mut conn = db::create_fresh()?;
+    // A new vault has no older card numbers to protect: the mark alone keeps
+    // its first `open` from protecting one the user has since unprotected.
+    crate::entries::protect_card_numbers(&conn)?;
     write_container(&mut conn, &header, &key, path)?;
     let saved_changes = conn.total_changes();
     Ok(OpenVault { conn, header, path: path.to_path_buf(), key, migrated: false, backup_taken: false, saved_changes, audit_changes: Default::default() })
@@ -539,6 +542,28 @@ mod tests {
             Err(VaultError::VaultTooLarge)
         ));
         assert!(read_vault_capped(&path, len - 1).is_err());
+    }
+
+    #[test]
+    fn a_card_number_unprotected_in_a_new_vault_stays_unprotected_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.kokos");
+        let mut v = create(&path, b"pw", "", FAST, None).unwrap();
+        v.conn
+            .execute_batch(
+                "INSERT INTO entries (id, folder_id, title, is_favorite, is_deleted, created_at, updated_at, entry_type)
+                 VALUES ('card', 'root', 'Visa', 0, 0, 1, 1, 'card');
+                 INSERT INTO entry_fields (id, entry_id, template_id, name, value, is_protected, field_type, sort_order)
+                 VALUES ('num', 'card', NULL, 'Card number', '4111111111111111', 0, 'text', 0);",
+            )
+            .unwrap();
+        save(&mut v).unwrap();
+        drop(v);
+
+        let v = open(&path, b"pw", None).unwrap();
+        let protected: i64 =
+            v.conn.query_row("SELECT is_protected FROM entry_fields WHERE id = 'num'", [], |r| r.get(0)).unwrap();
+        assert_eq!(protected, 0, "the user's choice survives the first reopen");
     }
 
     #[test]
