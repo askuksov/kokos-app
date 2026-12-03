@@ -293,8 +293,11 @@ export const clearClipboardIfUnchanged = (expected: string) =>
   invoke<void>("clear_clipboard_if_unchanged", { expected });
 
 export const syncStatus = (vaultId?: string) => invoke<SyncStatusInfo>("sync_status", { vaultId });
-export const syncSetFolder = (vaultId?: string) => invoke<void>("sync_set_folder", { vaultId });
-export const syncDisable = (vaultId?: string) => invoke<void>("sync_disable", { vaultId });
+/** Leaving Google Drive drops its saved token; `token_removed` is false when it is still in the system credential store. */
+export const syncSetFolder = (vaultId?: string) =>
+  invoke<{ token_removed: boolean }>("sync_set_folder", { vaultId });
+/** Same `token_removed` report as `syncSetFolder`. */
+export const syncDisable = (vaultId?: string) => invoke<{ token_removed: boolean }>("sync_disable", { vaultId });
 
 export const gdriveConnect = (vaultId?: string) => invoke<void>("gdrive_connect", { vaultId });
 /** `token_removed` is false when the saved Drive token is still in the system credential store. */
