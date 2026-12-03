@@ -198,6 +198,7 @@ pub fn open(path: &Path, password: &[u8], keyfile: Option<&Path>) -> Result<Open
     let conn = db::open_in_memory(plain)?;
     drop(bytes);
     let migrated = db::migrate::migrate(&conn)?;
+    crate::entries::protect_card_numbers(&conn)?;
 
     let retention = crate::trash::trash_auto_delete_days(&conn);
     crate::trash::auto_delete_old(&conn, retention)?;
