@@ -377,9 +377,10 @@ export function Settings() {
     setSyncBusy(true);
     setSyncMsg(null);
     try {
-      if (kind === "none") await syncDisable();
-      else if (kind === "folder") await syncSetFolder();
-      else if (kind === "gdrive") {
+      if (kind === "none" || kind === "folder") {
+        const { token_removed } = kind === "none" ? await syncDisable() : await syncSetFolder();
+        if (!token_removed) setSyncMsg(t("sync.tokenNotRemoved"));
+      } else if (kind === "gdrive") {
         setSyncMsg(t("sync.connecting"));
         setOauthWaiting(true);
         await gdriveConnect();
