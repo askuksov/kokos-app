@@ -115,6 +115,9 @@ fn detect(header: &[String]) -> Result<(BrowserFormat, Columns)> {
     if crate::lastpass::is_csv_header(header) {
         return Err(VaultError::BrowserCsvLastpass);
     }
+    if crate::proton::is_csv_header(header) {
+        return Err(VaultError::BrowserCsvProton);
+    }
     let (Some(username), Some(password)) = (col("username"), col("password")) else {
         return Err(VaultError::BrowserCsvUnknownFormat);
     };
@@ -366,10 +369,9 @@ mod tests {
 
     #[test]
     fn other_managers_csv_is_not_taken_for_a_browser() {
-        // Proton Pass and 1Password share the core columns but carry
-        // TOTP/notes/folders under other names.
+        // 1Password shares the core columns but carries TOTP/notes/tags under
+        // other names.
         for header in [
-            "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault",
             "Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes",
         ] {
             let csv = format!("{header}\n");
@@ -395,6 +397,16 @@ mod tests {
     fn lastpass_csv_is_rejected_with_its_own_token() {
         for csv in [&b"url,username,password,totp,extra,name,grouping,fav\n"[..], b"url,username,password,extra,name,grouping,fav\n"] {
             assert!(matches!(parse(csv), Err(VaultError::BrowserCsvLastpass)));
+        }
+    }
+
+    #[test]
+    fn proton_csv_is_rejected_with_its_own_token() {
+        for csv in [
+            &b"type,name,url,email,username,password,note,totp,createTime,modifyTime,vault\n"[..],
+            b"type,name,url,autofillUrls,email,username,password,note,totp,createTime,modifyTime,vault\n",
+        ] {
+            assert!(matches!(parse(csv), Err(VaultError::BrowserCsvProton)));
         }
     }
 

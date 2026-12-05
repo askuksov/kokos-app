@@ -18,6 +18,7 @@ pub mod hibp;
 pub mod item_import;
 pub mod kdbx;
 pub mod portable;
+pub mod proton;
 pub mod keyfile;
 pub mod lastpass;
 mod login_match;
@@ -35,6 +36,7 @@ pub mod transfer;
 pub mod trash;
 pub mod url_match;
 pub mod vault;
+mod zip_read;
 
 #[cfg(test)]
 mod testutil;

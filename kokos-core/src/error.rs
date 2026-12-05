@@ -166,6 +166,9 @@ pub enum VaultError {
     /// A LastPass CSV handed to the browser import.
     #[error("browser_csv_lastpass")]
     BrowserCsvLastpass,
+    /// A Proton Pass CSV handed to the browser import.
+    #[error("browser_csv_proton")]
+    BrowserCsvProton,
 
     #[error("bitwarden_unknown_format")]
     BitwardenUnknownFormat,
@@ -187,6 +190,18 @@ pub enum VaultError {
     LastpassTooManyItems,
     #[error("lastpass_invalid")]
     LastpassInvalid,
+
+    #[error("proton_unknown_format")]
+    ProtonUnknownFormat,
+    /// PGP-encrypted export (`data.pgp`).
+    #[error("proton_encrypted")]
+    ProtonEncrypted,
+    #[error("proton_too_large")]
+    ProtonTooLarge,
+    #[error("proton_too_many_items")]
+    ProtonTooManyItems,
+    #[error("proton_invalid")]
+    ProtonInvalid,
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;
