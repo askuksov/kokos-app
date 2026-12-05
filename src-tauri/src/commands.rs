@@ -3954,10 +3954,19 @@ pub async fn pick_browser_csv(state: State<'_, AppState>) -> CmdResult<Option<St
 /// path like `pick_browser_csv`.
 #[tauri::command]
 pub async fn pick_bitwarden_export(state: State<'_, AppState>) -> CmdResult<Option<String>> {
-    let handle = rfd::AsyncFileDialog::new()
-        .add_filter("Bitwarden export", &["json", "csv"])
-        .pick_file()
-        .await;
+    pick_export_file(&state, "Bitwarden export", &["json", "csv"]).await
+}
+
+/// Picker for a LastPass export (`.csv`), allowlisting the chosen path like
+/// `pick_browser_csv`.
+#[tauri::command]
+pub async fn pick_lastpass_export(state: State<'_, AppState>) -> CmdResult<Option<String>> {
+    pick_export_file(&state, "LastPass export", &["csv"]).await
+}
+
+/// File picker limited to `extensions`; allowlists the chosen path.
+async fn pick_export_file(state: &State<'_, AppState>, filter: &str, extensions: &[&str]) -> CmdResult<Option<String>> {
+    let handle = rfd::AsyncFileDialog::new().add_filter(filter, extensions).pick_file().await;
     let Some(h) = handle else { return Ok(None) };
     let raw = h.path().to_string_lossy().to_string();
     crate::paths::allow(&state.allowed_paths, &raw);
@@ -4280,10 +4289,9 @@ pub async fn import_browser_csv(
     result.map_err(|e| e.to_string())
 }
 
-/// Bitwarden export (unencrypted JSON or CSV) one-time import. Mirrors
-/// `import_browser_csv`: the file is UNTRUSTED and holds plaintext secrets, it
-/// is parsed in Rust, the raw bytes are zeroized, and only the count report
-/// reaches the WebView. Errors are typed `bitwarden_*` tokens.
+/// Bitwarden export (unencrypted JSON or CSV) one-time import. The file is
+/// UNTRUSTED and holds plaintext secrets: see `import_manager_export`. Errors
+/// are typed `bitwarden_*` tokens.
 #[tauri::command]
 pub async fn import_bitwarden(
     app: tauri::AppHandle,
@@ -4291,13 +4299,73 @@ pub async fn import_bitwarden(
     vault_id: Option<String>,
     path: String,
 ) -> CmdResult<kokos_core::bitwarden::BitwardenImportReport> {
-    use kokos_core::bitwarden::MAX_BITWARDEN_EXPORT_SIZE;
-    let picked = crate::paths::resolve_allowed(&state.allowed_paths, &path)
+    use kokos_core::bitwarden;
+    import_manager_export(
+        &app,
+        &state,
+        vault_id,
+        &path,
+        bitwarden::MAX_BITWARDEN_EXPORT_SIZE,
+        VaultError::BitwardenTooLarge,
+        "bitwarden",
+        |bytes: &[u8]| bitwarden::parse(bytes),
+        |conn: &rusqlite::Connection, parsed: &bitwarden::BitwardenExport, now: i64| bitwarden::import(conn, parsed, now),
+    )
+    .await
+}
+
+/// LastPass CSV export one-time import, like `import_bitwarden`. Errors are
+/// typed `lastpass_*` tokens.
+#[tauri::command]
+pub async fn import_lastpass(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    path: String,
+) -> CmdResult<kokos_core::item_import::ManagerImportReport> {
+    use kokos_core::lastpass;
+    import_manager_export(
+        &app,
+        &state,
+        vault_id,
+        &path,
+        lastpass::MAX_LASTPASS_EXPORT_SIZE,
+        VaultError::LastpassTooLarge,
+        "lastpass",
+        |bytes: &[u8]| lastpass::parse(bytes),
+        |conn: &rusqlite::Connection, parsed: &lastpass::LastpassExport, now: i64| lastpass::import(conn, parsed, now),
+    )
+    .await
+}
+
+/// One-time import of another password manager's export. Mirrors
+/// `import_browser_csv`: the file is UNTRUSTED and holds plaintext secrets, it
+/// is parsed in Rust, the raw bytes are zeroized, and only the count report
+/// reaches the WebView. `too_large` is the manager's own size error; the audit
+/// row reads `<audit_tag>:<format>:<entries>`.
+#[allow(clippy::too_many_arguments)]
+async fn import_manager_export<P, Parse, Import>(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    vault_id: Option<String>,
+    path: &str,
+    max_size: usize,
+    too_large: VaultError,
+    audit_tag: &'static str,
+    parse: Parse,
+    import: Import,
+) -> CmdResult<kokos_core::item_import::ManagerImportReport>
+where
+    P: Send + 'static,
+    Parse: FnOnce(&[u8]) -> Result<P, VaultError> + Send + 'static,
+    Import: Fn(&rusqlite::Connection, &P, i64) -> Result<kokos_core::item_import::ManagerImportReport, VaultError>
+        + Send
+        + 'static,
+{
+    let picked = crate::paths::resolve_allowed(&state.allowed_paths, path)
         .ok_or_else(|| VaultError::PathNotAllowed.to_string())?;
-    if !import_file_within_cap(&path, MAX_BITWARDEN_EXPORT_SIZE as u64)
-        .map_err(|e| VaultError::Io(e.to_string()).to_string())?
-    {
-        return Err(VaultError::BitwardenTooLarge.to_string());
+    if !import_file_within_cap(path, max_size as u64).map_err(|e| VaultError::Io(e.to_string()).to_string())? {
+        return Err(too_large.to_string());
     }
     let (vid, mut v) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
@@ -4311,33 +4379,33 @@ pub async fn import_bitwarden(
     };
     let (v, result) = tauri::async_runtime::spawn_blocking(move || {
         let now = kokos_core::db::now_unix();
-        let outcome = (|| -> Result<kokos_core::bitwarden::BitwardenImportReport, VaultError> {
+        let outcome = (|| -> Result<kokos_core::item_import::ManagerImportReport, VaultError> {
             let bytes = zeroize::Zeroizing::new(
-                crate::paths::safe_io::read_picked_capped(&picked, MAX_BITWARDEN_EXPORT_SIZE as u64)
+                crate::paths::safe_io::read_picked_capped(&picked, max_size as u64)
                     .map_err(|e| VaultError::Io(e.to_string()))?
-                    .ok_or(VaultError::BitwardenTooLarge)?,
+                    .ok_or(too_large)?,
             );
-            let parsed = kokos_core::bitwarden::parse(&bytes)?;
+            let parsed = parse(&bytes)?;
             // Audit first: the save then writes the row with the import. A
             // row appended after it would live only in memory until the
             // next save, and `close_vault` drops the vault without one.
             vault::save_or_restore(&mut v, |v| {
-                let report = kokos_core::bitwarden::import(&v.conn, &parsed, now)?;
-                let _ = v.audit("imported", Some(&format!("bitwarden:{}:{}", report.format, report.entries)));
+                let report = import(&v.conn, &parsed, now)?;
+                let _ = v.audit("imported", Some(&format!("{audit_tag}:{}:{}", report.format, report.entries)));
                 Ok(report)
             })
         })();
         (v, outcome)
     })
     .await
-    .map_err(borrow_lost(&state, &vid))?;
+    .map_err(borrow_lost(state, &vid))?;
     let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
     reg.get_mut(&vid)
         .ok_or_else(|| "no_vault".to_string())?
         .end_borrow(v);
     drop(reg);
     if result.is_ok() {
-        mark_onboarding(&app, &state, crate::settings::OnboardingFact::Import);
+        mark_onboarding(app, state, crate::settings::OnboardingFact::Import);
     }
     result.map_err(|e| e.to_string())
 }
