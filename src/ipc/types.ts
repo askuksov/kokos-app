@@ -288,8 +288,9 @@ export interface BrowserImportReport {
   skipped_empty: number;
 }
 
-export interface BitwardenImportReport {
-  format: "json" | "csv";
+/** Report of an import from another password manager (Bitwarden, LastPass, ...). */
+export interface ManagerImportReport {
+  format: string;
   entries: number;
   skipped_duplicates: number;
   skipped_empty: number;

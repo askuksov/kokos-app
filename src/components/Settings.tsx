@@ -34,6 +34,8 @@ import {
   importBrowserCsv,
   pickBitwardenExport,
   importBitwarden,
+  pickLastpassExport,
+  importLastpass,
   syncStatus,
   syncSetFolder,
   syncDisable,
@@ -66,7 +68,7 @@ import {
   type NmhStatus,
   type NmhGrantDto,
 } from "../ipc/commands";
-import { MAX_HINT_BYTES, type AuditEntry, type BitwardenImportReport, type BrowserImportReport, type ImportReport, type SyncStatusInfo, type AiStatus, type AiIndexStatus, type GenModelStatus } from "../ipc/types";
+import { MAX_HINT_BYTES, type AuditEntry, type ManagerImportReport, type BrowserImportReport, type ImportReport, type SyncStatusInfo, type AiStatus, type AiIndexStatus, type GenModelStatus } from "../ipc/types";
 import { PasswordField } from "./PasswordField";
 import { useModalFocus } from "../hooks/useModalFocus";
 import { KeyfileField } from "./KeyfileField";
@@ -937,6 +939,7 @@ export function Settings() {
     browser_csv_too_large: "settings.browserCsvErrTooLarge",
     browser_csv_too_many_items: "settings.importErrTooManyItems",
     browser_csv_bitwarden: "settings.browserCsvErrBitwarden",
+    browser_csv_lastpass: "settings.browserCsvErrLastpass",
     vault_too_large: "errors.vaultTooLarge",
   };
   const [browserCsvBusy, setBrowserCsvBusy] = useState(false);
@@ -968,48 +971,79 @@ export function Settings() {
     );
   }
 
-  const BITWARDEN_ERROR_KEYS: Record<string, string> = {
-    bitwarden_unknown_format: "settings.bitwardenErrUnknown",
-    bitwarden_encrypted: "settings.bitwardenErrEncrypted",
-    bitwarden_invalid: "settings.bitwardenErrInvalid",
-    bitwarden_too_large: "settings.bitwardenErrTooLarge",
-    bitwarden_too_many_items: "settings.importErrTooManyItems",
-    vault_too_large: "errors.vaultTooLarge",
+  type ManagerImport = {
+    pick: () => Promise<string | null>;
+    run: (path: string, vaultId?: string) => Promise<ManagerImportReport>;
+    /** Backend error token → i18n key; unknown tokens show the generic error. */
+    errors: Record<string, string>;
+    /** Shown when logins lost a passkey; only managers that export them. */
+    passkeysKey?: string;
   };
-  const [bitwardenBusy, setBitwardenBusy] = useState(false);
 
-  async function doImportBitwarden() {
-    const path = await pickBitwardenExport();
+  const MANAGER_IMPORTS = {
+    bitwarden: {
+      pick: pickBitwardenExport,
+      run: importBitwarden,
+      errors: {
+        bitwarden_unknown_format: "settings.bitwardenErrUnknown",
+        bitwarden_encrypted: "settings.bitwardenErrEncrypted",
+        bitwarden_invalid: "settings.bitwardenErrInvalid",
+        bitwarden_too_large: "settings.managerImportErrTooLarge",
+        bitwarden_too_many_items: "settings.importErrTooManyItems",
+      },
+      passkeysKey: "settings.bitwardenPasskeys",
+    },
+    lastpass: {
+      pick: pickLastpassExport,
+      run: importLastpass,
+      errors: {
+        lastpass_unknown_format: "settings.lastpassErrUnknown",
+        lastpass_invalid: "settings.lastpassErrInvalid",
+        lastpass_too_large: "settings.managerImportErrTooLarge",
+        lastpass_too_many_items: "settings.importErrTooManyItems",
+      },
+    },
+  } satisfies Record<string, ManagerImport>;
+  type ManagerName = keyof typeof MANAGER_IMPORTS;
+
+  /** The manager whose import is running; every manager row is disabled meanwhile. */
+  const [managerBusy, setManagerBusy] = useState<ManagerName | null>(null);
+
+  async function doImportManager(name: ManagerName) {
+    const m: ManagerImport = MANAGER_IMPORTS[name];
+    const path = await m.pick();
     if (!path) return;
-    setBitwardenBusy(true);
-    let report: BitwardenImportReport;
+    setManagerBusy(name);
+    let report: ManagerImportReport;
     try {
-      report = await importBitwarden(path, vaultId);
+      report = await m.run(path, vaultId);
       await refreshSettings();
     } catch (err) {
-      setDataMsg(t(BITWARDEN_ERROR_KEYS[String(err)] ?? "settings.bitwardenErrGeneric"));
+      const raw = String(err);
+      const key = raw === "vault_too_large" ? "errors.vaultTooLarge" : m.errors[raw];
+      setDataMsg(t(key ?? "settings.managerImportErrGeneric"));
       return;
     } finally {
-      setBitwardenBusy(false);
+      setManagerBusy(null);
     }
     const parts = [
-      t("settings.bitwardenDone", {
+      t("settings.managerImportDone", {
         entries: report.entries,
         duplicates: report.skipped_duplicates,
         empty: report.skipped_empty,
       }),
     ];
     if (report.skipped_unsupported > 0) {
-      parts.push(t("settings.bitwardenUnsupported", { count: report.skipped_unsupported }));
+      parts.push(t("settings.managerImportUnsupported", { count: report.skipped_unsupported }));
     }
     if (report.fields_dropped > 0) {
-      parts.push(t("settings.bitwardenFieldsDropped", { count: report.fields_dropped }));
+      parts.push(t("settings.managerImportFieldsDropped", { count: report.fields_dropped }));
     }
-    if (report.passkeys_not_imported > 0) {
-      parts.push(t("settings.bitwardenPasskeys", { count: report.passkeys_not_imported }));
+    if (report.passkeys_not_imported > 0 && m.passkeysKey) {
+      parts.push(t(m.passkeysKey, { count: report.passkeys_not_imported }));
     }
     if (report.histories_not_imported > 0) {
-      parts.push(t("settings.bitwardenHistories", { count: report.histories_not_imported }));
+      parts.push(t("settings.managerImportHistories", { count: report.histories_not_imported }));
     }
     // Something stayed behind ("empty" items may still have a name and
     // addresses): the export may be the only other copy, so no advice to
@@ -1020,11 +1054,11 @@ export function Settings() {
       report.fields_dropped > 0 ||
       report.passkeys_not_imported > 0 ||
       report.histories_not_imported > 0;
-    parts.push(t(leftBehind ? "settings.bitwardenKeepHint" : "settings.bitwardenDeleteHint"));
+    parts.push(t(leftBehind ? "settings.managerImportKeepHint" : "settings.managerImportDeleteHint"));
     setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
-      console.error("post-bitwarden-import refresh failed:", e)
+      console.error(`post-${name}-import refresh failed:`, e)
     );
   }
 
@@ -2688,10 +2722,25 @@ export function Settings() {
             <button
               type="button"
               className="kv-btn is-ghost"
-              disabled={bitwardenBusy}
-              onClick={() => void doImportBitwarden()}
+              disabled={managerBusy !== null}
+              onClick={() => void doImportManager("bitwarden")}
             >
               {t("settings.importBitwardenBtn")}
+            </button>
+          </div>
+
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.importLastpassLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importLastpassHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={managerBusy !== null}
+              onClick={() => void doImportManager("lastpass")}
+            >
+              {t("settings.importLastpassBtn")}
             </button>
           </div>
 
