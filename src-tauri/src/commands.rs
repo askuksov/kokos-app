@@ -3964,6 +3964,14 @@ pub async fn pick_lastpass_export(state: State<'_, AppState>) -> CmdResult<Optio
     pick_export_file(&state, "LastPass export", &["csv"]).await
 }
 
+/// Picker for a Proton Pass export (`.zip`, `.json` or `.csv`; `.pgp` too, so
+/// an encrypted export is named as such), allowlisting the chosen path like
+/// `pick_browser_csv`.
+#[tauri::command]
+pub async fn pick_proton_export(state: State<'_, AppState>) -> CmdResult<Option<String>> {
+    pick_export_file(&state, "Proton Pass export", &["zip", "json", "csv", "pgp"]).await
+}
+
 /// File picker limited to `extensions`; allowlists the chosen path.
 async fn pick_export_file(state: &State<'_, AppState>, filter: &str, extensions: &[&str]) -> CmdResult<Option<String>> {
     let handle = rfd::AsyncFileDialog::new().add_filter(filter, extensions).pick_file().await;
@@ -4334,6 +4342,30 @@ pub async fn import_lastpass(
         "lastpass",
         |bytes: &[u8]| lastpass::parse(bytes),
         |conn: &rusqlite::Connection, parsed: &lastpass::LastpassExport, now: i64| lastpass::import(conn, parsed, now),
+    )
+    .await
+}
+
+/// Proton Pass export (ZIP, its `data.json`, or CSV) one-time import, like
+/// `import_bitwarden`. Errors are typed `proton_*` tokens.
+#[tauri::command]
+pub async fn import_proton(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    path: String,
+) -> CmdResult<kokos_core::item_import::ManagerImportReport> {
+    use kokos_core::proton;
+    import_manager_export(
+        &app,
+        &state,
+        vault_id,
+        &path,
+        proton::MAX_PROTON_EXPORT_SIZE,
+        VaultError::ProtonTooLarge,
+        "proton",
+        |bytes: &[u8]| proton::parse(bytes),
+        |conn: &rusqlite::Connection, parsed: &proton::ProtonExport, now: i64| proton::import(conn, parsed, now),
     )
     .await
 }

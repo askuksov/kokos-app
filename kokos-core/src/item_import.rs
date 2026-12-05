@@ -1,7 +1,7 @@
 //! What the imports from other password managers share once a file is parsed:
 //! the item each export entry is mapped onto, and the one-transaction import of
-//! those items with duplicate detection, nested folders and a count
-//! report. Each manager's module only parses its UNTRUSTED file into items.
+//! those items with duplicate detection, nested folders, attachments and a
+//! count report. Each manager's module only parses its UNTRUSTED file into items.
 //!
 //! Duplicates are skipped so re-importing the same export adds nothing:
 //! - any item matches on its full content (type, title, notes and every
@@ -14,11 +14,12 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::error::Result;
+use crate::error::{Result, VaultError};
 use crate::kdbx::{insert_field, totp_uri};
 use crate::login_match::{dup_key, feed, field_detail, notes_detail, Detail, KnownLogins};
 
@@ -51,6 +52,13 @@ pub(crate) struct ItemField {
     pub(crate) field_type: &'static str,
 }
 
+/// A file attached to an item.
+#[derive(Zeroize)]
+pub(crate) struct ImportAttachment {
+    pub(crate) name: String,
+    pub(crate) data: Vec<u8>,
+}
+
 /// One export item mapped onto a vault entry. Every value is wiped when the
 /// item drops.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -67,6 +75,11 @@ pub struct ImportItem {
     pub(crate) fields: Vec<ItemField>,
     /// Fields and URIs over the per-item limits.
     pub(crate) dropped: u32,
+    /// Files to attach, each within `attachments::MAX_ATTACHMENT_SIZE`.
+    pub(crate) attachments: Vec<ImportAttachment>,
+    /// Files the export names that cannot be attached: over the size limit or
+    /// not in the file.
+    pub(crate) attachments_skipped: u32,
 }
 
 /// Count report of an import from another password manager. Counters a
@@ -83,6 +96,10 @@ pub struct ManagerImportReport {
     /// Fields and URIs left out because their item has too many.
     pub fields_dropped: u32,
     pub folders_new: u32,
+    pub attachments_imported: u32,
+    /// Files of imported items left out: over the size limit, past what the
+    /// vault can hold, or missing from the export.
+    pub attachments_skipped: u32,
 }
 
 // ---- mapping helpers ----
@@ -90,11 +107,13 @@ pub struct ManagerImportReport {
 pub(crate) struct ItemBuilder {
     pub(crate) fields: Vec<ItemField>,
     pub(crate) dropped: u32,
+    pub(crate) attachments: Vec<ImportAttachment>,
+    pub(crate) attachments_skipped: u32,
 }
 
 impl ItemBuilder {
     pub(crate) fn new() -> Self {
-        Self { fields: Vec::new(), dropped: 0 }
+        Self { fields: Vec::new(), dropped: 0, attachments: Vec::new(), attachments_skipped: 0 }
     }
 
     pub(crate) fn push(&mut self, template_id: Option<&'static str>, name: &str, value: &str, protected: bool, field_type: &'static str) {
@@ -132,22 +151,43 @@ impl ItemBuilder {
                 self.push(None, &format!("URL {}", i + 1), uri, false, "url");
             }
         }
-        self.totp(title, totp);
+        self.totp(title, None, totp);
     }
 
     /// A one-time code: an `otpauth://` URI, or a bare seed turned into one.
-    pub(crate) fn totp(&mut self, title: &str, totp: &str) {
+    /// `name` is `None` for the login's own code, a field name for any other.
+    pub(crate) fn totp(&mut self, title: &str, name: Option<&str>, totp: &str) {
         let totp = totp.trim();
         if totp.is_empty() {
             return;
         }
-        match totp_uri(title, totp) {
-            Some(uri) => {
+        match (totp_uri(title, totp), name) {
+            (Some(uri), None) => {
                 let uri = Zeroizing::new(uri);
                 self.push(Some("tpl_totp"), "TOTP", &uri, true, "otp");
             }
+            (Some(uri), Some(name)) => {
+                let uri = Zeroizing::new(uri);
+                self.push(None, name, &uri, true, "otp");
+            }
             // Unparseable seed (e.g. `steam://`): keep it verbatim.
-            None => self.push(None, "TOTP Seed", totp, true, "secret"),
+            (None, None) => self.push(None, "TOTP Seed", totp, true, "secret"),
+            (None, Some(name)) => self.push(None, name, totp, true, "secret"),
+        }
+    }
+
+    /// A file to attach; `None` data counts it as skipped.
+    pub(crate) fn attachment(&mut self, name: &str, data: Option<Vec<u8>>) {
+        match data {
+            Some(data) if data.len() <= crate::attachments::MAX_ATTACHMENT_SIZE => {
+                let name = if name.trim().is_empty() { "attachment" } else { name };
+                self.attachments.push(ImportAttachment { name: name.to_string(), data });
+            }
+            Some(mut data) => {
+                data.zeroize();
+                self.attachments_skipped = self.attachments_skipped.saturating_add(1);
+            }
+            None => self.attachments_skipped = self.attachments_skipped.saturating_add(1),
         }
     }
 
@@ -172,6 +212,8 @@ impl ItemBuilder {
             folder: folder_segments(&folder, sep),
             fields: self.fields,
             dropped: self.dropped,
+            attachments: self.attachments,
+            attachments_skipped: self.attachments_skipped,
         }
     }
 }
@@ -226,6 +268,125 @@ pub(crate) fn folder_segments(path: &str, sep: char) -> Vec<String> {
         segs.push(tail);
     }
     segs
+}
+
+// ---- serde helpers for untrusted JSON ----
+
+/// A JSON array read up to `N` elements; the rest is skipped without being
+/// stored and only counted in `over`.
+pub(crate) struct CappedVec<T, const N: usize> {
+    pub(crate) list: Vec<T>,
+    pub(crate) over: u32,
+}
+
+impl<T: Zeroize, const N: usize> Zeroize for CappedVec<T, N> {
+    fn zeroize(&mut self) {
+        self.list.zeroize();
+    }
+}
+
+impl<T, const N: usize> Default for CappedVec<T, N> {
+    fn default() -> Self {
+        Self { list: Vec::new(), over: 0 }
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for CappedVec<T, N> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V<T, const N: usize>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for V<T, N> {
+            type Value = CappedVec<T, N>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(CappedVec::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = CappedVec::default();
+                while out.list.len() < N {
+                    match seq.next_element()? {
+                        Some(v) => out.list.push(v),
+                        None => return Ok(out),
+                    }
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    out.over = out.over.saturating_add(1);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_any(V::<T, N>(std::marker::PhantomData))
+    }
+}
+
+/// A scalar read as text: a string, number or boolean. `null`, arrays and
+/// objects read as nothing instead of failing the whole export, so a value of
+/// an unexpected shape costs that value only.
+pub(crate) fn lenient<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    struct V;
+
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a scalar")
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    d.deserialize_any(V)
+}
+
+/// The text of an optional value, `""` when missing.
+pub(crate) fn s(v: &Option<String>) -> &str {
+    v.as_deref().unwrap_or("")
 }
 
 // ---- import ----
@@ -382,7 +543,7 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
             logins.add(keys, details);
         }
         let folder = resolve_folder(&tx, &item.folder, &mut folder_ids, now)?;
-        insert_item(&tx, item, &folder, now)?;
+        insert_item(&tx, item, &folder, now, &mut rep)?;
         rep.entries += 1;
     }
     rep.folders_new = u32::try_from(folder_count(&tx)? - folders_before).unwrap_or(0);
@@ -391,7 +552,7 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
     Ok(rep)
 }
 
-fn insert_item(tx: &Connection, item: &ImportItem, folder_id: &str, now: i64) -> Result<()> {
+fn insert_item(tx: &Connection, item: &ImportItem, folder_id: &str, now: i64, rep: &mut ManagerImportReport) -> Result<()> {
     let entry_id = uuid::Uuid::new_v4().to_string();
     let notes = (!item.notes.is_empty()).then_some(item.notes.as_str());
     tx.execute(
@@ -402,6 +563,15 @@ fn insert_item(tx: &Connection, item: &ImportItem, folder_id: &str, now: i64) ->
     let mut sort: i64 = 0;
     for f in &item.fields {
         insert_field(tx, &entry_id, f.template_id, &f.name, &f.value, f.protected, f.field_type, &mut sort)?;
+    }
+    rep.attachments_skipped = rep.attachments_skipped.saturating_add(item.attachments_skipped);
+    for a in &item.attachments {
+        match crate::attachments::add(tx, &entry_id, &a.name, None, &a.data, now) {
+            Ok(_) => rep.attachments_imported = rep.attachments_imported.saturating_add(1),
+            // Over the size limit, or the vault would grow past what it can open.
+            Err(VaultError::AttachmentTooLarge) => rep.attachments_skipped = rep.attachments_skipped.saturating_add(1),
+            Err(e) => return Err(e),
+        }
     }
     if item.favorite {
         let fav = crate::tags::ensure_favorite_tag(tx)?;

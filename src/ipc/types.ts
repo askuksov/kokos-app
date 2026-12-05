@@ -302,6 +302,9 @@ export interface ManagerImportReport {
   /** Fields and addresses left out because their item has too many. */
   fields_dropped: number;
   folders_new: number;
+  attachments_imported: number;
+  /** Files left out: too large, past what the vault can hold, or not in the export. */
+  attachments_skipped: number;
 }
 
 /** Result of copying entries into another open vault. */
