@@ -36,6 +36,8 @@ import {
   importBitwarden,
   pickLastpassExport,
   importLastpass,
+  pickProtonExport,
+  importProton,
   syncStatus,
   syncSetFolder,
   syncDisable,
@@ -940,6 +942,7 @@ export function Settings() {
     browser_csv_too_many_items: "settings.importErrTooManyItems",
     browser_csv_bitwarden: "settings.browserCsvErrBitwarden",
     browser_csv_lastpass: "settings.browserCsvErrLastpass",
+    browser_csv_proton: "settings.browserCsvErrProton",
     vault_too_large: "errors.vaultTooLarge",
   };
   const [browserCsvBusy, setBrowserCsvBusy] = useState(false);
@@ -976,8 +979,8 @@ export function Settings() {
     run: (path: string, vaultId?: string) => Promise<ManagerImportReport>;
     /** Backend error token → i18n key; unknown tokens show the generic error. */
     errors: Record<string, string>;
-    /** Shown when logins lost a passkey; only managers that export them. */
-    passkeysKey?: string;
+    /** Product name for messages that name the source. */
+    label: string;
   };
 
   const MANAGER_IMPORTS = {
@@ -991,7 +994,7 @@ export function Settings() {
         bitwarden_too_large: "settings.managerImportErrTooLarge",
         bitwarden_too_many_items: "settings.importErrTooManyItems",
       },
-      passkeysKey: "settings.bitwardenPasskeys",
+      label: "Bitwarden",
     },
     lastpass: {
       pick: pickLastpassExport,
@@ -1002,6 +1005,19 @@ export function Settings() {
         lastpass_too_large: "settings.managerImportErrTooLarge",
         lastpass_too_many_items: "settings.importErrTooManyItems",
       },
+      label: "LastPass",
+    },
+    proton: {
+      pick: pickProtonExport,
+      run: importProton,
+      errors: {
+        proton_unknown_format: "settings.protonErrUnknown",
+        proton_encrypted: "settings.protonErrEncrypted",
+        proton_invalid: "settings.protonErrInvalid",
+        proton_too_large: "settings.managerImportErrTooLarge",
+        proton_too_many_items: "settings.importErrTooManyItems",
+      },
+      label: "Proton Pass",
     },
   } satisfies Record<string, ManagerImport>;
   type ManagerName = keyof typeof MANAGER_IMPORTS;
@@ -1039,11 +1055,17 @@ export function Settings() {
     if (report.fields_dropped > 0) {
       parts.push(t("settings.managerImportFieldsDropped", { count: report.fields_dropped }));
     }
-    if (report.passkeys_not_imported > 0 && m.passkeysKey) {
-      parts.push(t(m.passkeysKey, { count: report.passkeys_not_imported }));
+    if (report.passkeys_not_imported > 0) {
+      parts.push(t("settings.managerImportPasskeys", { count: report.passkeys_not_imported, manager: m.label }));
     }
     if (report.histories_not_imported > 0) {
       parts.push(t("settings.managerImportHistories", { count: report.histories_not_imported }));
+    }
+    if (report.attachments_imported > 0) {
+      parts.push(t("settings.managerImportAttachments", { count: report.attachments_imported }));
+    }
+    if (report.attachments_skipped > 0) {
+      parts.push(t("settings.managerImportAttachmentsSkipped", { count: report.attachments_skipped }));
     }
     // Something stayed behind ("empty" items may still have a name and
     // addresses): the export may be the only other copy, so no advice to
@@ -1053,7 +1075,8 @@ export function Settings() {
       report.skipped_unsupported > 0 ||
       report.fields_dropped > 0 ||
       report.passkeys_not_imported > 0 ||
-      report.histories_not_imported > 0;
+      report.histories_not_imported > 0 ||
+      report.attachments_skipped > 0;
     parts.push(t(leftBehind ? "settings.managerImportKeepHint" : "settings.managerImportDeleteHint"));
     setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
@@ -2741,6 +2764,21 @@ export function Settings() {
               onClick={() => void doImportManager("lastpass")}
             >
               {t("settings.importLastpassBtn")}
+            </button>
+          </div>
+
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.importProtonLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importProtonHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={managerBusy !== null}
+              onClick={() => void doImportManager("proton")}
+            >
+              {t("settings.importProtonBtn")}
             </button>
           </div>
 

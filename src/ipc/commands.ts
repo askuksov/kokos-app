@@ -246,6 +246,9 @@ export const importBitwarden = (path: string, vaultId?: string) =>
 export const pickLastpassExport = () => invoke<string | null>("pick_lastpass_export");
 export const importLastpass = (path: string, vaultId?: string) =>
   invoke<ManagerImportReport>("import_lastpass", { path, vaultId });
+export const pickProtonExport = () => invoke<string | null>("pick_proton_export");
+export const importProton = (path: string, vaultId?: string) =>
+  invoke<ManagerImportReport>("import_proton", { path, vaultId });
 
 export const bulkDeleteEntries = (ids: string[], vaultId?: string) => invoke<number>("bulk_delete_entries", { ids, vaultId });
 export const bulkMoveEntries = (ids: string[], folderId: string, vaultId?: string) => invoke<void>("bulk_move_entries", { ids, folderId, vaultId });
