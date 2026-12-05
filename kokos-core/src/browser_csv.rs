@@ -108,9 +108,12 @@ fn only_known(header: &[String], known: &[&str]) -> bool {
 
 fn detect(header: &[String]) -> Result<(BrowserFormat, Columns)> {
     let col = |name: &str| header.iter().position(|h| h == name);
-    // A Bitwarden CSV has its own importer: name it instead of "unknown".
+    // A password manager's CSV with its own importer: name it instead of "unknown".
     if crate::bitwarden::is_csv_header(header) {
         return Err(VaultError::BrowserCsvBitwarden);
+    }
+    if crate::lastpass::is_csv_header(header) {
+        return Err(VaultError::BrowserCsvLastpass);
     }
     let (Some(username), Some(password)) = (col("username"), col("password")) else {
         return Err(VaultError::BrowserCsvUnknownFormat);
@@ -363,10 +366,9 @@ mod tests {
 
     #[test]
     fn other_managers_csv_is_not_taken_for_a_browser() {
-        // LastPass, Proton Pass and 1Password share the core columns but carry
+        // Proton Pass and 1Password share the core columns but carry
         // TOTP/notes/folders under other names.
         for header in [
-            "url,username,password,totp,extra,name,grouping,fav",
             "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault",
             "Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes",
         ] {
@@ -387,6 +389,13 @@ mod tests {
     fn bitwarden_csv_is_rejected_with_its_own_token() {
         let csv = b"folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n";
         assert!(matches!(parse(csv), Err(VaultError::BrowserCsvBitwarden)));
+    }
+
+    #[test]
+    fn lastpass_csv_is_rejected_with_its_own_token() {
+        for csv in [&b"url,username,password,totp,extra,name,grouping,fav\n"[..], b"url,username,password,extra,name,grouping,fav\n"] {
+            assert!(matches!(parse(csv), Err(VaultError::BrowserCsvLastpass)));
+        }
     }
 
     #[test]

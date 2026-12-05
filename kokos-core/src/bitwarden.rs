@@ -3,52 +3,27 @@
 //! CSV export (logins and secure notes). The file is UNTRUSTED and holds
 //! plaintext secrets: it is parsed here, in Rust, and only a count report
 //! leaves this module. An encrypted (password-protected or account-restricted)
-//! JSON export fails with a typed error; it is never decrypted.
-//!
-//! Duplicates are skipped so re-importing the same export adds nothing:
-//! - any item matches on its full content (type, title, notes and every
-//!   non-empty field in order) against every live entry and earlier items;
-//! - a login with a site also matches a login with the same site, username and
-//!   password (the browser import's key) that already holds everything else it
-//!   has: hosts, TOTP, notes and custom fields. If it would add anything, it is
-//!   imported: a second entry is better than lost data.
+//! JSON export fails with a typed error; it is never decrypted. Duplicates are
+//! skipped as `item_import` describes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use serde::Deserialize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
-use crate::kdbx::{insert_field, totp_uri};
-use crate::login_match::{dup_key, feed, field_detail, notes_detail, Detail, KnownLogins};
+use crate::item_import::{card_expiry, clean_uris, title_for, ImportItem, ItemBuilder, MAX_ITEM_FIELDS};
+pub use crate::item_import::ManagerImportReport as BitwardenImportReport;
 
 /// Largest export accepted. JSON is verbose, so the cap is above the browser
 /// CSV one; an export never carries attachments.
 pub const MAX_BITWARDEN_EXPORT_SIZE: usize = 20 * 1024 * 1024;
 
-/// Title used when an item has no name, no parseable host and no URL.
-const FALLBACK_TITLE: &str = "Imported item";
-
-/// Deepest folder level built from a nested `a/b/c` folder name; deeper
-/// segments stay joined in the last folder's name.
-const MAX_FOLDER_DEPTH: usize = 32;
-
 /// Most items, and most folders, accepted: a three-byte `{},` costs hundreds
 /// of bytes in memory.
 pub const MAX_BITWARDEN_ITEMS: usize = 50_000;
-
-/// Most fields one item keeps, URIs included. Every later field edit rebuilds
-/// the entry's search row from all of them. What is over the limit is counted
-/// in the report.
-const MAX_ITEM_FIELDS: usize = 200;
-/// Most URIs one login keeps, so they cannot crowd out its TOTP.
-const MAX_ITEM_URIS: usize = 100;
-
-/// Longest folder path kept, in characters: every item carries a copy.
-const MAX_FOLDER_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitwardenFormat {
@@ -65,39 +40,9 @@ impl BitwardenFormat {
     }
 }
 
-/// One field of an item about to be imported.
-#[derive(Zeroize)]
-struct ItemField {
-    #[zeroize(skip)]
-    template_id: Option<&'static str>,
-    name: String,
-    value: String,
-    protected: bool,
-    #[zeroize(skip)]
-    field_type: &'static str,
-}
-
-/// One export item mapped onto a vault entry. Every value is wiped when the
-/// item drops.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct BitwardenItem {
-    #[zeroize(skip)]
-    entry_type: &'static str,
-    title: String,
-    /// Stored in the entry's notes column (a secure note's body is a field).
-    notes: String,
-    favorite: bool,
-    /// Bitwarden folder name, `/`-separated for nesting; empty = root.
-    folder: String,
-    /// Only non-empty values, in insertion order.
-    fields: Vec<ItemField>,
-    /// Fields and URIs over the per-item limits.
-    dropped: u32,
-}
-
 pub struct BitwardenExport {
     pub format: BitwardenFormat,
-    pub items: Vec<BitwardenItem>,
+    pub items: Vec<ImportItem>,
     /// Items of a type Kokos has no mapping for.
     pub skipped_unsupported: u32,
     /// Logins in the file that have a passkey: a passkey cannot be imported,
@@ -105,138 +50,6 @@ pub struct BitwardenExport {
     pub passkeys_not_imported: u32,
     /// Items in the file that have earlier passwords, which are not imported.
     pub histories_not_imported: u32,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct BitwardenImportReport {
-    pub format: String,
-    pub entries: u32,
-    pub skipped_duplicates: u32,
-    pub skipped_empty: u32,
-    pub skipped_unsupported: u32,
-    pub passkeys_not_imported: u32,
-    pub histories_not_imported: u32,
-    /// Fields and URIs left out because their item has too many.
-    pub fields_dropped: u32,
-    pub folders_new: u32,
-}
-
-// ---- mapping helpers ----
-
-struct ItemBuilder {
-    fields: Vec<ItemField>,
-    dropped: u32,
-}
-
-impl ItemBuilder {
-    fn new() -> Self {
-        Self { fields: Vec::new(), dropped: 0 }
-    }
-
-    fn push(&mut self, template_id: Option<&'static str>, name: &str, value: &str, protected: bool, field_type: &'static str) {
-        if value.is_empty() {
-            return;
-        }
-        if self.fields.len() >= MAX_ITEM_FIELDS {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        }
-        self.fields.push(ItemField {
-            template_id,
-            name: name.to_string(),
-            value: value.to_string(),
-            protected,
-            field_type,
-        });
-    }
-
-    /// Username, password, every URI and the TOTP of a login, mapped like the
-    /// browser and KeePass imports.
-    fn login(&mut self, title: &str, username: &str, password: &str, uris: &[&str], totp: &str) {
-        // Kept verbatim like the password (same rule as the browser import);
-        // a whitespace-only value is no username at all.
-        if !username.trim().is_empty() {
-            self.push(Some("tpl_username"), "Username", username, false, "text");
-        }
-        self.push(Some("tpl_password"), "Password", password, true, "secret");
-        let over = uris.len().saturating_sub(MAX_ITEM_URIS);
-        self.dropped = self.dropped.saturating_add(u32::try_from(over).unwrap_or(u32::MAX));
-        for (i, uri) in uris.iter().take(MAX_ITEM_URIS).enumerate() {
-            if i == 0 {
-                self.push(Some("tpl_url"), "URL", uri, false, "url");
-            } else {
-                self.push(None, &format!("URL {}", i + 1), uri, false, "url");
-            }
-        }
-        let totp = totp.trim();
-        if !totp.is_empty() {
-            match totp_uri(title, totp) {
-                Some(uri) => {
-                    let uri = Zeroizing::new(uri);
-                    self.push(Some("tpl_totp"), "TOTP", &uri, true, "otp");
-                }
-                // Unparseable seed (e.g. `steam://`): keep it verbatim.
-                None => self.push(None, "TOTP Seed", totp, true, "secret"),
-            }
-        }
-    }
-
-    /// A custom field; `hidden` ones are protected like KeePass protected strings.
-    fn custom(&mut self, name: &str, value: &str, hidden: bool) {
-        let name = if name.trim().is_empty() { "Field" } else { name };
-        if hidden {
-            self.push(None, name, value, true, "secret");
-        } else {
-            self.push(None, name, value, false, "text");
-        }
-    }
-
-    fn finish(self, entry_type: &'static str, title: String, notes: &str, favorite: bool, folder: &str) -> BitwardenItem {
-        BitwardenItem {
-            entry_type,
-            title,
-            notes: notes.to_string(),
-            favorite,
-            folder: folder.chars().take(MAX_FOLDER_CHARS).collect(),
-            fields: self.fields,
-            dropped: self.dropped,
-        }
-    }
-}
-
-fn title_for(name: &str, first_uri: Option<&str>) -> String {
-    let name = name.trim();
-    if !name.is_empty() {
-        return name.to_string();
-    }
-    if let Some(uri) = first_uri {
-        if let Some(host) = crate::url_match::host_of(uri) {
-            return host;
-        }
-        return uri.to_string();
-    }
-    FALLBACK_TITLE.to_string()
-}
-
-/// Trimmed, non-empty, distinct URIs in export order.
-fn clean_uris<'a>(uris: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut seen = HashSet::new();
-    uris.map(str::trim).filter(|u| !u.is_empty() && seen.insert(*u)).collect()
-}
-
-/// `MM/YY` from Bitwarden's separate month and year; whichever part is
-/// present when the other is missing.
-fn card_expiry(month: &str, year: &str) -> String {
-    let m = month.trim();
-    let y = year.trim();
-    let mm = if m.len() == 1 && m.is_ascii() { format!("0{m}") } else { m.to_string() };
-    let yy = if y.len() == 4 && y.is_ascii() { y[2..].to_string() } else { y.to_string() };
-    match (mm.is_empty(), yy.is_empty()) {
-        (false, false) => format!("{mm}/{yy}"),
-        (false, true) => mm,
-        (true, false) => yy,
-        (true, true) => String::new(),
-    }
 }
 
 // ---- entry point ----
@@ -585,7 +398,7 @@ fn parse_json(text: &str) -> Result<BitwardenExport> {
 }
 
 /// Maps one JSON item; `None` for a type with no mapping.
-fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
+fn json_item(it: &JsonItem, folder: &str) -> Option<ImportItem> {
     let name = s(&it.name);
     let notes = s(&it.notes);
     let favorite = it.favorite.unwrap_or(false);
@@ -672,7 +485,7 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<BitwardenItem> {
         }
         b.dropped = b.dropped.saturating_add(fields.over);
     }
-    Some(b.finish(entry_type, title, notes, favorite, folder))
+    Some(b.finish(entry_type, title, notes, favorite, folder, '/'))
 }
 
 // ---- CSV ----
@@ -833,221 +646,30 @@ fn parse_csv(text: &str) -> Result<BitwardenExport> {
         // The field type is lost in the CSV export, so every custom field
         // comes back as text.
         csv_custom_fields(get(Some(cols.fields)), |fname, fvalue| b.custom(fname, fvalue, false));
-        items.push(b.finish(entry_type, title, notes, favorite, folder));
+        items.push(b.finish(entry_type, title, notes, favorite, folder, '/'));
     }
     Ok(BitwardenExport { format: BitwardenFormat::Csv, items, skipped_unsupported, passkeys_not_imported: 0, histories_not_imported: 0 })
 }
 
 // ---- import ----
 
-fn content_hasher(entry_type: &str, title: &str, notes: &str) -> Sha256 {
-    let mut h = Sha256::new();
-    feed(&mut h, entry_type);
-    feed(&mut h, title);
-    feed(&mut h, notes);
-    h
-}
-
-fn item_content_key(item: &BitwardenItem) -> [u8; 32] {
-    let mut h = content_hasher(item.entry_type, &item.title, &item.notes);
-    for f in &item.fields {
-        feed(&mut h, &f.name);
-        feed(&mut h, &f.value);
-    }
-    h.finalize().into()
-}
-
-/// Content key of every live entry, built exactly like `item_content_key`
-/// (empty field values skipped, fields in display order). Hashed so the set
-/// never holds secrets in clear.
-fn existing_content_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
-    let mut hashers: HashMap<String, Sha256> = HashMap::new();
-    {
-        let mut stmt = conn.prepare("SELECT id, entry_type, title, notes FROM entries WHERE is_deleted = 0")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let entry_type: String = r.get(1)?;
-            let title = Zeroizing::new(r.get::<_, String>(2)?);
-            let notes = Zeroizing::new(r.get::<_, Option<String>>(3)?.unwrap_or_default());
-            hashers.insert(id, content_hasher(&entry_type, &title, &notes));
-        }
-    }
-    let mut stmt = conn.prepare(
-        "SELECT f.entry_id, f.name, f.value FROM entry_fields f
-         JOIN entries e ON e.id = f.entry_id
-         WHERE e.is_deleted = 0
-         ORDER BY f.entry_id, f.sort_order, f.id",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let entry_id: String = r.get(0)?;
-        let name = Zeroizing::new(r.get::<_, String>(1)?);
-        let value = Zeroizing::new(r.get::<_, Option<String>>(2)?.unwrap_or_default());
-        if value.is_empty() {
-            continue;
-        }
-        if let Some(h) = hashers.get_mut(&entry_id) {
-            feed(h, &name);
-            feed(h, &value);
-        }
-    }
-    Ok(hashers.into_values().map(|h| h.finalize().into()).collect())
-}
-
-/// The browser import's duplicate keys for a login that has a site and a
-/// username or a password, one per URI. `None` for anything else: without a
-/// site the credentials alone do not identify an account.
-fn login_keys(item: &BitwardenItem) -> Option<Vec<[u8; 32]>> {
-    if item.entry_type != "login" {
-        return None;
-    }
-    let value_of = |tpl: &str| {
-        item.fields
-            .iter()
-            .find(|f| f.template_id == Some(tpl))
-            .map(|f| f.value.as_str())
-            .unwrap_or("")
-    };
-    let username = value_of("tpl_username");
-    let password = value_of("tpl_password");
-    if username.is_empty() && password.is_empty() {
-        return None;
-    }
-    let mut keys: Vec<[u8; 32]> = item
-        .fields
-        .iter()
-        .filter(|f| f.field_type == "url")
-        .map(|f| dup_key(&f.value, username, password))
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    (!keys.is_empty()).then_some(keys)
-}
-
-fn item_details(item: &BitwardenItem) -> HashSet<Detail> {
-    item.fields
-        .iter()
-        .filter_map(|f| field_detail(f.template_id, f.field_type, &f.name, &f.value))
-        .chain(notes_detail(&item.notes))
-        .collect()
-}
-
-/// Nothing worth an entry: no notes and no field besides URLs.
-fn is_empty_item(item: &BitwardenItem) -> bool {
-    item.notes.is_empty() && item.fields.iter().all(|f| f.field_type == "url")
-}
-
-fn folder_segments(path: &str) -> Vec<String> {
-    let mut segs: Vec<String> = path
-        .split('/')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if segs.len() > MAX_FOLDER_DEPTH {
-        let tail = segs.split_off(MAX_FOLDER_DEPTH - 1).join("/");
-        segs.push(tail);
-    }
-    segs
-}
-
-/// The folder an item goes to: `a/b` becomes `b` inside `a`, each level
-/// reused by name when it already exists. Created only when an entry lands
-/// in it.
-fn resolve_folder(tx: &Connection, path: &str, cache: &mut HashMap<String, String>, now: i64) -> Result<String> {
-    let segs = folder_segments(path);
-    if segs.is_empty() {
-        return Ok("root".to_string());
-    }
-    let key = segs.join("/");
-    if let Some(id) = cache.get(&key) {
-        return Ok(id.clone());
-    }
-    let mut parent = "root".to_string();
-    for seg in &segs {
-        parent = crate::folders::find_or_create(tx, Some(&parent), seg, now)?.id;
-    }
-    cache.insert(key, parent.clone());
-    Ok(parent)
-}
-
-fn folder_count(tx: &Connection) -> Result<i64> {
-    Ok(tx.query_row("SELECT count(*) FROM folders", [], |r| r.get(0))?)
-}
-
 /// Imports the parsed items in one transaction.
 pub fn import(conn: &Connection, export: &BitwardenExport, now: i64) -> Result<BitwardenImportReport> {
-    let mut rep = BitwardenImportReport {
+    let rep = BitwardenImportReport {
         format: export.format.as_str().to_string(),
         skipped_unsupported: export.skipped_unsupported,
         passkeys_not_imported: export.passkeys_not_imported,
         histories_not_imported: export.histories_not_imported,
         ..Default::default()
     };
-    let tx = conn.unchecked_transaction()?;
-    let folders_before = folder_count(&tx)?;
-    let wanted: HashSet<[u8; 32]> = export.items.iter().filter_map(login_keys).flatten().collect();
-    let mut logins = KnownLogins::load(&tx, &wanted)?;
-    let mut content_seen = existing_content_keys(&tx)?;
-    let mut folder_ids = HashMap::new();
-    let fts = crate::db::fts::suspend(&tx, export.items.iter().map(|i| 1 + i.fields.len()).sum())?;
-    for item in &export.items {
-        // Counted for a skipped item too: what is over the limit is not in the
-        // vault either way.
-        rep.fields_dropped = rep.fields_dropped.saturating_add(item.dropped);
-        if is_empty_item(item) {
-            rep.skipped_empty += 1;
-            continue;
-        }
-        if !content_seen.insert(item_content_key(item)) {
-            rep.skipped_duplicates += 1;
-            continue;
-        }
-        if let Some(keys) = login_keys(item) {
-            let details = item_details(item);
-            if logins.covers(&keys, &details) {
-                rep.skipped_duplicates += 1;
-                continue;
-            }
-            logins.add(keys, details);
-        }
-        let folder = resolve_folder(&tx, &item.folder, &mut folder_ids, now)?;
-        insert_item(&tx, item, &folder, now)?;
-        rep.entries += 1;
-    }
-    rep.folders_new = u32::try_from(folder_count(&tx)? - folders_before).unwrap_or(0);
-    fts.resume(&tx)?;
-    tx.commit()?;
-    Ok(rep)
-}
-
-fn insert_item(tx: &Connection, item: &BitwardenItem, folder_id: &str, now: i64) -> Result<()> {
-    let entry_id = uuid::Uuid::new_v4().to_string();
-    let notes = (!item.notes.is_empty()).then_some(item.notes.as_str());
-    tx.execute(
-        "INSERT INTO entries (id, folder_id, title, notes, is_favorite, entry_type, is_deleted, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
-        params![entry_id, folder_id, item.title, notes, item.favorite as i64, item.entry_type, now],
-    )?;
-    let mut sort: i64 = 0;
-    for f in &item.fields {
-        insert_field(tx, &entry_id, f.template_id, &f.name, &f.value, f.protected, f.field_type, &mut sort)?;
-    }
-    if item.favorite {
-        let fav = crate::tags::ensure_favorite_tag(tx)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
-            params![entry_id, fav],
-        )?;
-    }
-    Ok(())
+    crate::item_import::import(conn, &export.items, rep, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db;
+    use crate::item_import::{MAX_FOLDER_CHARS, MAX_ITEM_URIS};
 
     const JSON_ALL: &str = r#"{
       "encrypted": false,
@@ -1135,7 +757,7 @@ mod tests {
             "é".repeat(5000)
         );
         let export = parse(json.as_bytes()).unwrap();
-        assert_eq!(export.items[0].folder.chars().count(), MAX_FOLDER_CHARS);
+        assert_eq!(export.items[0].folder[0].chars().count(), MAX_FOLDER_CHARS);
     }
 
     #[test]
@@ -1221,23 +843,6 @@ mod tests {
         assert_eq!(item.fields[1].value, "https://a.com");
         // The username and the address take two of the places.
         assert_eq!(item.dropped, 9);
-    }
-
-    #[test]
-    fn card_expiry_formats() {
-        assert_eq!(card_expiry("3", "2029"), "03/29");
-        assert_eq!(card_expiry("12", "29"), "12/29");
-        assert_eq!(card_expiry("", "2029"), "29");
-        assert_eq!(card_expiry("", ""), "");
-    }
-
-    #[test]
-    fn deep_folder_names_are_capped() {
-        let path = vec!["x"; MAX_FOLDER_DEPTH + 3].join("/");
-        let segs = folder_segments(&path);
-        assert_eq!(segs.len(), MAX_FOLDER_DEPTH);
-        assert_eq!(segs.last().unwrap(), "x/x/x/x");
-        assert_eq!(folder_segments(" / a // b "), vec!["a", "b"]);
     }
 
     // ---- import ----

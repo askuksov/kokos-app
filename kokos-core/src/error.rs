@@ -163,6 +163,9 @@ pub enum VaultError {
     /// A Bitwarden CSV handed to the browser import.
     #[error("browser_csv_bitwarden")]
     BrowserCsvBitwarden,
+    /// A LastPass CSV handed to the browser import.
+    #[error("browser_csv_lastpass")]
+    BrowserCsvLastpass,
 
     #[error("bitwarden_unknown_format")]
     BitwardenUnknownFormat,
@@ -175,6 +178,15 @@ pub enum VaultError {
     BitwardenTooManyItems,
     #[error("bitwarden_invalid")]
     BitwardenInvalid,
+
+    #[error("lastpass_unknown_format")]
+    LastpassUnknownFormat,
+    #[error("lastpass_too_large")]
+    LastpassTooLarge,
+    #[error("lastpass_too_many_items")]
+    LastpassTooManyItems,
+    #[error("lastpass_invalid")]
+    LastpassInvalid,
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;
