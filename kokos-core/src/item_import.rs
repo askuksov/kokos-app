@@ -4,12 +4,15 @@
 //! and a count report. Each manager's module only parses its UNTRUSTED file into items.
 //!
 //! Duplicates are skipped so re-importing the same export adds nothing:
-//! - any item matches on its full content (type, title, notes and every
-//!   non-empty field in order) against every live entry and earlier items;
-//! - a login with a site also matches a login with the same site, username and
-//!   password (the browser import's key) that already holds everything else it
-//!   has: hosts, TOTP, notes and custom fields. If it would add anything, it is
-//!   imported: a second entry is better than lost data.
+//! - any item matches on its full content (type, title, notes, every non-empty
+//!   field in order, and its attached files by name and size) against every
+//!   live entry and earlier items; an item without files also matches an
+//!   entry that has some;
+//! - a login with a site and no files also matches a login with the same site,
+//!   username (or email, without one) and password (the browser import's key)
+//!   that already holds everything else it has: hosts, TOTP, notes and custom
+//!   fields. If it would add anything, it is imported: a second entry is better
+//!   than lost data.
 
 use std::collections::{HashMap, HashSet};
 
@@ -504,18 +507,43 @@ fn content_hasher(entry_type: &str, title: &str, notes: &str) -> Sha256 {
     h
 }
 
-fn item_content_key(item: &ImportItem) -> [u8; 32] {
+/// Adds a set of attachments (name and size, order-independent) to a content
+/// key. Nothing is added for no attachments, so the key stays the plain one.
+fn feed_attachments(h: &mut Sha256, files: &mut [(String, i64)]) {
+    if files.is_empty() {
+        return;
+    }
+    files.sort_unstable();
+    feed(h, "\u{1}attachments");
+    for (name, size) in files.iter() {
+        feed(h, name);
+        feed(h, &size.to_string());
+    }
+}
+
+/// An item's content keys: without its attachments, and with them (the same
+/// key when it has none). Matching the second means the vault already holds
+/// the item and its files; the first is what a file-less copy of it matches.
+fn item_content_keys(item: &ImportItem) -> ([u8; 32], [u8; 32]) {
     let mut h = content_hasher(item.entry_type, &item.title, &item.notes);
     for f in &item.fields {
         feed(&mut h, &f.name);
         feed(&mut h, &f.value);
     }
-    h.finalize().into()
+    let plain = h.clone().finalize().into();
+    let mut files: Vec<(String, i64)> = item
+        .attachments
+        .iter()
+        .map(|a| (a.name.clone(), i64::try_from(a.data.len()).unwrap_or(i64::MAX)))
+        .collect();
+    feed_attachments(&mut h, &mut files);
+    (plain, h.finalize().into())
 }
 
-/// Content key of every live entry, built exactly like `item_content_key`
-/// (empty field values skipped, fields in display order). Hashed so the set
-/// never holds secrets in clear.
+/// Both content keys of every live entry, built exactly like
+/// `item_content_keys` (empty field values skipped, fields in display order,
+/// attachments by name and size). Hashed so the set never holds secrets in
+/// clear.
 fn existing_content_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
     let mut hashers: HashMap<String, Sha256> = HashMap::new();
     {
@@ -548,7 +576,24 @@ fn existing_content_keys(conn: &Connection) -> Result<HashSet<[u8; 32]>> {
             feed(h, &value);
         }
     }
-    Ok(hashers.into_values().map(|h| h.finalize().into()).collect())
+    let mut files: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT a.entry_id, a.filename, a.size FROM attachments a
+         JOIN entries e ON e.id = a.entry_id WHERE e.is_deleted = 0",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        files.entry(r.get(0)?).or_default().push((r.get(1)?, r.get(2)?));
+    }
+    let mut keys = HashSet::with_capacity(hashers.len());
+    for (id, mut h) in hashers {
+        keys.insert(h.clone().finalize().into());
+        if let Some(list) = files.get_mut(&id) {
+            feed_attachments(&mut h, list);
+            keys.insert(h.finalize().into());
+        }
+    }
+    Ok(keys)
 }
 
 /// The browser import's duplicate keys for a login that has a site and a
@@ -565,7 +610,17 @@ fn login_keys(item: &ImportItem) -> Option<Vec<[u8; 32]>> {
             .map(|f| f.value.as_str())
             .unwrap_or("")
     };
-    let username = value_of("tpl_username");
+    // Without a username, a login is known by its email, as `KnownLogins`
+    // indexes the entries already in the vault.
+    let username = match value_of("tpl_username") {
+        u if !u.trim().is_empty() => u,
+        _ => item
+            .fields
+            .iter()
+            .find(|f| !f.protected && (f.template_id == Some("tpl_email") || f.field_type == "email") && !f.value.trim().is_empty())
+            .map(|f| f.value.as_str())
+            .unwrap_or(""),
+    };
     let password = value_of("tpl_password");
     if username.is_empty() && password.is_empty() {
         return None;
@@ -589,9 +644,15 @@ fn item_details(item: &ImportItem) -> HashSet<Detail> {
         .collect()
 }
 
-/// Nothing worth an entry: no notes, no file and no field besides URLs.
+/// Nothing worth an entry: no notes, no file and no field; for a login, no
+/// field besides its addresses (a site alone is no account).
 fn is_empty_item(item: &ImportItem) -> bool {
-    item.notes.is_empty() && item.attachments.is_empty() && item.fields.iter().all(|f| f.field_type == "url")
+    let no_fields = if item.entry_type == "login" {
+        item.fields.iter().all(|f| f.field_type == "url")
+    } else {
+        item.fields.is_empty()
+    };
+    item.notes.is_empty() && item.attachments.is_empty() && no_fields
 }
 
 /// The folder an item goes to: `[a, b]` becomes `b` inside `a`, each level
@@ -654,14 +715,23 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
             rep.attachments_skipped = rep.attachments_skipped.saturating_add(item.attachments_skipped);
             continue;
         }
-        if !content_seen.insert(item_content_key(item)) {
+        let (plain, full) = item_content_keys(item);
+        // A duplicate's files that could not be read stayed behind as well.
+        let left_behind = item.attachments_skipped;
+        if content_seen.contains(&full) {
             rep.skipped_duplicates += 1;
+            rep.attachments_skipped = rep.attachments_skipped.saturating_add(left_behind);
             continue;
         }
+        content_seen.insert(plain);
+        content_seen.insert(full);
         if let Some(keys) = login_keys(item) {
             let details = item_details(item);
-            if logins.covers(&keys, &details) {
+            // The login check does not see files: an item that brings some is
+            // imported, a second entry being better than a lost file.
+            if item.attachments.is_empty() && logins.covers(&keys, &details) {
                 rep.skipped_duplicates += 1;
+                rep.attachments_skipped = rep.attachments_skipped.saturating_add(left_behind);
                 continue;
             }
             logins.add(keys, details);
@@ -793,6 +863,71 @@ mod tests {
         assert_eq!(tags, 3, "work, archived and the favorite tag");
         let links: i64 = conn.query_row("SELECT count(*) FROM entry_tags", [], |r| r.get(0)).unwrap();
         assert_eq!(links, 4);
+    }
+
+    fn email_login(title: &str) -> ImportItem {
+        let mut b = ItemBuilder::new();
+        b.login(title, "", "pw", &["https://a.example.com"], "");
+        b.push(Some("tpl_email"), "Email", "jane@example.com", false, "email");
+        b.finish("login", title.into(), "", false, "", '/')
+    }
+
+    fn with_file(title: &str, file: Option<&[u8]>) -> ImportItem {
+        let mut b = ItemBuilder::new();
+        b.push(None, "Note", "body", false, "text");
+        if let Some(data) = file {
+            b.attachment("scan.png", Some(data.to_vec()));
+        }
+        b.finish("secure_note", title.into(), "", false, "", '/')
+    }
+
+    #[test]
+    fn email_only_login_matches_by_its_email_on_reimport() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &[email_login("A")], ManagerImportReport::default(), 1).unwrap();
+        let rep = import(&conn, &[email_login("B")], ManagerImportReport::default(), 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 1));
+    }
+
+    #[test]
+    fn non_login_with_only_an_address_is_kept() {
+        let conn = db::create_fresh().unwrap();
+        let mut b = ItemBuilder::new();
+        b.push(None, "Website", "https://example.com", false, "url");
+        let note = b.finish("secure_note", "Me".into(), "", false, "", '/');
+        let rep = import(&conn, &[note], ManagerImportReport::default(), 1).unwrap();
+        assert_eq!((rep.entries, rep.skipped_empty), (1, 0));
+    }
+
+    #[test]
+    fn files_take_part_in_duplicate_detection() {
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &[with_file("N", None)], ManagerImportReport::default(), 1).unwrap();
+        assert_eq!(rep.entries, 1);
+        // The same item with a file the vault does not hold is imported.
+        let rep = import(&conn, &[with_file("N", Some(b"png"))], ManagerImportReport::default(), 2).unwrap();
+        assert_eq!((rep.entries, rep.attachments_imported), (1, 1));
+        // Again with the file, or without it: nothing new.
+        let rep = import(
+            &conn,
+            &[with_file("N", Some(b"png")), with_file("N", None)],
+            ManagerImportReport::default(),
+            3,
+        )
+        .unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 2));
+    }
+
+    #[test]
+    fn a_duplicate_reports_the_files_it_could_not_bring() {
+        let conn = db::create_fresh().unwrap();
+        import(&conn, &[with_file("N", None)], ManagerImportReport::default(), 1).unwrap();
+        let mut b = ItemBuilder::new();
+        b.push(None, "Note", "body", false, "text");
+        b.attachment("huge.bin", None);
+        let item = b.finish("secure_note", "N".into(), "", false, "", '/');
+        let rep = import(&conn, &[item], ManagerImportReport::default(), 2).unwrap();
+        assert_eq!((rep.skipped_duplicates, rep.attachments_skipped), (1, 1));
     }
 
     #[test]
