@@ -118,6 +118,9 @@ fn detect(header: &[String]) -> Result<(BrowserFormat, Columns)> {
     if crate::proton::is_csv_header(header) {
         return Err(VaultError::BrowserCsvProton);
     }
+    if crate::onepassword::is_csv_header(header) {
+        return Err(VaultError::BrowserCsvOnepassword);
+    }
     let (Some(username), Some(password)) = (col("username"), col("password")) else {
         return Err(VaultError::BrowserCsvUnknownFormat);
     };
@@ -368,18 +371,9 @@ mod tests {
     }
 
     #[test]
-    fn other_managers_csv_is_not_taken_for_a_browser() {
-        // 1Password shares the core columns but carries TOTP/notes/tags under
-        // other names.
-        for header in [
-            "Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes",
-        ] {
-            let csv = format!("{header}\n");
-            assert!(
-                matches!(parse(csv.as_bytes()), Err(VaultError::BrowserCsvUnknownFormat)),
-                "{header}"
-            );
-        }
+    fn onepassword_csv_is_rejected_with_its_own_token() {
+        let csv = b"Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes\n";
+        assert!(matches!(parse(csv), Err(VaultError::BrowserCsvOnepassword)));
     }
 
     #[test]

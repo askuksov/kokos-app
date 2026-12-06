@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 
 use rusqlite::Connection;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
 use crate::item_import::{
-    card_expiry, clean_uris, lenient, s, title_for, CappedVec, ImportItem, ItemBuilder, ManagerImportReport, MAX_ITEM_FIELDS,
+    card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ImportItem, ItemBuilder, ManagerImportReport, MAX_ITEM_FIELDS,
     MAX_ITEM_URIS,
 };
 use crate::zip_read::{looks_like_zip, EntryRead, ZipReadError, ZipReader};
@@ -159,29 +159,6 @@ struct VaultsCount {
 struct VaultProbe {
     #[serde(default)]
     items: Option<Count>,
-}
-
-/// The length of an array, its elements skipped.
-struct Count(usize);
-
-impl<'de> Deserialize<'de> for Count {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Count;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Count, A::Error> {
-                let mut n = 0usize;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
-                    n += 1;
-                }
-                Ok(Count(n))
-            }
-        }
-        d.deserialize_seq(V)
-    }
 }
 
 impl<'de> Deserialize<'de> for VaultsCount {
@@ -516,14 +493,7 @@ fn attach_files(b: &mut ItemBuilder, files: &[Text], zip: &mut Attachments<'_, '
             continue;
         };
         let data = match zip {
-            Some((z, dir)) => match z.read(&format!("{dir}{stored}"), crate::attachments::MAX_ATTACHMENT_SIZE as u64) {
-                Ok(Some(EntryRead::Data(mut d))) => Some(std::mem::take(&mut *d)),
-                // Too large, missing, or unreadable (encrypted, another
-                // compression, a suspicious ratio): that file stays behind.
-                Ok(Some(EntryRead::OverCap) | None) | Err(ZipReadError::Invalid) => None,
-                // The archive as a whole is past its budget.
-                Err(e @ ZipReadError::TooLarge) => return Err(zip_error(e)),
-            },
+            Some((z, dir)) => z.read_attachment(&format!("{dir}{stored}")).map_err(zip_error)?,
             None => None,
         };
         b.attachment(&display_name(stored), data);

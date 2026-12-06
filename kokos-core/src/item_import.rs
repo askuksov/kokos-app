@@ -1,7 +1,7 @@
 //! What the imports from other password managers share once a file is parsed:
 //! the item each export entry is mapped onto, and the one-transaction import of
-//! those items with duplicate detection, nested folders, attachments and a
-//! count report. Each manager's module only parses its UNTRUSTED file into items.
+//! those items with duplicate detection, nested folders, tags, attachments
+//! and a count report. Each manager's module only parses its UNTRUSTED file into items.
 //!
 //! Duplicates are skipped so re-importing the same export adds nothing:
 //! - any item matches on its full content (type, title, notes and every
@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,6 +52,11 @@ pub(crate) struct ItemField {
     pub(crate) field_type: &'static str,
 }
 
+/// Most tags one item keeps; the rest are counted with the dropped fields.
+pub(crate) const MAX_ITEM_TAGS: usize = 50;
+/// Longest tag name kept, in characters.
+const MAX_TAG_CHARS: usize = 100;
+
 /// A file attached to an item.
 #[derive(Zeroize)]
 pub(crate) struct ImportAttachment {
@@ -71,9 +76,11 @@ pub struct ImportItem {
     pub(crate) favorite: bool,
     /// Folder path from the outermost folder in; empty = root.
     pub(crate) folder: Vec<String>,
+    /// Tag names, trimmed, distinct, never the reserved favorite tag.
+    pub(crate) tags: Vec<String>,
     /// Only non-empty values, in insertion order.
     pub(crate) fields: Vec<ItemField>,
-    /// Fields and URIs over the per-item limits.
+    /// Fields, URIs and tags over the per-item limits.
     pub(crate) dropped: u32,
     /// Files to attach, each within `attachments::MAX_ATTACHMENT_SIZE`.
     pub(crate) attachments: Vec<ImportAttachment>,
@@ -93,7 +100,7 @@ pub struct ManagerImportReport {
     pub skipped_unsupported: u32,
     pub passkeys_not_imported: u32,
     pub histories_not_imported: u32,
-    /// Fields and URIs left out because their item has too many.
+    /// Fields, URIs and tags left out because their item has too many.
     pub fields_dropped: u32,
     pub folders_new: u32,
     pub attachments_imported: u32,
@@ -106,6 +113,7 @@ pub struct ManagerImportReport {
 
 pub(crate) struct ItemBuilder {
     pub(crate) fields: Vec<ItemField>,
+    pub(crate) tags: Vec<String>,
     pub(crate) dropped: u32,
     pub(crate) attachments: Vec<ImportAttachment>,
     pub(crate) attachments_skipped: u32,
@@ -113,7 +121,7 @@ pub(crate) struct ItemBuilder {
 
 impl ItemBuilder {
     pub(crate) fn new() -> Self {
-        Self { fields: Vec::new(), dropped: 0, attachments: Vec::new(), attachments_skipped: 0 }
+        Self { fields: Vec::new(), tags: Vec::new(), dropped: 0, attachments: Vec::new(), attachments_skipped: 0 }
     }
 
     pub(crate) fn push(&mut self, template_id: Option<&'static str>, name: &str, value: &str, protected: bool, field_type: &'static str) {
@@ -176,6 +184,21 @@ impl ItemBuilder {
         }
     }
 
+    /// A tag by name; blank names, repeats and the reserved favorite tag are
+    /// ignored (a favorite is the item's own flag).
+    pub(crate) fn tag(&mut self, name: &str) {
+        let name: String = name.trim().chars().take(MAX_TAG_CHARS).collect();
+        let name = name.trim();
+        if name.is_empty() || name == crate::tags::FAVORITE_TAG || self.tags.iter().any(|t| t == name) {
+            return;
+        }
+        if self.tags.len() >= MAX_ITEM_TAGS {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.tags.push(name.to_string());
+    }
+
     /// A file to attach; `None` data counts it as skipped.
     pub(crate) fn attachment(&mut self, name: &str, data: Option<Vec<u8>>) {
         match data {
@@ -210,6 +233,7 @@ impl ItemBuilder {
             notes: notes.to_string(),
             favorite,
             folder: folder_segments(&folder, sep),
+            tags: self.tags,
             fields: self.fields,
             dropped: self.dropped,
             attachments: self.attachments,
@@ -384,6 +408,29 @@ pub(crate) fn lenient<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Op
     d.deserialize_any(V)
 }
 
+/// The length of a JSON array, its elements skipped without being stored.
+pub(crate) struct Count(pub(crate) usize);
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Count;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Count, A::Error> {
+                let mut n = 0usize;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(Count(n))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
 /// The text of an optional value, `""` when missing.
 pub(crate) fn s(v: &Option<String>) -> &str {
     v.as_deref().unwrap_or("")
@@ -484,9 +531,9 @@ fn item_details(item: &ImportItem) -> HashSet<Detail> {
         .collect()
 }
 
-/// Nothing worth an entry: no notes and no field besides URLs.
+/// Nothing worth an entry: no notes, no file and no field besides URLs.
 fn is_empty_item(item: &ImportItem) -> bool {
-    item.notes.is_empty() && item.fields.iter().all(|f| f.field_type == "url")
+    item.notes.is_empty() && item.attachments.is_empty() && item.fields.iter().all(|f| f.field_type == "url")
 }
 
 /// The folder an item goes to: `[a, b]` becomes `b` inside `a`, each level
@@ -511,6 +558,22 @@ fn folder_count(tx: &Connection) -> Result<i64> {
     Ok(tx.query_row("SELECT count(*) FROM folders", [], |r| r.get(0))?)
 }
 
+/// The id of the tag named `name`, created when missing.
+fn resolve_tag(tx: &Connection, name: &str, cache: &mut HashMap<String, String>) -> Result<String> {
+    if let Some(id) = cache.get(name) {
+        return Ok(id.clone());
+    }
+    let existing: Option<String> = tx
+        .query_row("SELECT id FROM tags WHERE name = ?1", [name], |r| r.get(0))
+        .optional()?;
+    let id = match existing {
+        Some(id) => id,
+        None => crate::tags::create(tx, name, None)?.id,
+    };
+    cache.insert(name.to_string(), id.clone());
+    Ok(id)
+}
+
 /// Imports the parsed items in one transaction. `rep` carries the counts the
 /// parser already made (format, unsupported items, ...); the import adds its
 /// own.
@@ -521,6 +584,7 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
     let mut logins = KnownLogins::load(&tx, &wanted)?;
     let mut content_seen = existing_content_keys(&tx)?;
     let mut folder_ids = HashMap::new();
+    let mut tag_ids = HashMap::new();
     let fts = crate::db::fts::suspend(&tx, items.iter().map(|i| 1 + i.fields.len()).sum())?;
     for item in items {
         // Counted for a skipped item too: what is over the limit is not in the
@@ -528,6 +592,8 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
         rep.fields_dropped = rep.fields_dropped.saturating_add(item.dropped);
         if is_empty_item(item) {
             rep.skipped_empty += 1;
+            // Its files stayed behind too.
+            rep.attachments_skipped = rep.attachments_skipped.saturating_add(item.attachments_skipped);
             continue;
         }
         if !content_seen.insert(item_content_key(item)) {
@@ -543,7 +609,7 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
             logins.add(keys, details);
         }
         let folder = resolve_folder(&tx, &item.folder, &mut folder_ids, now)?;
-        insert_item(&tx, item, &folder, now, &mut rep)?;
+        insert_item(&tx, item, &folder, &mut tag_ids, now, &mut rep)?;
         rep.entries += 1;
     }
     rep.folders_new = u32::try_from(folder_count(&tx)? - folders_before).unwrap_or(0);
@@ -552,7 +618,14 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
     Ok(rep)
 }
 
-fn insert_item(tx: &Connection, item: &ImportItem, folder_id: &str, now: i64, rep: &mut ManagerImportReport) -> Result<()> {
+fn insert_item(
+    tx: &Connection,
+    item: &ImportItem,
+    folder_id: &str,
+    tag_ids: &mut HashMap<String, String>,
+    now: i64,
+    rep: &mut ManagerImportReport,
+) -> Result<()> {
     let entry_id = uuid::Uuid::new_v4().to_string();
     let notes = (!item.notes.is_empty()).then_some(item.notes.as_str());
     tx.execute(
@@ -573,11 +646,17 @@ fn insert_item(tx: &Connection, item: &ImportItem, folder_id: &str, now: i64, re
             Err(e) => return Err(e),
         }
     }
+    let mut tags: Vec<String> = Vec::with_capacity(item.tags.len() + 1);
     if item.favorite {
-        let fav = crate::tags::ensure_favorite_tag(tx)?;
+        tags.push(crate::tags::ensure_favorite_tag(tx)?);
+    }
+    for name in &item.tags {
+        tags.push(resolve_tag(tx, name, tag_ids)?);
+    }
+    for tag_id in tags {
         tx.execute(
             "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
-            params![entry_id, fav],
+            params![entry_id, tag_id],
         )?;
     }
     Ok(())
@@ -604,6 +683,43 @@ mod tests {
         assert_eq!(card_expiry("12", "29"), "12/29");
         assert_eq!(card_expiry("", "2029"), "29");
         assert_eq!(card_expiry("", ""), "");
+    }
+
+    #[test]
+    fn tags_are_trimmed_distinct_capped_and_never_the_favorite_tag() {
+        let mut b = ItemBuilder::new();
+        for t in [" work ", "work", "", crate::tags::FAVORITE_TAG] {
+            b.tag(t);
+        }
+        assert_eq!(b.tags, vec!["work"]);
+        for i in 0..MAX_ITEM_TAGS + 2 {
+            b.tag(&format!("t{i}"));
+        }
+        assert_eq!(b.tags.len(), MAX_ITEM_TAGS);
+        assert_eq!(b.dropped, 3);
+    }
+
+    #[test]
+    fn import_attaches_tags_and_reuses_existing_ones() {
+        let conn = db::create_fresh().unwrap();
+        crate::tags::create(&conn, "work", None).unwrap();
+        let mut a = ItemBuilder::new();
+        a.login("A", "u", "p", &["https://a.com"], "");
+        a.tag("work");
+        a.tag("archived");
+        let mut b = ItemBuilder::new();
+        b.login("B", "v", "q", &["https://b.com"], "");
+        b.tag("archived");
+        let items = [
+            a.finish("login", "A".into(), "", true, "", '/'),
+            b.finish("login", "B".into(), "", false, "", '/'),
+        ];
+        let rep = import(&conn, &items, ManagerImportReport::default(), 1).unwrap();
+        assert_eq!(rep.entries, 2);
+        let tags: i64 = conn.query_row("SELECT count(*) FROM tags", [], |r| r.get(0)).unwrap();
+        assert_eq!(tags, 3, "work, archived and the favorite tag");
+        let links: i64 = conn.query_row("SELECT count(*) FROM entry_tags", [], |r| r.get(0)).unwrap();
+        assert_eq!(links, 4);
     }
 
     #[test]
