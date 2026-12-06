@@ -34,7 +34,8 @@ pub struct KdbxEntry {
     pub totp_key: Option<String>,
     pub custom: Vec<KdbxField>,
     pub binaries: Vec<KdbxBinary>,
-    /// Attachments the parser saw but could not read; see `lower_binaries`.
+    /// Attachments that cannot be imported: over `attachments::MAX_ATTACHMENT_SIZE`,
+    /// or referring to nothing in the database; see `lower_binaries`.
     pub unread_binaries: usize,
     pub tags: Vec<String>,
 }
@@ -94,7 +95,7 @@ pub fn open(bytes: &[u8], password: &str) -> Result<KdbxTree> {
     };
     let recycle = db.meta.recyclebin_uuid.filter(|u| !u.is_nil());
     Ok(KdbxTree {
-        root: lower_group(&db.root, recycle.as_ref()),
+        root: lower_group(&db.root, recycle.as_ref(), &Pool::new(&db)),
     })
 }
 
@@ -112,7 +113,52 @@ fn map_open_err(e: keepass::error::DatabaseOpenError) -> VaultError {
     }
 }
 
-fn lower_group(g: &keepass::db::Group, recycle: Option<&uuid::Uuid>) -> KdbxGroup {
+/// Most attachment bytes copied out of one database. Entries may all refer to
+/// the same large file, and each gets its own copy: past this, the rest are
+/// counted as not imported instead of filling memory.
+const MAX_KDBX_ATTACHMENT_TOTAL: usize = 512 * 1024 * 1024;
+
+/// The database's attachment pool, which entries refer to by `Ref`: the inner
+/// header attachments (KDBX4, by position) or `Meta/Binaries` (KDBX3, by `ID`).
+struct Pool<'a> {
+    db: &'a keepass::Database,
+    /// Bytes handed out so far, against `MAX_KDBX_ATTACHMENT_TOTAL`.
+    copied: std::cell::Cell<usize>,
+}
+
+impl<'a> Pool<'a> {
+    fn new(db: &'a keepass::Database) -> Self {
+        Self { db, copied: std::cell::Cell::new(0) }
+    }
+
+    /// A copy of the file `identifier` refers to, when it exists, fits
+    /// `attachments::MAX_ATTACHMENT_SIZE` and the total budget.
+    fn copy(&self, identifier: &str) -> Option<Vec<u8>> {
+        let data = self.get(identifier)?;
+        let total = self.copied.get().checked_add(data.len())?;
+        if data.len() > crate::attachments::MAX_ATTACHMENT_SIZE || total > MAX_KDBX_ATTACHMENT_TOTAL {
+            return None;
+        }
+        self.copied.set(total);
+        Some(data.to_vec())
+    }
+
+    fn get(&self, identifier: &str) -> Option<&'a [u8]> {
+        let db = self.db;
+        if !db.header_attachments.is_empty() {
+            let i: usize = identifier.trim().parse().ok()?;
+            return db.header_attachments.get(i).map(|a| a.content.as_slice());
+        }
+        db.meta
+            .binaries
+            .binaries
+            .iter()
+            .find(|b| b.identifier.as_deref() == Some(identifier))
+            .map(|b| b.content.as_slice())
+    }
+}
+
+fn lower_group(g: &keepass::db::Group, recycle: Option<&uuid::Uuid>, pool: &Pool) -> KdbxGroup {
     use keepass::db::Node;
     let mut groups = Vec::new();
     let mut entries = Vec::new();
@@ -122,9 +168,9 @@ fn lower_group(g: &keepass::db::Group, recycle: Option<&uuid::Uuid>) -> KdbxGrou
                 if recycle == Some(&child.uuid) {
                     continue;
                 }
-                groups.push(lower_group(child, recycle));
+                groups.push(lower_group(child, recycle, pool));
             }
-            Node::Entry(e) => entries.push(lower_entry(e)),
+            Node::Entry(e) => entries.push(lower_entry(e, pool)),
         }
     }
     KdbxGroup {
@@ -134,7 +180,7 @@ fn lower_group(g: &keepass::db::Group, recycle: Option<&uuid::Uuid>) -> KdbxGrou
     }
 }
 
-fn lower_entry(e: &keepass::db::Entry) -> KdbxEntry {
+fn lower_entry(e: &keepass::db::Entry, pool: &Pool) -> KdbxEntry {
     let title = field_str(e, "Title").unwrap_or_default();
     let username = field_str(e, "UserName");
     let password = field_str(e, "Password");
@@ -180,6 +226,7 @@ fn lower_entry(e: &keepass::db::Entry) -> KdbxEntry {
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .collect();
+    let (binaries, unread_binaries) = lower_binaries(e, pool);
     KdbxEntry {
         title,
         username,
@@ -189,8 +236,8 @@ fn lower_entry(e: &keepass::db::Entry) -> KdbxEntry {
         totp_raw,
         totp_key,
         custom,
-        binaries: lower_binaries(e),
-        unread_binaries: e.binary_count,
+        binaries,
+        unread_binaries,
         tags,
     }
 }
@@ -215,15 +262,24 @@ fn is_protected(v: &keepass::db::Value) -> bool {
     matches!(v, keepass::db::Value::Protected(_))
 }
 
-/// keepass 0.8.7 parses per-entry `<Binary>` XML references but discards them
-/// (see `xml_db/parse/entry.rs`: the parsed `BinaryField` result is dropped
-/// with a `// TODO reference into a binary field from the Meta` comment) and
-/// exposes no stable per-entry binary attachment field on `Entry`. So this
-/// always returns empty for this crate version; revisit if
-/// upstream adds the mapping. The vendored copy counts the references
-/// (`Entry::binary_count`), so the import can at least report them as skipped.
-fn lower_binaries(_e: &keepass::db::Entry) -> Vec<KdbxBinary> {
-    vec![]
+/// The entry's own attachments (not its history's) with their bytes, and how
+/// many cannot be imported: over `attachments::MAX_ATTACHMENT_SIZE` or the
+/// pool's total budget (not copied), or referring to nothing in the pool. The vendored keepass keeps
+/// the references upstream drops (`Entry::binaries`).
+fn lower_binaries(e: &keepass::db::Entry, pool: &Pool) -> (Vec<KdbxBinary>, usize) {
+    let mut out = Vec::new();
+    let mut unread = 0;
+    for r in &e.binaries {
+        match pool.copy(&r.identifier) {
+            Some(data) => {
+                let name = r.filename.trim();
+                let filename = if name.is_empty() { "attachment".to_string() } else { name.to_string() };
+                out.push(KdbxBinary { filename, data });
+            }
+            None => unread += 1,
+        }
+    }
+    (out, unread)
 }
 
 /// Additive merge of a parsed `.kdbx` tree into the OPEN vault. Mirrors
@@ -666,15 +722,78 @@ mod tests {
     }
 
     #[test]
-    fn lower_entry_counts_own_attachments_but_not_those_in_history() {
-        use keepass::db::{Entry, History};
+    fn lower_entry_reads_own_attachments_but_not_those_in_history() {
+        use keepass::db::{BinaryRef, Entry, HeaderAttachment, History};
+        let r = |name: &str, id: &str| BinaryRef { filename: name.into(), identifier: id.into() };
+        let mut db = keepass::Database::new(Default::default());
+        db.header_attachments = vec![
+            HeaderAttachment { flags: 1, content: vec![1, 2, 3] },
+            HeaderAttachment { flags: 0, content: vec![0u8; crate::attachments::MAX_ATTACHMENT_SIZE + 1] },
+        ];
+        let pool = Pool::new(&db);
         let mut old = Entry::new();
-        old.binary_count = 5;
+        old.binaries = vec![r("old.txt", "0")];
         let mut e = Entry::new();
-        e.binary_count = 2;
+        e.binaries = vec![r("a.txt", "0"), r("big.bin", "1"), r("gone.bin", "7"), r(" ", "0")];
         e.history = Some(History { entries: vec![old] });
-        assert_eq!(lower_entry(&e).unread_binaries, 2);
-        assert_eq!(lower_entry(&Entry::new()).unread_binaries, 0);
+        let low = lower_entry(&e, &pool);
+        let names: Vec<&str> = low.binaries.iter().map(|b| b.filename.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "attachment"]);
+        assert_eq!(low.binaries[0].data, vec![1, 2, 3]);
+        assert_eq!(low.unread_binaries, 2);
+        assert_eq!(lower_entry(&Entry::new(), &pool).unread_binaries, 0);
+    }
+
+    #[test]
+    fn kdbx3_attachments_are_found_by_id() {
+        use keepass::db::{BinaryAttachment, BinaryRef, Entry};
+        let mut db = keepass::Database::new(Default::default());
+        db.meta.binaries.binaries = vec![
+            BinaryAttachment { identifier: Some("4".into()), compressed: false, content: b"four".to_vec() },
+            BinaryAttachment { identifier: Some("5".into()), compressed: true, content: b"five".to_vec() },
+        ];
+        let mut e = Entry::new();
+        e.binaries = vec![BinaryRef { filename: "f.txt".into(), identifier: "5".into() }];
+        let low = lower_entry(&e, &Pool::new(&db));
+        assert_eq!(low.binaries[0].data, b"five");
+    }
+
+    #[test]
+    fn attachment_copies_stop_at_the_total_budget() {
+        use keepass::db::HeaderAttachment;
+        let mut db = keepass::Database::new(Default::default());
+        db.header_attachments = vec![HeaderAttachment { flags: 0, content: vec![7u8; 10] }];
+        let pool = Pool::new(&db);
+        pool.copied.set(MAX_KDBX_ATTACHMENT_TOTAL - 15);
+        assert!(pool.copy("0").is_some());
+        assert!(pool.copy("0").is_none(), "a second copy would pass the budget");
+        assert!(pool.copy("x").is_none());
+    }
+
+    #[test]
+    fn open_and_import_keep_attachments() {
+        use keepass::db::{BinaryRef, Entry, HeaderAttachment, Node, Value};
+        use keepass::{Database, DatabaseKey};
+        let mut db = Database::new(Default::default());
+        db.header_attachments = vec![HeaderAttachment { flags: 1, content: b"hello".to_vec() }];
+        let mut e = Entry::new();
+        e.fields.insert("Title".into(), Value::Unprotected("With file".into()));
+        e.binaries = vec![
+            BinaryRef { filename: "hello.txt".into(), identifier: "0".into() },
+            BinaryRef { filename: "lost.txt".into(), identifier: "3".into() },
+        ];
+        db.root.children.push(Node::Entry(e));
+        let mut out = Vec::new();
+        db.save(&mut out, DatabaseKey::new().with_password("pw")).unwrap();
+
+        let tree = open(&out, "pw").unwrap();
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &tree, 1_000).unwrap();
+        assert_eq!((rep.entries, rep.skipped_attachments), (1, 1));
+        let (name, data): (String, Vec<u8>) = conn
+            .query_row("SELECT filename, data FROM attachments", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((name.as_str(), data.as_slice()), ("hello.txt", &b"hello"[..]));
     }
 
     #[test]
@@ -816,7 +935,8 @@ mod tests {
             "TOTP Seed".into(),
             Value::Protected("JBSWY3DPEHPK3PXP".as_bytes().into()),
         );
-        let low = lower_entry(&e);
+        let empty = keepass::Database::new(Default::default());
+        let low = lower_entry(&e, &Pool::new(&empty));
         assert_eq!(low.totp_key.as_deref(), Some("TOTP Seed"));
         assert_eq!(low.totp_raw.as_deref(), Some("JBSWY3DPEHPK3PXP"));
     }
@@ -836,7 +956,8 @@ mod tests {
         for n in ["zeta", "alpha", "mid"] {
             e.fields.insert(n.into(), Value::Unprotected("v".into()));
         }
-        let low = lower_entry(&e);
+        let empty = keepass::Database::new(Default::default());
+        let low = lower_entry(&e, &Pool::new(&empty));
         assert_eq!(low.totp_key.as_deref(), Some("otp"));
         assert_eq!(low.totp_raw.as_deref(), Some("JBSWY3DPEHPK3PXP"));
         let names: Vec<&str> = low.custom.iter().map(|c| c.name.as_str()).collect();
