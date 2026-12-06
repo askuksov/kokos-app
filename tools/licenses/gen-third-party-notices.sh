@@ -106,15 +106,24 @@ tauri_version=$(node -p "require('./$tauri_dir/package.json').version" 2>/dev/nu
   echo
   echo '```'
 } >> "$tmp"
-cat "$tauri_dir/LICENSE_APACHE-2.0" >> "$tmp" 2>/dev/null || \
-  echo "(LICENSE_APACHE-2.0 not found in $tauri_dir — investigate)" >> "$tmp"
+# 2.13 renamed LICENSE_<x> to LICENSE-<x>; either spelling is accepted.
+tauri_licence() {
+  local f
+  for f in "$@"; do
+    if [ -f "$tauri_dir/$f" ]; then
+      cat "$tauri_dir/$f"
+      return
+    fi
+  done
+  echo "($1 not found in $tauri_dir — investigate)"
+}
+tauri_licence LICENSE-APACHE-2.0 LICENSE_APACHE-2.0 >> "$tmp"
 {
   echo '```'
   echo
   echo '```'
 } >> "$tmp"
-cat "$tauri_dir/LICENSE_MIT" >> "$tmp" 2>/dev/null || \
-  echo "(LICENSE_MIT not found in $tauri_dir — investigate)" >> "$tmp"
+tauri_licence LICENSE-MIT LICENSE_MIT >> "$tmp"
 echo '```' >> "$tmp"
 
 # The vendored crate under vendor/ is a patched third-party dependency and is
