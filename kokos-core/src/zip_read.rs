@@ -39,6 +39,44 @@ pub(crate) enum EntryRead {
 pub(crate) struct ZipReader<'a> {
     archive: zip::ZipArchive<Cursor<&'a [u8]>>,
     read_total: u64,
+    /// Entries already found unreadable, or over the cap they were read with:
+    /// a file the export names many times is inflated once, not each time.
+    known: std::collections::HashMap<usize, Known>,
+}
+
+#[derive(Clone, Copy)]
+enum Known {
+    Invalid,
+    OverCap(u64),
+}
+
+/// The entry count the end of central directory record declares (the zip64
+/// one when the classic record defers to it). `None` when there is no such
+/// record: the archive parser then rejects the file.
+fn declared_entries(bytes: &[u8]) -> Option<u64> {
+    const EOCD: &[u8] = b"PK\x05\x06";
+    const LOCATOR: &[u8] = b"PK\x06\x07";
+    const EOCD64: &[u8] = b"PK\x06\x06";
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    // The record is 22 bytes plus a comment of at most 65,535.
+    let floor = bytes.len().saturating_sub(22 + 65_535);
+    let eocd = (floor..bytes.len().saturating_sub(21)).rev().find(|&i| bytes[i..].starts_with(EOCD))?;
+    let on_disk = u16_at(eocd + 8)?;
+    let total = u16_at(eocd + 10)?;
+    let classic = u64::from(on_disk.max(total));
+    if on_disk != 0xffff && total != 0xffff {
+        return Some(classic);
+    }
+    let locator = eocd.checked_sub(20)?;
+    if !bytes[locator..].starts_with(LOCATOR) {
+        return Some(classic);
+    }
+    let at = usize::try_from(u64_at(locator + 8)?).ok()?;
+    if !bytes.get(at..)?.starts_with(EOCD64) {
+        return Some(classic);
+    }
+    Some(u64_at(at + 24)?.max(u64_at(at + 32)?))
 }
 
 /// Whether the bytes start like a ZIP archive (local file header).
@@ -48,11 +86,15 @@ pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
 
 impl<'a> ZipReader<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, ZipReadError> {
+        // Checked before the parser builds a record per listed entry.
+        if declared_entries(bytes).is_some_and(|n| n > MAX_ZIP_ENTRIES as u64) {
+            return Err(ZipReadError::TooLarge);
+        }
         let archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| ZipReadError::Invalid)?;
         if archive.len() > MAX_ZIP_ENTRIES {
             return Err(ZipReadError::TooLarge);
         }
-        Ok(Self { archive, read_total: 0 })
+        Ok(Self { archive, read_total: 0, known: std::collections::HashMap::new() })
     }
 
     /// The names of the file entries (directories left out), in archive order.
@@ -71,6 +113,25 @@ impl<'a> ZipReader<'a> {
         let Some(index) = self.archive.index_for_name(name) else {
             return Ok(None);
         };
+        match self.known.get(&index) {
+            Some(Known::Invalid) => return Err(ZipReadError::Invalid),
+            Some(Known::OverCap(over)) if cap <= *over => return Ok(Some(EntryRead::OverCap)),
+            _ => {}
+        }
+        let outcome = self.read_index(index, cap);
+        match outcome {
+            Err(ZipReadError::Invalid) => {
+                self.known.insert(index, Known::Invalid);
+            }
+            Ok(Some(EntryRead::OverCap)) => {
+                self.known.insert(index, Known::OverCap(cap));
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    fn read_index(&mut self, index: usize, cap: u64) -> Result<Option<EntryRead>, ZipReadError> {
         let mut file = self.archive.by_index(index).map_err(|_| ZipReadError::Invalid)?;
         if file.is_dir() {
             return Ok(None);
@@ -87,12 +148,12 @@ impl<'a> ZipReader<'a> {
         let left = MAX_ZIP_TOTAL.saturating_sub(self.read_total);
         let limit = cap.min(left);
         let mut buf = Zeroizing::new(Vec::new());
-        (&mut file)
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|_| ZipReadError::Invalid)?;
+        let read = (&mut file).take(limit.saturating_add(1)).read_to_end(&mut buf);
         let len = buf.len() as u64;
-        if len > RATIO_FLOOR && len / compressed.max(1) > MAX_RATIO {
+        // Inflating costs the same whether the entry then turns out good or
+        // bad: every byte counts against the archive's budget.
+        if read.is_err() || (len > RATIO_FLOOR && len / compressed.max(1) > MAX_RATIO) {
+            self.read_total = self.read_total.saturating_add(len);
             return Err(ZipReadError::Invalid);
         }
         if len > limit {
@@ -184,6 +245,40 @@ pub(crate) mod tests {
         r.read_total = MAX_ZIP_TOTAL - 15;
         assert_eq!(data(r.read("a", 100).unwrap()).len(), 10);
         assert_eq!(r.read("b", 100).err(), Some(ZipReadError::TooLarge));
+    }
+
+    #[test]
+    fn failed_reads_count_against_the_budget_and_are_not_repeated() {
+        let zeros = vec![0u8; (RATIO_FLOOR as usize) * 4];
+        let z = zip_of(&[("bomb", &zeros)]);
+        let mut r = ZipReader::new(&z).unwrap();
+        assert_eq!(r.read("bomb", u64::MAX).err(), Some(ZipReadError::Invalid));
+        let spent = r.read_total;
+        assert!(spent >= RATIO_FLOOR * 4);
+        assert_eq!(r.read("bomb", u64::MAX).err(), Some(ZipReadError::Invalid));
+        assert_eq!(r.read_total, spent, "a known bad entry is not inflated again");
+    }
+
+    #[test]
+    fn over_cap_entries_are_not_inflated_again() {
+        let z = zip_of(&[("a", &[7u8; 50])]);
+        let mut r = ZipReader::new(&z).unwrap();
+        assert!(matches!(r.read("a", 10).unwrap(), Some(EntryRead::OverCap)));
+        let spent = r.read_total;
+        assert!(matches!(r.read("a", 10).unwrap(), Some(EntryRead::OverCap)));
+        assert_eq!(r.read_total, spent);
+        assert!(matches!(r.read("a", 50).unwrap(), Some(EntryRead::Data(_))), "a larger cap reads it again");
+    }
+
+    #[test]
+    fn declared_entry_count_is_checked_before_parsing() {
+        let z = zip_of(&[("a", b"1"), ("b", b"2")]);
+        assert_eq!(declared_entries(&z), Some(2));
+        let mut forged = z.clone();
+        let eocd = forged.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        forged[eocd + 8..eocd + 12].copy_from_slice(&[0x30, 0x75, 0x30, 0x75]); // 30,000
+        assert_eq!(ZipReader::new(&forged).err(), Some(ZipReadError::TooLarge));
+        assert_eq!(declared_entries(b"no record here"), None);
     }
 
     #[test]
