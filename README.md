@@ -32,9 +32,10 @@ interface. It runs on macOS, Linux and Windows.
   first five characters of a SHA-1 hash are sent.
 - **Sync (opt-in)** through a folder you already sync, or your own Google Drive
   app-data folder. Only the encrypted file is uploaded.
-- **Import and export.** Kokos JSON, encrypted `.kokos` copies, KeePass `.kdbx`,
-  and AI-assisted import of passwords kept in plain text files. The AI model runs
-  locally; nothing you import is sent anywhere.
+- **Import and export.** Kokos JSON, encrypted `.kokos` copies, KeePass `.kdbx`
+  (with attachments), Bitwarden, LastPass, Proton Pass and 1Password exports,
+  browser password CSVs, and AI-assisted import of passwords kept in plain text
+  files. The AI model runs locally; nothing you import is sent anywhere.
 - **Browser extension** for saving and filling logins, over a local
   native-messaging bridge with per-site permission. Install it from the
   [Chrome Web Store](https://chromewebstore.google.com/detail/kokos/bomiboipfgkkpdpdgpnanimjkilabddb)

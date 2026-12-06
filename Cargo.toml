@@ -34,7 +34,9 @@ opt-level = 3
 #   header parse, before any key transform (src/config.rs, src/format/);
 # - 1 GiB cap on decompressed payload (src/compression.rs);
 # - db::History.entries widened to pub for the depth-guard regression test;
-# - db::Entry.binary_count: attachment references, which the parser drops, are
-#   counted per entry (src/db/entry.rs, src/xml_db/parse/entry.rs).
+# - db::Entry.binaries (db::BinaryRef): the entry's attachment references,
+#   which upstream drops while parsing, are kept and written back on save
+#   (src/db/entry.rs, src/db/mod.rs, src/xml_db/parse/entry.rs,
+#   src/xml_db/dump/entry.rs).
 [patch.crates-io]
 keepass = { path = "vendor/keepass-0.8.7" }

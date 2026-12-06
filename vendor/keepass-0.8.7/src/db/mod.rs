@@ -19,7 +19,8 @@ use chrono::NaiveDateTime;
 use uuid::Uuid;
 
 pub use crate::db::{
-    entry::{AutoType, AutoTypeAssociation, Entry, History, Value},
+    // Kokos patch: `BinaryRef` (an entry's attachment reference).
+    entry::{AutoType, AutoTypeAssociation, BinaryRef, Entry, History, Value},
     group::Group,
     meta::{BinaryAttachment, BinaryAttachments, CustomIcons, Icon, MemoryProtection, Meta},
     node::{Node, NodeIter, NodeRef, NodeRefMut},

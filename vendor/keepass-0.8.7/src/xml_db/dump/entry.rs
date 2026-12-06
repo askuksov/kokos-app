@@ -28,6 +28,15 @@ impl DumpXml for Entry {
             writer.write(WriterEvent::end_element())?; // String
         }
 
+        // Kokos patch: write the attachment references back (see `Entry::binaries`).
+        for binary in &self.binaries {
+            writer.write(WriterEvent::start_element("Binary"))?;
+            SimpleTag("Key", &binary.filename).dump_xml(writer, inner_cipher)?;
+            writer.write(WriterEvent::start_element("Value").attr("Ref", &binary.identifier))?;
+            writer.write(WriterEvent::end_element())?; // Value
+            writer.write(WriterEvent::end_element())?; // Binary
+        }
+
         self.custom_data.dump_xml(writer, inner_cipher)?;
 
         if let Some(ref value) = self.autotype {
