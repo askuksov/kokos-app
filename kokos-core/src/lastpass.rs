@@ -158,11 +158,11 @@ fn card_fields(b: &mut ItemBuilder, body: &str) -> String {
             Some(("Security Code", v)) => code = v,
             Some(("Type", v)) => brand = v,
             Some(("Expiration Date", v)) => expiry = month_year(v),
-            Some(("Start Date", v)) => others.push(("Start date", month_year(v).into())),
             // LastPass's own UI language, not part of the card.
             Some(("Language", _)) => {}
             // An item keeps at most `MAX_ITEM_FIELDS`: the rest is only counted.
             _ if others.len() >= MAX_ITEM_FIELDS => b.dropped = b.dropped.saturating_add(1),
+            Some(("Start Date", v)) => others.push(("Start date", month_year(v).into())),
             Some((k, v)) => others.push((k, Zeroizing::new(v.to_string()))),
             None => others.push(("", Zeroizing::new(line.to_string()))),
         }
