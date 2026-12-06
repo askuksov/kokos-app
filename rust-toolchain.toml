@@ -1,5 +1,5 @@
 # The toolchain every build uses, local and CI. Keep in step with
 # RUST_TOOLCHAIN in .github/workflows/release.yml.
 [toolchain]
-channel = "1.94.1"
+channel = "1.100.1"
 profile = "minimal"

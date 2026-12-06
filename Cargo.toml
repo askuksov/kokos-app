@@ -7,9 +7,9 @@ version = "0.2.0"
 edition = "2021"
 # Floor set by dependencies: candle-core 0.11.1 needs 1.94 on x86_64 (it calls
 # `__cpuid_count` without `unsafe`; the crate declares no rust-version), then
-# rusqlite 0.43 (1.89). Builds use the toolchain pinned in rust-toolchain.toml
-# (CI: release.yml); tauri-build 2.6.3 fails with Cargo 1.100, whose build
-# directory layout puts a directory where it expects a sidecar.
+# tauri 2.13 (1.92) and rusqlite 0.43 (1.89). Builds use the toolchain pinned
+# in rust-toolchain.toml (CI: release.yml). tauri-build 2.8 or later is needed
+# from Cargo 1.100 on: earlier releases trip over its build directory layout.
 rust-version = "1.94"
 # Application crates, never published to crates.io.
 publish = false

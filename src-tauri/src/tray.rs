@@ -351,8 +351,8 @@ fn sync_on_main(app: &AppHandle) {
         }
     };
     let built = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        .icon_as_template(cfg!(target_os = "macos"))
+        // Template image on macOS (the menu bar tints it); a plain icon elsewhere.
+        .icon_templated(icon)
         .tooltip("Kokos")
         .menu(&menu)
         // macOS: the menu-bar convention is a menu on any click.
