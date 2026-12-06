@@ -9,7 +9,9 @@
 use rusqlite::Connection;
 
 use crate::error::{Result, VaultError};
-use crate::item_import::{card_expiry, clean_uris, title_for, ImportItem, ItemBuilder, ManagerImportReport};
+use zeroize::Zeroizing;
+
+use crate::item_import::{card_expiry, clean_uris, title_for, ImportItem, ItemBuilder, ManagerImportReport, MAX_ITEM_FIELDS};
 
 /// Largest export accepted.
 pub const MAX_LASTPASS_EXPORT_SIZE: usize = 20 * 1024 * 1024;
@@ -139,7 +141,7 @@ fn card_fields(b: &mut ItemBuilder, body: &str) -> String {
     let mut code = "";
     let mut expiry = String::new();
     let mut brand = "";
-    let mut others: Vec<(&str, String)> = Vec::new();
+    let mut others: Vec<(&str, Zeroizing<String>)> = Vec::new();
     let mut notes = "";
     let mut rest = body.trim_start_matches(['\r', '\n']);
     while !rest.is_empty() {
@@ -156,11 +158,13 @@ fn card_fields(b: &mut ItemBuilder, body: &str) -> String {
             Some(("Security Code", v)) => code = v,
             Some(("Type", v)) => brand = v,
             Some(("Expiration Date", v)) => expiry = month_year(v),
-            Some(("Start Date", v)) => others.push(("Start date", month_year(v))),
+            Some(("Start Date", v)) => others.push(("Start date", month_year(v).into())),
             // LastPass's own UI language, not part of the card.
             Some(("Language", _)) => {}
-            Some((k, v)) => others.push((k, v.to_string())),
-            None => others.push(("", line.to_string())),
+            // An item keeps at most `MAX_ITEM_FIELDS`: the rest is only counted.
+            _ if others.len() >= MAX_ITEM_FIELDS => b.dropped = b.dropped.saturating_add(1),
+            Some((k, v)) => others.push((k, Zeroizing::new(v.to_string()))),
+            None => others.push(("", Zeroizing::new(line.to_string()))),
         }
         rest = tail;
     }
@@ -315,6 +319,16 @@ mod tests {
         assert_eq!(field(&conn, "Card", "Start date").1, "01/20");
         assert_eq!(field(&conn, "Card", "Issuer").1, "Example Bank");
         assert_eq!(field(&conn, "Card", "Field").1, "loose line");
+    }
+
+    #[test]
+    fn card_note_lines_over_the_field_limit_are_counted() {
+        let conn = db::create_fresh().unwrap();
+        let lines: String = (0..MAX_ITEM_FIELDS + 10).map(|i| format!("K{i}:v\n")).collect();
+        let note = format!("NoteType:Credit Card\nNumber:4111111111111111\n{lines}");
+        let rep = import(&conn, &csv(&format!("http://sn,,,,\"{note}\",Card,,0\n")), 1).unwrap();
+        assert_eq!(rep.entries, 1);
+        assert_eq!(rep.fields_dropped, 11, "200 fields kept: the number and 199 extra lines");
     }
 
     #[test]

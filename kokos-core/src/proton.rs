@@ -17,7 +17,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
 use crate::item_import::{
-    card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ImportItem, ItemBuilder, ManagerImportReport, MAX_ITEM_FIELDS,
+    card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ElementBudget, ImportItem, ItemBuilder, ManagerImportReport,
+    MAX_ITEM_FIELDS, MAX_PARSE_ELEMENTS,
     MAX_ITEM_URIS,
 };
 use crate::zip_read::{looks_like_zip, EntryRead, ZipReadError, ZipReader};
@@ -199,7 +200,8 @@ struct JsonVault {
 #[serde(rename_all = "camelCase")]
 struct JsonItem {
     #[serde(default)]
-    data: Option<JsonData>,
+    // Boxed so an empty element stays small; wipes itself when dropped.
+    data: Option<Box<JsonData>>,
     /// 1 live, 2 trashed.
     #[serde(default, deserialize_with = "lenient")]
     state: Option<String>,
@@ -221,7 +223,9 @@ struct JsonData {
     #[serde(default, rename = "type", deserialize_with = "lenient")]
     kind: Option<String>,
     #[serde(default)]
-    content: Option<Content>,
+    // Boxed so an empty element stays small; wipes itself when dropped.
+    #[zeroize(skip)]
+    content: Option<Box<Content>>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -251,7 +255,9 @@ struct ExtraField {
     #[serde(default, rename = "type", deserialize_with = "lenient")]
     kind: Option<String>,
     #[serde(default)]
-    data: Option<ExtraData>,
+    // Boxed so an empty element stays small; wipes itself when dropped.
+    #[zeroize(skip)]
+    data: Option<Box<ExtraData>>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -425,7 +431,12 @@ fn parse_json(text: &str, format: ProtonFormat, mut zip: Attachments<'_, '_>) ->
     if count.items > MAX_PROTON_ITEMS || count.vaults > MAX_PROTON_VAULTS {
         return Err(VaultError::ProtonTooManyItems);
     }
+    let budget = ElementBudget::start(MAX_PARSE_ELEMENTS);
     let export: JsonExport = serde_json::from_str(text).map_err(|_| VaultError::ProtonInvalid)?;
+    if budget.exhausted() {
+        return Err(VaultError::ProtonTooLarge);
+    }
+    drop(budget);
 
     let mut out = ProtonExport { format, items: Vec::new(), skipped_unsupported: 0, passkeys_not_imported: 0 };
     for vault in export.vaults.values() {
@@ -445,7 +456,7 @@ fn parse_json(text: &str, format: ProtonFormat, mut zip: Attachments<'_, '_>) ->
             let favorite = it.pinned.as_deref() == Some("true");
             let mut b = ItemBuilder::new();
             let extra = data.extra_fields.as_ref();
-            let content = data.content.as_ref();
+            let content = data.content.as_deref();
             if content.and_then(|c| c.passkeys.as_ref()).is_some_and(|p| !p.list.is_empty() || p.over > 0) {
                 out.passkeys_not_imported += 1;
             }
@@ -1072,6 +1083,15 @@ mod tests {
         let vaults: Vec<String> = (0..=MAX_PROTON_VAULTS).map(|i| format!(r#""v{i}": {{}}"#)).collect();
         let json = format!(r#"{{"vaults": {{{}}}}}"#, vaults.join(","));
         assert!(matches!(parse(json.as_bytes()), Err(VaultError::ProtonTooManyItems)));
+    }
+
+    #[test]
+    fn exports_that_store_too_many_elements_are_rejected() {
+        let fields = vec!["{}"; MAX_ITEM_FIELDS].join(",");
+        let item = format!(r#"{{"data": {{"type": "note", "extraFields": [{fields}]}}}}"#);
+        let count = MAX_PARSE_ELEMENTS / MAX_ITEM_FIELDS + 1;
+        let json = format!(r#"{{"vaults": {{"v": {{"items": [{}]}}}}}}"#, vec![item; count].join(","));
+        assert!(matches!(parse(json.as_bytes()), Err(VaultError::ProtonTooLarge)));
     }
 
     #[test]

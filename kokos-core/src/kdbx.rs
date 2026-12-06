@@ -73,10 +73,21 @@ impl std::fmt::Debug for KdbxField {
     }
 }
 
-#[derive(Debug)]
+/// An attached file. Its bytes may be secret (a key, a scan): wiped when
+/// dropped, never printed.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct KdbxBinary {
     pub filename: String,
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for KdbxBinary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KdbxBinary")
+            .field("filename", &self.filename)
+            .field("size", &self.data.len())
+            .finish()
+    }
 }
 
 pub fn open(bytes: &[u8], password: &str) -> Result<KdbxTree> {

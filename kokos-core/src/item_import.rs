@@ -296,8 +296,60 @@ pub(crate) fn folder_segments(path: &str, sep: char) -> Vec<String> {
 
 // ---- serde helpers for untrusted JSON ----
 
+/// Most array elements all `CappedVec`s of one parse may store together. The
+/// per-array caps alone allow far more: nested lists multiply, and an empty
+/// `{}` costs a few bytes of JSON but tens of bytes in memory. Real exports
+/// stay far below it.
+pub(crate) const MAX_PARSE_ELEMENTS: usize = 1_000_000;
+
+thread_local! {
+    /// Elements the running parse may still store; `None` outside one.
+    static ELEMENTS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether the running parse ran out of `ELEMENTS_LEFT`.
+    static ELEMENTS_EXHAUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts every `CappedVec` read on this thread under one shared element budget
+/// while it lives; `exhausted` says whether the parse needed more.
+pub(crate) struct ElementBudget(());
+
+impl ElementBudget {
+    pub(crate) fn start(elements: usize) -> Self {
+        ELEMENTS_LEFT.with(|c| c.set(Some(elements)));
+        ELEMENTS_EXHAUSTED.with(|c| c.set(false));
+        ElementBudget(())
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        ELEMENTS_EXHAUSTED.with(|c| c.get())
+    }
+}
+
+impl Drop for ElementBudget {
+    fn drop(&mut self) {
+        ELEMENTS_LEFT.with(|c| c.set(None));
+        ELEMENTS_EXHAUSTED.with(|c| c.set(false));
+    }
+}
+
+/// Takes one element from the running budget; `false` once it is spent.
+fn take_element() -> bool {
+    ELEMENTS_LEFT.with(|c| match c.get() {
+        None => true,
+        Some(0) => {
+            ELEMENTS_EXHAUSTED.with(|e| e.set(true));
+            false
+        }
+        Some(n) => {
+            c.set(Some(n - 1));
+            true
+        }
+    })
+}
+
 /// A JSON array read up to `N` elements; the rest is skipped without being
-/// stored and only counted in `over`.
+/// stored and only counted in `over`. Each stored element also comes out of
+/// the running `ElementBudget`, if any.
 pub(crate) struct CappedVec<T, const N: usize> {
     pub(crate) list: Vec<T>,
     pub(crate) over: u32,
@@ -334,7 +386,13 @@ impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for CappedVec<T,
                 let mut out = CappedVec::default();
                 while out.list.len() < N {
                     match seq.next_element()? {
-                        Some(v) => out.list.push(v),
+                        // Taken once the element exists, so the end of the
+                        // array costs nothing.
+                        Some(v) if take_element() => out.list.push(v),
+                        Some(_) => {
+                            out.over = out.over.saturating_add(1);
+                            break;
+                        }
                         None => return Ok(out),
                     }
                 }
@@ -666,6 +724,21 @@ fn insert_item(
 mod tests {
     use super::*;
     use crate::db;
+
+    #[test]
+    fn element_budget_is_shared_by_every_capped_list() {
+        let json = "[[1,2,3],[4,5,6]]";
+        let budget = ElementBudget::start(5);
+        let lists: CappedVec<CappedVec<u8, 10>, 10> = serde_json::from_str(json).unwrap();
+        assert!(budget.exhausted());
+        // The first list and its three numbers fit; the fourth number spends
+        // the rest, so the second list is counted, not kept.
+        assert_eq!((lists.list.len(), lists.over), (1, 1));
+        assert_eq!(lists.list[0].list.len(), 3);
+        drop(budget);
+        let free: CappedVec<CappedVec<u8, 10>, 10> = serde_json::from_str(json).unwrap();
+        assert_eq!(free.list[1].list.len(), 3, "no budget outside a parse");
+    }
 
     #[test]
     fn deep_folder_names_are_capped() {

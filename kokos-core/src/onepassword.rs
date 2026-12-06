@@ -15,8 +15,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
 use crate::item_import::{
-    card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ImportItem, ItemBuilder, ManagerImportReport,
-    MAX_ITEM_FIELDS, MAX_ITEM_TAGS, MAX_ITEM_URIS,
+    card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ElementBudget, ImportItem, ItemBuilder,
+    ManagerImportReport, MAX_ITEM_FIELDS, MAX_ITEM_TAGS, MAX_ITEM_URIS, MAX_PARSE_ELEMENTS,
 };
 use crate::zip_read::{looks_like_zip, EntryRead, ZipReadError, ZipReader};
 
@@ -98,31 +98,34 @@ fn parse_pux(bytes: &[u8]) -> Result<OnepasswordExport> {
     };
     let text = std::str::from_utf8(&data).map_err(|_| VaultError::OnepasswordInvalid)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let names = zip.file_names();
-    parse_json(text, OnepasswordFormat::Pux, Some(Files { zip: &mut zip, names }))
+    parse_json(text, OnepasswordFormat::Pux, Some(Files::new(&mut zip)))
 }
 
 /// The `.1pux` the attached files are read from.
 struct Files<'z, 'a> {
     zip: &'z mut ZipReader<'a>,
-    names: Vec<String>,
+    /// Entry name of each file under `files/<documentId>__<fileName>`, by
+    /// document id (the first one when an id repeats).
+    by_id: std::collections::HashMap<String, String>,
 }
 
-impl Files<'_, '_> {
-    /// The file stored as `files/<documentId>__<fileName>`; when the name was
-    /// stored otherwise, the one file under that document id.
-    fn read(&mut self, document_id: &str, file_name: &str) -> Result<Option<Vec<u8>>> {
-        let exact = format!("files/{document_id}__{file_name}");
-        let prefix = format!("files/{document_id}__");
-        let path = if self.names.contains(&exact) {
-            exact
-        } else {
-            match self.names.iter().find(|n| n.starts_with(&prefix)) {
-                Some(n) => n.clone(),
-                None => return Ok(None),
+impl<'z, 'a> Files<'z, 'a> {
+    fn new(zip: &'z mut ZipReader<'a>) -> Self {
+        let mut by_id = std::collections::HashMap::new();
+        for name in zip.file_names() {
+            if let Some((id, _)) = name.strip_prefix("files/").and_then(|rest| rest.split_once("__")) {
+                by_id.entry(id.to_string()).or_insert(name);
             }
-        };
-        self.zip.read_attachment(&path).map_err(zip_error)
+        }
+        Self { zip, by_id }
+    }
+
+    /// The file stored under `document_id`, whatever name it was stored with.
+    fn read(&mut self, document_id: &str) -> Result<Option<Vec<u8>>> {
+        match self.by_id.get(document_id) {
+            Some(path) => self.zip.read_attachment(path).map_err(zip_error),
+            None => Ok(None),
+        }
     }
 }
 
@@ -139,13 +142,43 @@ struct Probe {
 #[derive(Deserialize)]
 struct AccountProbe {
     #[serde(default)]
-    vaults: Option<Vec<VaultProbe>>,
+    vaults: Option<VaultsCount>,
 }
 
 #[derive(Deserialize)]
 struct VaultProbe {
     #[serde(default)]
     items: Option<Count>,
+}
+
+/// How many vaults an account has and how many items they hold together,
+/// one vault at a time.
+#[derive(Default)]
+struct VaultsCount {
+    vaults: usize,
+    items: usize,
+}
+
+impl<'de> Deserialize<'de> for VaultsCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = VaultsCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of vaults")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<VaultsCount, A::Error> {
+                let mut out = VaultsCount::default();
+                while let Some(vault) = seq.next_element::<VaultProbe>()? {
+                    out.vaults += 1;
+                    out.items = out.items.saturating_add(vault.items.map_or(0, |c| c.0));
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_seq(V)
+    }
 }
 
 #[derive(Deserialize)]
@@ -266,7 +299,9 @@ struct Field {
     #[serde(default, deserialize_with = "lenient")]
     id: Option<String>,
     #[serde(default)]
-    value: Option<Value>,
+    // Boxed so an empty element stays small; wipes itself when dropped.
+    #[zeroize(skip)]
+    value: Option<Box<Value>>,
 }
 
 /// A section field's value: an object whose one key names its kind.
@@ -389,12 +424,17 @@ fn parse_json(text: &str, format: OnepasswordFormat, mut files: Option<Files<'_,
     let Some(accounts) = probe.accounts else {
         return Err(VaultError::OnepasswordUnknownFormat);
     };
-    let vaults: Vec<&VaultProbe> = accounts.iter().flat_map(|a| a.vaults.iter().flatten()).collect();
-    let items: usize = vaults.iter().map(|v| v.items.as_ref().map_or(0, |c| c.0)).sum();
-    if items > MAX_ONEPASSWORD_ITEMS || vaults.len() > MAX_ONEPASSWORD_VAULTS {
+    let vaults: usize = accounts.iter().filter_map(|a| a.vaults.as_ref()).map(|v| v.vaults).sum();
+    let items: usize = accounts.iter().filter_map(|a| a.vaults.as_ref()).map(|v| v.items).sum();
+    if items > MAX_ONEPASSWORD_ITEMS || vaults > MAX_ONEPASSWORD_VAULTS {
         return Err(VaultError::OnepasswordTooManyItems);
     }
+    let budget = ElementBudget::start(MAX_PARSE_ELEMENTS);
     let export: ExportData = serde_json::from_str(text).map_err(|_| VaultError::OnepasswordInvalid)?;
+    if budget.exhausted() {
+        return Err(VaultError::OnepasswordTooLarge);
+    }
+    drop(budget);
 
     let mut out = OnepasswordExport { format, items: Vec::new(), histories_not_imported: 0 };
     for vault in export.accounts.iter().flat_map(|a| &a.vaults) {
@@ -467,7 +507,7 @@ fn json_item(it: &Item, folder: &str, files: &mut Option<Files<'_, '_>>) -> Resu
             fields.extend(&list.list);
         }
     }
-    let by_id = |id: &str| fields.iter().find(|f| f.id.as_deref() == Some(id)).and_then(|f| f.value.as_ref());
+    let by_id = |id: &str| fields.iter().find(|f| f.id.as_deref() == Some(id)).and_then(|f| f.value.as_deref());
     let category = s(&it.category_uuid);
     let (entry_type, title, notes, consumed): (&'static str, String, &str, &[&str]) = match category {
         // Login, Password
@@ -485,7 +525,7 @@ fn json_item(it: &Item, folder: &str, files: &mut Option<Files<'_, '_>>) -> Resu
             };
             let password = if category == "005" { details.map(|d| s(&d.password)).unwrap_or("") } else { designated("password") };
             // The login's own code is its first one-time code field.
-            let totp = fields.iter().find_map(|f| f.value.as_ref().and_then(|v| v.totp.as_deref())).unwrap_or("");
+            let totp = fields.iter().find_map(|f| f.value.as_deref().and_then(|v| v.totp.as_deref())).unwrap_or("");
             b.login(&title, designated("username"), password, &uris, totp);
             // Other filled-in form fields; checkboxes and buttons say nothing.
             for f in login_fields.iter().filter(|f| f.designation.is_none()) {
@@ -536,7 +576,7 @@ fn json_item(it: &Item, folder: &str, files: &mut Option<Files<'_, '_>>) -> Resu
         if f.id.as_deref().is_some_and(|id| consumed.contains(&id)) {
             continue;
         }
-        let Some(v) = f.value.as_ref() else { continue };
+        let Some(v) = f.value.as_deref() else { continue };
         let label = if s(&f.title).trim().is_empty() { s(&f.id) } else { s(&f.title) };
         if v.totp.is_some() && skip_first_totp {
             skip_first_totp = false;
@@ -613,7 +653,7 @@ fn attach(b: &mut ItemBuilder, f: &FileRef, files: &mut Option<Files<'_, '_>>) -
     let name = s(&f.file_name);
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let data = match (files, s(&f.document_id)) {
-        (Some(files), id) if !id.is_empty() => files.read(id, name)?,
+        (Some(files), id) if !id.is_empty() => files.read(id)?,
         _ => None,
     };
     b.attachment(name, data);
@@ -948,6 +988,15 @@ mod tests {
         let vaults = vec!["{}"; MAX_ONEPASSWORD_VAULTS + 1].join(",");
         let json = format!(r#"{{"accounts": [{{"vaults": [{vaults}]}}]}}"#);
         assert!(matches!(parse(json.as_bytes()), Err(VaultError::OnepasswordTooManyItems)));
+    }
+
+    #[test]
+    fn exports_that_store_too_many_elements_are_rejected() {
+        let fields = vec!["{}"; MAX_ITEM_FIELDS].join(",");
+        let item = format!(r#"{{"details": {{"sections": [{{"fields": [{fields}]}}]}}}}"#);
+        let count = MAX_PARSE_ELEMENTS / MAX_ITEM_FIELDS + 1;
+        let json = format!(r#"{{"accounts": [{{"vaults": [{{"items": [{}]}}]}}]}}"#, vec![item; count].join(","));
+        assert!(matches!(parse(json.as_bytes()), Err(VaultError::OnepasswordTooLarge)));
     }
 
     #[test]
