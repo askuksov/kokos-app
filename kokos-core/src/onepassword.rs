@@ -28,6 +28,8 @@ const MAX_EXPORT_DATA_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_ONEPASSWORD_ITEMS: usize = 50_000;
 /// Most vaults accepted, all accounts together.
 const MAX_ONEPASSWORD_VAULTS: usize = 10_000;
+/// Most accounts accepted.
+const MAX_ONEPASSWORD_ACCOUNTS: usize = 1_000;
 /// Most sections one item keeps; their fields count against `MAX_ITEM_FIELDS`.
 const MAX_SECTIONS: usize = 50;
 
@@ -136,7 +138,40 @@ impl<'z, 'a> Files<'z, 'a> {
 #[derive(Deserialize)]
 struct Probe {
     #[serde(default)]
-    accounts: Option<Vec<AccountProbe>>,
+    accounts: Option<AccountsCount>,
+}
+
+/// How many accounts, vaults and items the export has, one account at a time.
+#[derive(Default)]
+struct AccountsCount {
+    accounts: usize,
+    vaults: usize,
+    items: usize,
+}
+
+impl<'de> Deserialize<'de> for AccountsCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AccountsCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of accounts")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<AccountsCount, A::Error> {
+                let mut out = AccountsCount::default();
+                while let Some(account) = seq.next_element::<AccountProbe>()? {
+                    out.accounts += 1;
+                    if let Some(v) = account.vaults {
+                        out.vaults = out.vaults.saturating_add(v.vaults);
+                        out.items = out.items.saturating_add(v.items);
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_seq(V)
+    }
 }
 
 #[derive(Deserialize)]
@@ -421,12 +456,10 @@ struct SshKeyMetadata {
 
 fn parse_json(text: &str, format: OnepasswordFormat, mut files: Option<Files<'_, '_>>) -> Result<OnepasswordExport> {
     let probe: Probe = serde_json::from_str(text).map_err(|_| VaultError::OnepasswordInvalid)?;
-    let Some(accounts) = probe.accounts else {
+    let Some(count) = probe.accounts else {
         return Err(VaultError::OnepasswordUnknownFormat);
     };
-    let vaults: usize = accounts.iter().filter_map(|a| a.vaults.as_ref()).map(|v| v.vaults).sum();
-    let items: usize = accounts.iter().filter_map(|a| a.vaults.as_ref()).map(|v| v.items).sum();
-    if items > MAX_ONEPASSWORD_ITEMS || vaults > MAX_ONEPASSWORD_VAULTS {
+    if count.items > MAX_ONEPASSWORD_ITEMS || count.vaults > MAX_ONEPASSWORD_VAULTS || count.accounts > MAX_ONEPASSWORD_ACCOUNTS {
         return Err(VaultError::OnepasswordTooManyItems);
     }
     let budget = ElementBudget::start(MAX_PARSE_ELEMENTS);
@@ -587,14 +620,15 @@ fn json_item(it: &Item, folder: &str, files: &mut Option<Files<'_, '_>>) -> Resu
     if let Some(doc) = details.and_then(|d| d.document_attributes.as_ref()) {
         attach(&mut b, doc, files)?;
     }
+    // First, so a full set of the item's own tags cannot crowd it out.
+    if it.state.as_deref() == Some("archived") {
+        b.tag(ARCHIVED_TAG);
+    }
     if let Some(tags) = ov.and_then(|o| o.tags.as_ref()) {
         for t in &tags.list {
             b.tag(s(&t.0));
         }
         b.dropped = b.dropped.saturating_add(tags.over);
-    }
-    if it.state.as_deref() == Some("archived") {
-        b.tag(ARCHIVED_TAG);
     }
     Ok(b.finish(entry_type, title, notes, favorite, folder, '\0'))
 }
@@ -728,11 +762,12 @@ fn parse_csv(text: &str) -> Result<OnepasswordExport> {
         let uris = clean_uris(std::iter::once(get(cols.url)));
         let title = title_for(get(cols.title), uris.first().copied());
         b.login(&title, get(cols.username), get(cols.password), &uris, get(cols.otpauth));
-        for tag in get(cols.tags).split(',') {
-            b.tag(tag);
-        }
+        // First, so a full set of the item's own tags cannot crowd it out.
         if is_true(cols.archived) {
             b.tag(ARCHIVED_TAG);
+        }
+        for tag in get(cols.tags).split(',') {
+            b.tag(tag);
         }
         items.push(b.finish("login", title, get(cols.notes), is_true(cols.favorite), "", '\0'));
     }
@@ -997,6 +1032,23 @@ mod tests {
         let count = MAX_PARSE_ELEMENTS / MAX_ITEM_FIELDS + 1;
         let json = format!(r#"{{"accounts": [{{"vaults": [{{"items": [{}]}}]}}]}}"#, vec![item; count].join(","));
         assert!(matches!(parse(json.as_bytes()), Err(VaultError::OnepasswordTooLarge)));
+    }
+
+    #[test]
+    fn too_many_accounts_are_rejected() {
+        let accounts = vec!["{}"; MAX_ONEPASSWORD_ACCOUNTS + 1].join(",");
+        let json = format!(r#"{{"accounts": [{accounts}]}}"#);
+        assert!(matches!(parse(json.as_bytes()), Err(VaultError::OnepasswordTooManyItems)));
+    }
+
+    #[test]
+    fn archived_tag_is_kept_when_the_item_has_a_full_set_of_tags() {
+        let tags: Vec<String> = (0..MAX_ITEM_TAGS).map(|i| format!("t{i}")).collect();
+        let csv = format!("{CSV_HEADER}\nA,https://a.example.com,u,p,,false,true,\"{}\",\n", tags.join(","));
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &parse(csv.as_bytes()).unwrap(), 1).unwrap();
+        assert!(tags_of(&conn, "A").contains(&ARCHIVED_TAG.to_string()));
+        assert_eq!(rep.fields_dropped, 1);
     }
 
     #[test]

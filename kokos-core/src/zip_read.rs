@@ -150,6 +150,11 @@ impl<'a> ZipReader<'a> {
         let mut buf = Zeroizing::new(Vec::new());
         let read = (&mut file).take(limit.saturating_add(1)).read_to_end(&mut buf);
         let len = buf.len() as u64;
+        // The archive as a whole is over budget, not just this entry: that
+        // ends the import whatever the entry itself turns out to be.
+        if len > limit && limit < cap {
+            return Err(ZipReadError::TooLarge);
+        }
         // Inflating costs the same whether the entry then turns out good or
         // bad: every byte counts against the archive's budget.
         if read.is_err() || (len > RATIO_FLOOR && len / compressed.max(1) > MAX_RATIO) {
@@ -157,10 +162,6 @@ impl<'a> ZipReader<'a> {
             return Err(ZipReadError::Invalid);
         }
         if len > limit {
-            if limit < cap {
-                // The archive as a whole is over budget, not just this entry.
-                return Err(ZipReadError::TooLarge);
-            }
             self.read_total = self.read_total.saturating_add(limit);
             return Ok(Some(EntryRead::OverCap));
         }
@@ -245,6 +246,15 @@ pub(crate) mod tests {
         r.read_total = MAX_ZIP_TOTAL - 15;
         assert_eq!(data(r.read("a", 100).unwrap()).len(), 10);
         assert_eq!(r.read("b", 100).err(), Some(ZipReadError::TooLarge));
+    }
+
+    #[test]
+    fn an_over_budget_bad_entry_ends_the_import() {
+        let zeros = vec![0u8; (RATIO_FLOOR as usize) * 4];
+        let z = zip_of(&[("bomb", &zeros)]);
+        let mut r = ZipReader::new(&z).unwrap();
+        r.read_total = MAX_ZIP_TOTAL - 10;
+        assert_eq!(r.read_attachment("bomb").err(), Some(ZipReadError::TooLarge));
     }
 
     #[test]
