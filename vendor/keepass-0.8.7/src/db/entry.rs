@@ -37,10 +37,21 @@ pub struct Entry {
 
     pub history: Option<History>,
 
-    /// Kokos patch: how many `<Binary>` attachment references the XML had for
-    /// this entry (its history entries carry their own). The references
-    /// themselves are still dropped, and `save` writes none.
-    pub binary_count: usize,
+    /// Kokos patch: the entry's `<Binary>` attachment references, which
+    /// upstream drops while parsing (its history entries carry their own).
+    /// `save` writes them back.
+    pub binaries: Vec<BinaryRef>,
+}
+
+/// Kokos patch: an entry's reference to a file in the database's attachment
+/// pool: the inner header attachments (KDBX4, by position) or `Meta/Binaries`
+/// (KDBX3, by `ID`). The entry stores the file name, the pool the bytes.
+#[derive(Debug, Default, Eq, PartialEq, Clone)]
+#[cfg_attr(feature = "serialization", derive(serde::Serialize))]
+pub struct BinaryRef {
+    pub filename: String,
+    /// The `Ref` attribute: a position or an `ID`, as text.
+    pub identifier: String,
 }
 impl Entry {
     pub fn new() -> Entry {

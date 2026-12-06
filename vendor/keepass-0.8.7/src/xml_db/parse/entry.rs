@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     crypt::ciphers::Cipher,
-    db::{AutoType, AutoTypeAssociation, Color, Entry, History, Times, Value},
+    db::{AutoType, AutoTypeAssociation, BinaryRef, Color, Entry, History, Times, Value},
     xml_db::parse::{bad_event, CustomData, FromXml, IgnoreSubfield, SimpleTag, SimpleXmlEvent, XmlParseError},
 };
 
@@ -51,11 +51,14 @@ impl FromXml for Entry {
                         out.custom_data = CustomData::from_xml(iterator, inner_cipher)?;
                     }
                     "Binary" => {
-                        let _field = BinaryField::from_xml(iterator, inner_cipher)?;
-                        // TODO reference into a binary field from the Meta. Might only appear in
-                        // kdbx3
-                        // Kokos patch: count the dropped reference so the caller can report it.
-                        out.binary_count += 1;
+                        let field = BinaryField::from_xml(iterator, inner_cipher)?;
+                        // Kokos patch: keep the reference (upstream drops it with a TODO); the
+                        // caller resolves it against the inner header attachments (KDBX4) or
+                        // `Meta/Binaries` (KDBX3).
+                        out.binaries.push(BinaryRef {
+                            filename: field.key,
+                            identifier: field.identifier,
+                        });
                     }
                     "AutoType" => {
                         out.autotype = Some(AutoType::from_xml(iterator, inner_cipher)?);
