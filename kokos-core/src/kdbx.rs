@@ -90,14 +90,22 @@ impl std::fmt::Debug for KdbxBinary {
     }
 }
 
+/// Most bytes one open may decompress: the payload and every gzip-compressed
+/// KDBX3 attachment together. Each of them alone stays under it too.
+const MAX_KDBX_INFLATE: u64 = 1024 * 1024 * 1024;
+
 pub fn open(bytes: &[u8], password: &str) -> Result<KdbxTree> {
+    open_with_inflate_limit(bytes, password, MAX_KDBX_INFLATE)
+}
+
+fn open_with_inflate_limit(bytes: &[u8], password: &str, inflate_limit: u64) -> Result<KdbxTree> {
     if bytes.len() > MAX_KDBX_SIZE {
         return Err(VaultError::KdbxTooLarge);
     }
     use keepass::{Database, DatabaseKey};
     let key = DatabaseKey::new().with_password(password);
     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Database::open(&mut &bytes[..], key)
+        Database::parse_with_inflate_limit(bytes, key, inflate_limit)
     }));
     let db = match opened {
         Ok(Ok(db)) => db,
@@ -779,6 +787,37 @@ mod tests {
         assert!(pool.copy("0").is_some());
         assert!(pool.copy("0").is_none(), "a second copy would pass the budget");
         assert!(pool.copy("x").is_none());
+    }
+
+    #[test]
+    fn compressed_kdbx3_attachments_share_one_inflate_budget() {
+        use keepass::db::{BinaryAttachment, Entry, Node, Value};
+        use keepass::{Database, DatabaseKey};
+        const MIB: usize = 1024 * 1024;
+        let mut db = Database::new(Default::default());
+        // Each one inflates to 1 MiB from about a kilobyte of gzip.
+        db.meta.binaries.binaries = (0..4)
+            .map(|i| BinaryAttachment {
+                identifier: Some(i.to_string()),
+                compressed: true,
+                content: vec![0u8; MIB],
+            })
+            .collect();
+        let mut e = Entry::new();
+        e.fields.insert("Title".into(), Value::Unprotected("Bombs".into()));
+        db.root.children.push(Node::Entry(e));
+        let mut out = Vec::new();
+        db.save(&mut out, DatabaseKey::new().with_password("pw")).unwrap();
+        assert!(out.len() < MIB, "the file itself stays small");
+
+        // Each attachment fits under the limit alone, and so would two; all
+        // four together do not.
+        assert!(matches!(
+            open_with_inflate_limit(&out, "pw", (2 * MIB + MIB / 2) as u64),
+            Err(VaultError::KdbxCorrupt)
+        ));
+        let tree = open_with_inflate_limit(&out, "pw", 8 * MIB as u64).unwrap();
+        assert_eq!(tree.root.entries.len(), 1);
     }
 
     #[test]

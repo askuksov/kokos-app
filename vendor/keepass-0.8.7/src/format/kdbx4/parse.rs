@@ -106,7 +106,7 @@ pub(crate) fn decrypt_kdbx4(
         .get_cipher(&master_key, &outer_header.outer_iv)?
         .decrypt(&payload_encrypted)?;
 
-    let payload = outer_header
+    let mut payload = outer_header
         .compression_config
         .get_compression()
         .decompress(&payload_compressed)?;
@@ -115,7 +115,10 @@ pub(crate) fn decrypt_kdbx4(
     let (header_attachments, inner_header, body_start) = parse_inner_header(&payload)?;
 
     // after inner header is one XML document
-    let xml = &payload[body_start..];
+    // Kokos patch: drop the inner header in place instead of copying the XML
+    // out (`xml.to_vec()`), so the payload is not held twice while parsing.
+    payload.drain(..body_start);
+    let xml = payload;
 
     // initialize the inner decryptor
     let inner_decryptor = inner_header
@@ -131,7 +134,7 @@ pub(crate) fn decrypt_kdbx4(
         public_custom_data: outer_header.public_custom_data,
     };
 
-    Ok((config, header_attachments, inner_decryptor, xml.to_vec()))
+    Ok((config, header_attachments, inner_decryptor, xml))
 }
 
 fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), DatabaseOpenError> {
