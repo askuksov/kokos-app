@@ -32,7 +32,11 @@ opt-level = 3
 #   overflowing the stack;
 # - KDF cost bounds (Argon2 memory/iterations/lanes, AES rounds) checked at
 #   header parse, before any key transform (src/config.rs, src/format/);
-# - 1 GiB cap on decompressed payload (src/compression.rs);
+# - 1 GiB cap on decompressed data, shared by the payload and every
+#   gzip-compressed Meta/Binaries entry of one parse; callers may set a lower
+#   one with Database::parse_with_inflate_limit (src/compression.rs,
+#   src/db/mod.rs); the KDBX4 payload is not copied to get its XML
+#   (src/format/kdbx4/parse.rs);
 # - db::History.entries widened to pub for the depth-guard regression test;
 # - db::Entry.binaries (db::BinaryRef): the entry's attachment references,
 #   which upstream drops while parsing, are kept and written back on save

@@ -76,6 +76,18 @@ impl Database {
     }
 
     pub fn parse(data: &[u8], key: DatabaseKey) -> Result<Database, DatabaseOpenError> {
+        Database::parse_with_inflate_limit(data, key, crate::compression::MAX_DECOMPRESSED_SIZE)
+    }
+
+    /// Kokos patch: `parse`, with `inflate_limit` bytes as the most the whole
+    /// parse may decompress: the payload and every compressed `Meta/Binaries`
+    /// entry together. Past it the parse fails instead of allocating more.
+    pub fn parse_with_inflate_limit(
+        data: &[u8],
+        key: DatabaseKey,
+        inflate_limit: u64,
+    ) -> Result<Database, DatabaseOpenError> {
+        let _budget = crate::compression::InflateBudget::start(inflate_limit);
         let database_version = DatabaseVersion::parse(data)?;
 
         match database_version {
