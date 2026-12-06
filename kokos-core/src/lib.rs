@@ -25,6 +25,7 @@ mod login_match;
 pub mod logins;
 pub mod mcp_view;
 pub mod nmh_grants;
+pub mod onepassword;
 pub mod relations;
 pub mod search;
 pub mod session;

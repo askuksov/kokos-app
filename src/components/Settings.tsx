@@ -38,6 +38,8 @@ import {
   importLastpass,
   pickProtonExport,
   importProton,
+  pickOnepasswordExport,
+  importOnepassword,
   syncStatus,
   syncSetFolder,
   syncDisable,
@@ -943,6 +945,7 @@ export function Settings() {
     browser_csv_bitwarden: "settings.browserCsvErrBitwarden",
     browser_csv_lastpass: "settings.browserCsvErrLastpass",
     browser_csv_proton: "settings.browserCsvErrProton",
+    browser_csv_onepassword: "settings.browserCsvErrOnepassword",
     vault_too_large: "errors.vaultTooLarge",
   };
   const [browserCsvBusy, setBrowserCsvBusy] = useState(false);
@@ -1018,6 +1021,17 @@ export function Settings() {
         proton_too_many_items: "settings.importErrTooManyItems",
       },
       label: "Proton Pass",
+    },
+    onepassword: {
+      pick: pickOnepasswordExport,
+      run: importOnepassword,
+      errors: {
+        onepassword_unknown_format: "settings.onepasswordErrUnknown",
+        onepassword_invalid: "settings.onepasswordErrInvalid",
+        onepassword_too_large: "settings.managerImportErrTooLarge",
+        onepassword_too_many_items: "settings.importErrTooManyItems",
+      },
+      label: "1Password",
     },
   } satisfies Record<string, ManagerImport>;
   type ManagerName = keyof typeof MANAGER_IMPORTS;
@@ -2779,6 +2793,21 @@ export function Settings() {
               onClick={() => void doImportManager("proton")}
             >
               {t("settings.importProtonBtn")}
+            </button>
+          </div>
+
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.importOnepasswordLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.importOnepasswordHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="kv-btn is-ghost"
+              disabled={managerBusy !== null}
+              onClick={() => void doImportManager("onepassword")}
+            >
+              {t("settings.importOnepasswordBtn")}
             </button>
           </div>
 

@@ -3972,6 +3972,13 @@ pub async fn pick_proton_export(state: State<'_, AppState>) -> CmdResult<Option<
     pick_export_file(&state, "Proton Pass export", &["zip", "json", "csv", "pgp"]).await
 }
 
+/// Picker for a 1Password export (`.1pux`, `.csv`, or the `export.data` taken
+/// out of a `.1pux`), allowlisting the chosen path like `pick_browser_csv`.
+#[tauri::command]
+pub async fn pick_onepassword_export(state: State<'_, AppState>) -> CmdResult<Option<String>> {
+    pick_export_file(&state, "1Password export", &["1pux", "csv", "data"]).await
+}
+
 /// File picker limited to `extensions`; allowlists the chosen path.
 async fn pick_export_file(state: &State<'_, AppState>, filter: &str, extensions: &[&str]) -> CmdResult<Option<String>> {
     let handle = rfd::AsyncFileDialog::new().add_filter(filter, extensions).pick_file().await;
@@ -4366,6 +4373,30 @@ pub async fn import_proton(
         "proton",
         |bytes: &[u8]| proton::parse(bytes),
         |conn: &rusqlite::Connection, parsed: &proton::ProtonExport, now: i64| proton::import(conn, parsed, now),
+    )
+    .await
+}
+
+/// 1Password export (`.1pux`, its `export.data`, or CSV) one-time import,
+/// like `import_bitwarden`. Errors are typed `onepassword_*` tokens.
+#[tauri::command]
+pub async fn import_onepassword(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    path: String,
+) -> CmdResult<kokos_core::item_import::ManagerImportReport> {
+    use kokos_core::onepassword;
+    import_manager_export(
+        &app,
+        &state,
+        vault_id,
+        &path,
+        onepassword::MAX_ONEPASSWORD_EXPORT_SIZE,
+        VaultError::OnepasswordTooLarge,
+        "onepassword",
+        |bytes: &[u8]| onepassword::parse(bytes),
+        |conn: &rusqlite::Connection, parsed: &onepassword::OnepasswordExport, now: i64| onepassword::import(conn, parsed, now),
     )
     .await
 }
