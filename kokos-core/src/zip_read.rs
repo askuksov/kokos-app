@@ -106,6 +106,18 @@ impl<'a> ZipReader<'a> {
         self.read_total = self.read_total.saturating_add(len);
         Ok(Some(EntryRead::Data(buf)))
     }
+
+    /// Reads a file to attach, up to `attachments::MAX_ATTACHMENT_SIZE`.
+    /// `Ok(None)` when it cannot be attached: too large, missing, or
+    /// unreadable (encrypted, another compression, a suspicious ratio). Only
+    /// an archive past its overall budget is an error.
+    pub(crate) fn read_attachment(&mut self, name: &str) -> Result<Option<Vec<u8>>, ZipReadError> {
+        match self.read(name, crate::attachments::MAX_ATTACHMENT_SIZE as u64) {
+            Ok(Some(EntryRead::Data(mut d))) => Ok(Some(std::mem::take(&mut *d))),
+            Ok(Some(EntryRead::OverCap) | None) | Err(ZipReadError::Invalid) => Ok(None),
+            Err(e @ ZipReadError::TooLarge) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -169,6 +169,9 @@ pub enum VaultError {
     /// A Proton Pass CSV handed to the browser import.
     #[error("browser_csv_proton")]
     BrowserCsvProton,
+    /// A 1Password CSV handed to the browser import.
+    #[error("browser_csv_onepassword")]
+    BrowserCsvOnepassword,
 
     #[error("bitwarden_unknown_format")]
     BitwardenUnknownFormat,
@@ -202,6 +205,15 @@ pub enum VaultError {
     ProtonTooManyItems,
     #[error("proton_invalid")]
     ProtonInvalid,
+
+    #[error("onepassword_unknown_format")]
+    OnepasswordUnknownFormat,
+    #[error("onepassword_too_large")]
+    OnepasswordTooLarge,
+    #[error("onepassword_too_many_items")]
+    OnepasswordTooManyItems,
+    #[error("onepassword_invalid")]
+    OnepasswordInvalid,
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;
