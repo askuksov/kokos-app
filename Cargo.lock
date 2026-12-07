@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "kokos"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "kokos-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "candle-core",
  "candle-transformers",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "kokos-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base32",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "kokos-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "kokos-nmh",
  "rand 0.8.7",
@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "kokos-nmh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
