@@ -69,6 +69,7 @@ type DetailIcon =
   | "user"
   | "card"
   | "wifi"
+  | "key"
   | "copyTo";
 
 const ICON_PATHS: Record<DetailIcon, React.ReactNode> = {
@@ -146,6 +147,7 @@ const ICON_PATHS: Record<DetailIcon, React.ReactNode> = {
   ),
   card: <path d="M3.5 6.5h17a1 1 0 011 1v9a1 1 0 01-1 1h-17a1 1 0 01-1-1v-9a1 1 0 011-1z M2.5 10.5h19" />,
   wifi: <path d="M4.5 12.5a10.5 10.5 0 0115 0 M7.8 15.6a6 6 0 018.4 0 M12 19.2v.01" />,
+  key: <path d="M14.5 3.5a6 6 0 00-5.6 8.2L3.5 17.1v3.4h3.4v-2.2h2.2v-2.2h2.2l1.2-1.2a6 6 0 102-11.4z M16.2 7.8v.01" />,
   copyTo: (
     <g>
       <rect x="4" y="8" width="12" height="12" rx="2" />

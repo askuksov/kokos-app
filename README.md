@@ -22,11 +22,11 @@ interface. It runs on macOS, Linux and Windows.
 - **One encrypted file per vault.** Optional key file as a second secret. No
   password recovery: the master password never leaves the device.
 - **Several vaults at once,** each in its own tab, locked independently.
-- **Entry types.** Login, card, secure note and Wi-Fi, with custom fields, field
+- **Entry types.** Login, card, secure note, Wi-Fi and SSH key, with custom fields, field
   templates, attachments, edit history and live TOTP codes.
 - **Search and command palette.** Instant full-text search, favourites, regex
   search, and ⌘K for every action.
-- **Password generator** and **password health**: weak and reused passwords are
+- **Password and passphrase generator** and **password health**: weak and reused passwords are
   found locally.
 - **Breach check (opt-in)** against Have I Been Pwned with k-anonymity: only the
   first five characters of a SHA-1 hash are sent.

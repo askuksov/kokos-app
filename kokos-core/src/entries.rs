@@ -86,10 +86,10 @@ pub struct NewEntry {
     pub fields: Vec<NewField>,
 }
 
-/// The four first-class entry types (a fixed enum). The DB
+/// The five first-class entry types (a fixed enum). The DB
 /// enforces this exact set via the CHECK on entries.entry_type; this const is
 /// the app-side mirror used for seeding + validation.
-pub const ENTRY_TYPES: [&str; 4] = ["login", "card", "secure_note", "wifi"];
+pub const ENTRY_TYPES: [&str; 5] = ["login", "card", "secure_note", "wifi", "ssh_key"];
 
 pub fn is_valid_entry_type(t: &str) -> bool {
     ENTRY_TYPES.contains(&t)
@@ -97,6 +97,16 @@ pub fn is_valid_entry_type(t: &str) -> bool {
 
 /// Name of the card number field in the card template and in imports.
 pub const CARD_NUMBER: &str = "Card number";
+
+/// Field names of the SSH key template, shared with the importers. The
+/// private key is protected *text*, not a `secret`: it is no password, so
+/// the strength meter, health scan and breach check leave it alone.
+pub const SSH_PRIVATE_KEY: &str = "Private key";
+pub const SSH_PUBLIC_KEY: &str = "Public key";
+pub const SSH_FINGERPRINT: &str = "Fingerprint";
+pub const SSH_PASSPHRASE: &str = "Passphrase";
+pub const SSH_HOST: &str = "Host";
+pub const SSH_COMMENT: &str = "Comment";
 
 /// Metadata key set once `protect_card_numbers` has run on a vault.
 const CARD_NUMBERS_PROTECTED_KEY: &str = "card_numbers_protected";
@@ -142,8 +152,9 @@ pub fn protect_card_numbers(conn: &Connection) -> Result<()> {
 /// wifi's SSID/Security are ad-hoc (template_id None). Wi-Fi's Password
 /// reuses `tpl_password` (GUI fix: it IS a password, so it
 /// keeps the frontend's password-role generator-dice gate, consistent with
-/// login's Password). Wi-Fi's "Security" defaults to "WPA2". An unknown
-/// type seeds nothing — the DB CHECK is the real gate.
+/// login's Password). Wi-Fi's "Security" defaults to "WPA2". An SSH key's
+/// fields are all ad-hoc; see `SSH_PRIVATE_KEY`. An unknown type seeds
+/// nothing — the DB CHECK is the real gate.
 pub fn default_fields(entry_type: &str) -> Vec<NewField> {
     let f = |template_id: Option<&str>, name: &str, value: Option<&str>, is_protected: bool, field_type: &str| NewField {
         template_id: template_id.map(str::to_string),
@@ -169,6 +180,14 @@ pub fn default_fields(entry_type: &str) -> Vec<NewField> {
             f(None, "Network name (SSID)", None, false, "text"),
             f(Some("tpl_password"), "Password", None, true, "secret"),
             f(None, "Security", Some("WPA2"), false, "text"),
+        ],
+        "ssh_key" => vec![
+            f(None, SSH_PRIVATE_KEY, None, true, "text"),
+            f(None, SSH_PUBLIC_KEY, None, false, "text"),
+            f(None, SSH_FINGERPRINT, None, false, "text"),
+            f(None, SSH_PASSPHRASE, None, true, "secret"),
+            f(None, SSH_HOST, None, false, "text"),
+            f(None, SSH_COMMENT, None, false, "text"),
         ],
         _ => vec![],
     }
@@ -1668,6 +1687,10 @@ mod tests {
         assert_eq!(names("card"), vec!["Cardholder name", "Card number", "Expiry (MM/YY)", "Security code (CVV)"]);
         assert_eq!(names("secure_note"), vec!["Note"]);
         assert_eq!(names("wifi"), vec!["Network name (SSID)", "Password", "Security"]);
+        assert_eq!(
+            names("ssh_key"),
+            vec!["Private key", "Public key", "Fingerprint", "Passphrase", "Host", "Comment"]
+        );
 
         let card = default_fields("card");
         let cvv = card.iter().find(|f| f.name == "Security code (CVV)").unwrap();
@@ -1688,6 +1711,17 @@ mod tests {
             "Wi-Fi Password is a password-role field: keeps the frontend generator dice"
         );
 
+        let ssh = default_fields("ssh_key");
+        let private = ssh.iter().find(|f| f.name == SSH_PRIVATE_KEY).unwrap();
+        assert!(private.is_protected && private.field_type == "text", "a private key is protected text");
+        assert!(
+            !crate::health::is_password_field("ssh_key", &private.field_type, private.template_id.as_deref()),
+            "a private key is no password"
+        );
+        let passphrase = ssh.iter().find(|f| f.name == SSH_PASSPHRASE).unwrap();
+        assert!(passphrase.is_protected && passphrase.field_type == "secret");
+        assert!(ssh.iter().all(|f| f.template_id.is_none()));
+
         let note = default_fields("secure_note");
         let body = &note[0];
         assert_eq!(body.field_type, "text");
@@ -1701,7 +1735,8 @@ mod tests {
         assert!(default_fields("nope").is_empty());
         assert!(is_valid_entry_type("card"));
         assert!(!is_valid_entry_type("nope"));
-        assert_eq!(ENTRY_TYPES.len(), 4);
+        assert_eq!(ENTRY_TYPES.len(), 5);
+        assert!(is_valid_entry_type("ssh_key"));
     }
 
     /// `password_field_id` on the summary must mirror `pick_secret_field`'s

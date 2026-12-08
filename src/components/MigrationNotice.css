@@ -1,0 +1,7 @@
+.kv-migration-path {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+  user-select: all;
+}

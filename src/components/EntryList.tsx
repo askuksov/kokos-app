@@ -19,7 +19,7 @@ import { IconSvg } from "./IconSvg";
 import { Monogram } from "./Monogram";
 import "./EntryList.css";
 
-type ListIcon = "star" | "shield" | "clip" | "plus" | "card" | "note" | "wifi" | "user" | "lock" | "check";
+type ListIcon = "star" | "shield" | "clip" | "plus" | "card" | "note" | "wifi" | "key" | "user" | "lock" | "check";
 
 const ICON_PATHS: Record<ListIcon, string> = {
   star: "M12 3.5l2.6 5.3 5.9.9-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9L12 3.5z",
@@ -29,6 +29,7 @@ const ICON_PATHS: Record<ListIcon, string> = {
   card: "M3.5 6.5h17a1 1 0 011 1v9a1 1 0 01-1 1h-17a1 1 0 01-1-1v-9a1 1 0 011-1z M2.5 10.5h19",
   note: "M13.5 3.5H7a2 2 0 00-2 2v13a2 2 0 002 2h10a2 2 0 002-2V9l-5.5-5.5z M13.5 3.5V9h5.5 M8.5 13h7 M8.5 16.5h7",
   wifi: "M4.5 12.5a10.5 10.5 0 0115 0 M7.8 15.6a6 6 0 018.4 0 M12 19.2v.01",
+  key: "M14.5 3.5a6 6 0 00-5.6 8.2L3.5 17.1v3.4h3.4v-2.2h2.2v-2.2h2.2l1.2-1.2a6 6 0 102-11.4z M16.2 7.8v.01",
   user: "M12 12.4a3.7 3.7 0 100-7.4 3.7 3.7 0 000 7.4z M5.2 19.5a6.8 6.8 0 0113.6 0",
   lock: "M7 10V7.5a5 5 0 0110 0V10 M5.75 10h12.5a.75.75 0 01.75.75v7.5a.75.75 0 01-.75.75H5.75a.75.75 0 01-.75-.75v-7.5A.75.75 0 015.75 10z",
   check: "M5 12.5l4.5 4.5L19 7",

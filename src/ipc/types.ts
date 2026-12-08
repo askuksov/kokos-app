@@ -4,6 +4,8 @@ export interface StatusInfo {
   path: string | null;
   hint: string | null;
   migrated: boolean;
+  /** Pre-migration copy made when this session's open upgraded the vault. */
+  migration_backup: string | null;
 }
 
 export interface SyncStatusInfo {

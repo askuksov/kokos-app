@@ -92,6 +92,8 @@
   font-size: 13.5px;
   color: var(--text-1);
   overflow-wrap: anywhere;
+  /* Keeps the lines of multi-line values (an SSH private key). */
+  white-space: pre-wrap;
 }
 .kv-field-value.is-mono {
   font-family: var(--mono);

@@ -447,7 +447,9 @@ it inherits the ACL of the user profile directory) checks.
   `kokos_core::mcp_view`: a field value is dropped when it is protected, a
   `secret`/`otp` field, or belongs to a card entry (card notes are never
   sent either); of a Wi-Fi entry only the SSID and security mode go out
-  without the sharing switch. Logins and emails become
+  without the sharing switch; of an SSH key entry only the host does, and its
+  key material (private and public key, fingerprint, passphrase) never does,
+  whatever the switch says. Logins and emails become
   HMAC-SHA256 pseudonyms keyed per sidecar process (`acct-<10 hex>`, email
   domain kept) unless the per-vault "Show logins as they are" switch is on
   (off by default; logins then become searchable too); vaults are named to the AI by an opaque per-sidecar id

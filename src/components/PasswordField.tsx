@@ -50,7 +50,9 @@ export function PasswordField({
           style={{ paddingRight: 40 }}
           aria-label={ariaLabel}
           value={revealed ? textareaValue(value) : value && MULTILINE_MASK}
-          readOnly={!revealed}
+          // Hidden and empty, it still takes a paste (an SSH private key):
+          // there is nothing to mask yet, and the pasted value shows masked.
+          readOnly={!revealed && value !== ""}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           disabled={disabled}

@@ -678,6 +678,7 @@ export const ru: Record<string, string> = {
   "entryType.card": "Карта",
   "entryType.secure_note": "Защищённая заметка",
   "entryType.wifi": "Wi-Fi",
+  "entryType.ssh_key": "SSH-ключ",
 
   "theme.system": "Системная",
   "theme.dark": "Тёмная",
@@ -712,6 +713,7 @@ export const ru: Record<string, string> = {
   "editor.titleLabel.card": "Название карты",
   "editor.titleLabel.secure_note": "Заголовок заметки",
   "editor.titleLabel.wifi": "Название",
+  "editor.titleLabel.ssh_key": "Название ключа",
   "editor.revealing": "Раскрытие…",
   "editor.revealToEdit": "Показать",
   "editor.fieldHidden": "{name} (скрыто)",
@@ -842,6 +844,10 @@ export const ru: Record<string, string> = {
   "palette.hintClose": "закрыть",
   "palette.hintBack": "назад",
 
+  "migration.title": "Хранилище переведено на новый формат",
+  "migration.olderVersions": "Эта версия Kokos хранит SSH-ключи, поэтому обновила формат хранилища. Kokos 0.3.0 и более ранние версии больше не откроют это хранилище: обновите Kokos на всех устройствах, где оно синхронизируется.",
+  "migration.backupAt": "Копия хранилища в том виде, каким оно было до обновления, лежит здесь:",
+  "migration.ok": "Понятно",
   "generator.ariaLabel": "Сгенерировать пароль",
   "generator.length": "Длина",
   "generator.passwordLengthAriaLabel": "Длина пароля",

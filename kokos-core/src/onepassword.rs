@@ -3,8 +3,8 @@
 //! under `files/`), that `export.data` on its own, or the CSV export
 //! (`Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes`).
 //! Vaults become folders, 1Password tags become tags, and archived items are
-//! imported with the `archived` tag. Logins, passwords, cards, notes and
-//! Wi-Fi routers map onto their Kokos types; every other category becomes a
+//! imported with the `archived` tag. Logins, passwords, cards, notes, Wi-Fi
+//! routers and SSH keys map onto their Kokos types; every other category becomes a
 //! secure note with one field per value. The file is UNTRUSTED and holds
 //! plaintext secrets: it is parsed here, in Rust, and only a count report
 //! leaves this module. Duplicates are skipped as `item_import` describes.
@@ -14,6 +14,7 @@ use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
+use crate::entries::{SSH_FINGERPRINT, SSH_PRIVATE_KEY, SSH_PUBLIC_KEY};
 use crate::item_import::{
     card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ElementBudget, ImportItem, ItemBuilder,
     ManagerImportReport, MAX_ITEM_FIELDS, MAX_ITEM_TAGS, MAX_ITEM_URIS, MAX_PARSE_ELEMENTS,
@@ -599,6 +600,8 @@ fn json_item(it: &Item, folder: &str, files: &mut Option<Files<'_, '_>>) -> Resu
             b.push(None, "Security", &text("wireless_security"), false, "text");
             ("wifi", title_for(name, None), notes, WIFI_IDS)
         }
+        // SSH key: its key value carries the private and public halves.
+        "114" => ("ssh_key", title_for(name, None), notes, &[]),
         // Document, identity and every other category: a secure note with
         // one field per value. A document's file is attached.
         _ => ("secure_note", title_for(name, None), notes, &[]),
@@ -670,10 +673,10 @@ fn section_field(b: &mut ItemBuilder, title: &str, label: &str, v: &Value, files
     } else if let Some(f) = v.file.as_ref() {
         attach(b, f, files)?;
     } else if let Some(k) = v.ssh_key.as_ref() {
-        b.push(None, "Private key", s(&k.private_key), true, "text");
+        b.push(None, SSH_PRIVATE_KEY, s(&k.private_key), true, "text");
         if let Some(m) = k.metadata.as_ref() {
-            b.push(None, "Public key", s(&m.public_key), false, "text");
-            b.push(None, "Fingerprint", s(&m.fingerprint), false, "text");
+            b.push(None, SSH_PUBLIC_KEY, s(&m.public_key), false, "text");
+            b.push(None, SSH_FINGERPRINT, s(&m.fingerprint), false, "text");
         }
     } else {
         b.custom(label, &any_text(v), false);
@@ -965,6 +968,7 @@ mod tests {
         assert_eq!(field(&conn, "Me", "expires").1, "01/2030");
         assert_eq!(field(&conn, "Router admin", "Password").1, "admin-pw");
         assert_eq!(field(&conn, "Router admin", "URL").1, "http://192.168.0.1");
+        assert_eq!(entry(&conn, "Server key").0, "ssh_key");
         assert_eq!(field(&conn, "Server key", "Private key").3, 1);
         assert_eq!(field(&conn, "Server key", "Public key").1, "ssh-ed25519 AAA");
 
