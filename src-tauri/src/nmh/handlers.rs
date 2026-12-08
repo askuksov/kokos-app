@@ -331,10 +331,10 @@ fn url_arg(payload: &serde_json::Value) -> Result<String, ReqError> {
     Ok(raw.to_string())
 }
 
-/// Reads `generate_password`'s payload: `{ length, options: { upper, lower,
-/// digits, symbols, min_upper, min_lower, min_digits, min_symbols } }`.
-/// Mirrors `commands::GenOptsDto`'s field names and defaults so
-/// the browser-triggered generator matches the in-app one exactly.
+/// Reads `generate_password`'s explicit payload: `{ length, options: { upper,
+/// lower, digits, symbols, min_upper, min_lower, min_digits, min_symbols } }`.
+/// Uses the in-app generator's field names. A payload with neither key
+/// never gets here: it is served from the saved options instead.
 ///
 /// `length` absent -> `20`; present but not an integer -> `bad_request`;
 /// valid range is `4..=256` inclusive (the generator's own floor is 4 —
@@ -446,6 +446,8 @@ fn gen_opts(payload: &serde_json::Value) -> Result<kokos_core::generator::GenOpt
         min_lower,
         min_digits,
         min_symbols,
+        exclude_similar: false,
+        exclude: String::new(),
     })
 }
 
@@ -639,18 +641,47 @@ pub fn get_logins(app: &tauri::AppHandle, req: &Request, scope: &mut ConnScope) 
     Response::ok(&req.id, serde_json::json!({ "items": items }))
 }
 
-/// `generate_password`: not vault data, so it takes no `app`/
-/// session and is deliberately allowed while locked — it lets a user
-/// register on a site with the app locked. Never logs or audits the
-/// generated value.
-pub fn generate_password(req: &Request) -> Response {
-    let opts = match gen_opts(&req.payload) {
-        Ok(o) => o,
-        Err(e) => return Response::err(&req.id, e.code, &e.message),
+/// `generate_password`: not vault data, so it reads no session and is
+/// deliberately allowed while locked — it lets a user register on a site
+/// with the app locked. Never logs or audits the generated value. A request
+/// without `length` and `options` (what the extension sends) gets the app's
+/// saved generator options, so a passphrase default reaches the browser too.
+pub fn generate_password(app: &tauri::AppHandle, req: &Request) -> Response {
+    let saved = app
+        .state::<crate::state::AppState>()
+        .settings
+        .lock()
+        .map(|s| s.generator.clone())
+        .unwrap_or_default();
+    generate_password_with(req, &saved)
+}
+
+/// True if the payload names no `length` and no `options` (each absent or
+/// JSON `null`): the caller leaves the choice to the app.
+fn wants_saved_options(payload: &serde_json::Value) -> bool {
+    let unset = |key: &str| matches!(payload.get(key), None | Some(serde_json::Value::Null));
+    unset("length") && unset("options")
+}
+
+/// `generate_password` minus the settings lookup. Saved options that the
+/// generator refuses (a hand-edited settings.json) fall back to the
+/// defaults rather than failing every browser request.
+fn generate_password_with(req: &Request, saved: &crate::settings::GeneratorSettings) -> Response {
+    use kokos_core::generator::generate_with_entropy;
+    let generated = if wants_saved_options(&req.payload) {
+        let from = |g: &crate::settings::GeneratorSettings| {
+            g.to_request().ok().and_then(|r| generate_with_entropy(&r).ok()).map(|(p, _)| p)
+        };
+        from(saved).or_else(|| from(&crate::settings::GeneratorSettings::default()))
+    } else {
+        match gen_opts(&req.payload) {
+            Ok(o) => kokos_core::generator::generate(&o).ok(),
+            Err(e) => return Response::err(&req.id, e.code, &e.message),
+        }
     };
-    match kokos_core::generator::generate(&opts) {
-        Ok(password) => Response::ok(&req.id, serde_json::json!({ "password": password })),
-        Err(_) => Response::err(&req.id, codes::BAD_REQUEST, "impossible password options"),
+    match generated {
+        Some(password) => Response::ok(&req.id, serde_json::json!({ "password": password })),
+        None => Response::err(&req.id, codes::BAD_REQUEST, "impossible password options"),
     }
 }
 
@@ -2728,7 +2759,7 @@ mod tests {
             }),
         };
         let start = std::time::Instant::now();
-        let resp = generate_password(&req);
+        let resp = generate_password_with(&req, &crate::settings::GeneratorSettings::default());
         let elapsed = start.elapsed();
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, codes::BAD_REQUEST);
@@ -2739,6 +2770,49 @@ mod tests {
     }
 
 
+    fn gen_request(payload: serde_json::Value) -> Request {
+        Request { id: "g".into(), version: 1, action: "generate_password".into(), payload }
+    }
+
+    #[test]
+    fn generate_password_without_options_uses_the_saved_passphrase_mode() {
+        let saved = crate::settings::GeneratorSettings {
+            mode: "passphrase".into(),
+            words: 4,
+            separator: "_".into(),
+            ..Default::default()
+        };
+        for payload in [serde_json::json!({}), serde_json::json!({ "length": null, "options": null })] {
+            let resp = generate_password_with(&gen_request(payload), &saved);
+            assert!(resp.ok);
+            let p = resp.payload.unwrap()["password"].as_str().unwrap().to_string();
+            assert_eq!(p.split('_').count(), 4, "{p}");
+        }
+    }
+
+    #[test]
+    fn generate_password_with_explicit_options_ignores_the_saved_mode() {
+        let saved = crate::settings::GeneratorSettings { mode: "passphrase".into(), ..Default::default() };
+        let resp = generate_password_with(&gen_request(serde_json::json!({ "length": 12 })), &saved);
+        assert!(resp.ok);
+        let p = resp.payload.unwrap()["password"].as_str().unwrap().to_string();
+        assert_eq!(p.chars().count(), 12);
+    }
+
+    #[test]
+    fn generate_password_falls_back_to_defaults_when_saved_options_are_unusable() {
+        for saved in [
+            crate::settings::GeneratorSettings { mode: "bogus".into(), ..Default::default() },
+            crate::settings::GeneratorSettings { length: 2, ..Default::default() },
+            crate::settings::GeneratorSettings { mode: "passphrase".into(), words: 0, ..Default::default() },
+        ] {
+            let resp = generate_password_with(&gen_request(serde_json::json!({})), &saved);
+            assert!(resp.ok, "{saved:?}");
+            let p = resp.payload.unwrap()["password"].as_str().unwrap().to_string();
+            assert_eq!(p.chars().count(), 20, "default password length");
+        }
+    }
+
     #[test]
     fn generate_password_yields_a_password_of_the_requested_length() {
         let req = Request {
@@ -2747,7 +2821,7 @@ mod tests {
             action: "generate_password".into(),
             payload: serde_json::json!({ "length": 24 }),
         };
-        let resp = generate_password(&req);
+        let resp = generate_password_with(&req, &crate::settings::GeneratorSettings::default());
         assert!(resp.ok);
         let pw = resp.payload.unwrap()["password"]
             .as_str()
@@ -2767,7 +2841,7 @@ mod tests {
                 "options": { "upper": false, "lower": false, "digits": false, "symbols": false }
             }),
         };
-        let resp = generate_password(&req);
+        let resp = generate_password_with(&req, &crate::settings::GeneratorSettings::default());
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, codes::BAD_REQUEST);
     }

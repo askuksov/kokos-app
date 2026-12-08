@@ -262,7 +262,12 @@ export interface AuditEntry {
   created_at: number;
 }
 
-export interface GenOpts {
+export type GeneratorMode = "password" | "passphrase";
+
+/** Generator options for both modes; `mode` picks the one that generates.
+ * Same shape as the backend's `settings::GeneratorSettings`. */
+export interface GeneratorSettings {
+  mode: GeneratorMode;
   length: number;
   upper: boolean;
   lower: boolean;
@@ -272,6 +277,17 @@ export interface GenOpts {
   min_lower: number;
   min_digits: number;
   min_symbols: number;
+  exclude_similar: boolean;
+  exclude: string;
+  words: number;
+  separator: string;
+  capitalize: boolean;
+  include_digit: boolean;
+}
+
+export interface Generated {
+  value: string;
+  entropy_bits: number;
 }
 
 export interface TotpCode {
