@@ -63,6 +63,9 @@ pub struct StatusInfo {
     pub path: Option<String>,
     pub hint: Option<String>,
     pub migrated: bool,
+    /// The pre-migration copy this session's open made, when it is on disk
+    /// (`OpenVault::migration_backup_path`); the UI tells the user once.
+    pub migration_backup: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1204,7 +1207,7 @@ pub fn close_restored_tab(app: tauri::AppHandle, state: State<'_, AppState>, vau
 pub fn vault_status(state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<StatusInfo> {
     let reg = state.sessions.lock().map_err(|e| e.to_string())?;
     let Some(id) = reg.resolve(vault_id.as_deref()).map(str::to_string) else {
-        return Ok(StatusInfo { open: false, locked: false, path: None, hint: None, migrated: false });
+        return Ok(StatusInfo { open: false, locked: false, path: None, hint: None, migrated: false, migration_backup: None });
     };
     let s = reg.get(&id).expect("resolve() only returns a contained id");
     if let Some(v) = &s.vault {
@@ -1214,6 +1217,10 @@ pub fn vault_status(state: State<'_, AppState>, vault_id: Option<String>) -> Cmd
             path: Some(v.path.to_string_lossy().to_string()),
             hint: Some(v.header.hint.clone()),
             migrated: v.migrated,
+            migration_backup: v
+                .migration_backup_path()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().to_string()),
         });
     }
     if let Some((p, h)) = s.borrow_identity() {
@@ -1224,6 +1231,7 @@ pub fn vault_status(state: State<'_, AppState>, vault_id: Option<String>) -> Cmd
             path: Some(p.to_string_lossy().to_string()),
             hint: Some(h.hint.clone()),
             migrated: false,
+            migration_backup: None,
         });
     }
     Ok(StatusInfo {
@@ -1232,6 +1240,7 @@ pub fn vault_status(state: State<'_, AppState>, vault_id: Option<String>) -> Cmd
         path: s.last_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         hint: s.last_header.as_ref().map(|h| h.hint.clone()),
         migrated: false,
+        migration_backup: None,
     })
 }
 

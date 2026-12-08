@@ -18,7 +18,11 @@ pub struct OpenVault {
     pub path: PathBuf,
     pub key: Zeroizing<[u8; KEY_LEN]>,
     pub migrated: bool,
-    /// Whether this session already took the pre-migration `.bak`. Per
+    /// Schema version the file on disk had when `open` migrated it (`Some`
+    /// for the whole session, even after the first save), `None` if `open`
+    /// did not migrate. A legacy container without a version counts as 1.
+    pub migrated_from: Option<u32>,
+    /// Whether this session already took the pre-migration copy. Per
     /// `OpenVault`, not per file: a stale `.bak` from an earlier session must
     /// not stop a new migration cycle from taking a fresh one.
     backup_taken: bool,
@@ -47,12 +51,25 @@ impl std::fmt::Debug for OpenVault {
             .field("path", &self.path)
             .field("key", &"<redacted>")
             .field("migrated", &self.migrated)
+            .field("migrated_from", &self.migrated_from)
             .field("backup_taken", &self.backup_taken)
             .finish()
     }
 }
 
 impl OpenVault {
+    /// Where the pre-migration copy of the file goes (`<file>.bak-schema<N>`)
+    /// when `open` migrated it; `None` otherwise. Named after the old schema
+    /// so the transient `.bak` of a password change, or a later migration,
+    /// never overwrites it.
+    pub fn migration_backup_path(&self) -> Option<PathBuf> {
+        self.migrated_from.map(|from| {
+            let mut p = self.path.as_os_str().to_owned();
+            p.push(format!(".bak-schema{from}"));
+            PathBuf::from(p)
+        })
+    }
+
     /// Ordering triple for the sync core (device_id + current revision +
     /// last_modified). Read after `save` to know what to push.
     pub fn sync_meta(&self) -> Result<crate::sync::SyncMeta> {
@@ -148,7 +165,7 @@ pub fn create(
     crate::entries::protect_card_numbers(&conn)?;
     write_container(&mut conn, &header, &key, path)?;
     let saved_changes = conn.total_changes();
-    Ok(OpenVault { conn, header, path: path.to_path_buf(), key, migrated: false, backup_taken: false, saved_changes, audit_changes: Default::default() })
+    Ok(OpenVault { conn, header, path: path.to_path_buf(), key, migrated: false, migrated_from: None, backup_taken: false, saved_changes, audit_changes: Default::default() })
 }
 
 /// Upper bound on a vault container accepted by `open`, checked BEFORE the
@@ -200,23 +217,26 @@ pub fn open(path: &Path, password: &[u8], keyfile: Option<&Path>) -> Result<Open
     let plain = crypto::decrypt_in_place(&key, &header.nonce, &mut bytes[offset..])?;
     let conn = db::open_in_memory(plain)?;
     drop(bytes);
+    let stored_version = db::migrate::stored_schema_version(&conn)?;
     let migrated = db::migrate::migrate(&conn)?;
+    let migrated_from = migrated.then(|| stored_version.unwrap_or(1));
     crate::entries::protect_card_numbers(&conn)?;
 
     let retention = crate::trash::trash_auto_delete_days(&conn);
     crate::trash::auto_delete_old(&conn, retention)?;
 
-    Ok(OpenVault { conn, header, path: path.to_path_buf(), key, migrated, backup_taken: false, saved_changes: 0, audit_changes: Default::default() })
+    Ok(OpenVault { conn, header, path: path.to_path_buf(), key, migrated, migrated_from, backup_taken: false, saved_changes: 0, audit_changes: Default::default() })
 }
 
 /// Saves in the container's current header version: a v1 file stays v1 until
 /// the user enables a key file. The header is always written with the
 /// `KOKOS` magic, so the Go version cannot read a re-saved file; the only
-/// rollback after a migration is the retained pre-migration `.bak`.
+/// rollback after a migration is the retained pre-migration copy
+/// (`OpenVault::migration_backup_path`, `<file>.bak-schema<N>`).
 ///
 /// `v.migrated` is true from the moment `open()` migrates a legacy container
 /// in memory until the next successful `save()`/`save_opened()` (or
-/// `change_password`). A `.bak` is required before "the first save after a
+/// `change_password`). That copy is required before "the first save after a
 /// schema migration" — this is the one and only place that moment is
 /// observable, since the file on disk is untouched by `migrate()` itself (it
 /// runs in memory at open time). Order matters: the backup must be taken
@@ -226,10 +246,9 @@ pub fn open(path: &Path, password: &[u8], keyfile: Option<&Path>) -> Result<Open
 ///
 /// The backup is taken at most once per `OpenVault` (`backup_taken`). A
 /// failed write may still have landed on disk, so a retry in the same session
-/// must not re-run `atomic::backup`: it would overwrite the good
-/// pre-migration `.bak` with the already-migrated file. A `.bak` left over
-/// from an earlier session, though, is stale and gets replaced by this
-/// cycle's pre-migration copy.
+/// must not copy again: it would overwrite the good pre-migration copy with
+/// the already-migrated file. A copy left over from an earlier session,
+/// though, is stale and gets replaced by this cycle's pre-migration copy.
 ///
 /// A vault too large to be opened again is refused before anything is touched:
 /// the file, its `.bak`, the revision and the unsaved-changes mark.
@@ -268,7 +287,8 @@ fn save_within(v: &mut OpenVault, max: u64) -> Result<()> {
 /// could not bring back pruned audit rows or schema objects.
 ///
 /// `migrated` only changes on success. `backup_taken` is kept after a failure:
-/// the `.bak` is on disk either way, and a retry must not overwrite it.
+/// the pre-migration copy is on disk either way, and a retry must not
+/// overwrite it.
 pub fn save_or_restore<T>(v: &mut OpenVault, f: impl FnOnce(&OpenVault) -> Result<T>) -> Result<T> {
     save_or_restore_within(v, f, MAX_VAULT_FILE_SIZE)
 }
@@ -313,10 +333,11 @@ fn ensure_fits(v: &OpenVault, max: u64) -> Result<()> {
     check_container_size(head.len(), u64::try_from(image).unwrap_or(0), max)
 }
 
-/// Takes the pre-migration `.bak` once per session; see `save`.
+/// Takes the pre-migration copy once per session; see `save`.
 fn backup_before_first_migrated_save(v: &mut OpenVault) -> Result<()> {
     if v.migrated && !v.backup_taken {
-        atomic::backup(&v.path)?;
+        let bak = v.migration_backup_path().unwrap_or_else(|| atomic::backup_path(&v.path));
+        atomic::backup_to(&v.path, &bak)?;
         v.backup_taken = true;
     }
     Ok(())
@@ -376,6 +397,9 @@ pub fn change_password(
     let new_key = crypto::derive_key(&material, &new_header.salt, new_header.kdf)?;
 
     let container = encode_container(&mut v.conn, &new_header, &new_key, MAX_VAULT_FILE_SIZE)?;
+    // A migrated vault's first write may be this one: keep its pre-migration
+    // copy apart from the transient `.bak` removed below.
+    backup_before_first_migrated_save(v)?;
     atomic::backup(&v.path)?;
     atomic::write_atomic(&v.path, &container)?;
     let stale_backup = atomic::remove_backup(&v.path).err().map(|_| atomic::backup_path(&v.path));
@@ -442,7 +466,7 @@ pub fn verify_password(v: &OpenVault, password: &[u8], keyfile: Option<&Path>) -
 /// `save`, it does NOT bump `metadata.last_modified` or `sync_revision`, so a
 /// plain open (which only appends an "unlock" audit row) never makes this
 /// device win LWW or trigger an auto-push. Still rotates the nonce and takes
-/// the one-time pre-migration `.bak` if this open migrated the schema.
+/// the one-time pre-migration copy if this open migrated the schema.
 pub fn save_opened(v: &mut OpenVault) -> Result<()> {
     ensure_fits(v, MAX_VAULT_FILE_SIZE)?;
     backup_before_first_migrated_save(v)?;
@@ -771,7 +795,7 @@ mod tests {
         assert!(!v.has_unsaved_changes());
     }
 
-    /// The `.bak` of a failed first save is on disk: the flags that keep the
+    /// The pre-migration copy of a failed first save is on disk: the flags that keep the
     /// retry from overwriting it survive the restore.
     #[test]
     fn failed_import_on_a_migrated_vault_stays_migrated_and_backed_up() {
@@ -815,7 +839,7 @@ mod tests {
     }
 
     /// A failed migrated save may still have renamed the new file into place;
-    /// the retry in the same session must keep the pre-migration `.bak`.
+    /// the retry in the same session must keep the pre-migration copy.
     #[test]
     fn migrated_save_retry_in_same_session_keeps_the_first_bak() {
         use sha2::{Digest, Sha256};
@@ -835,11 +859,45 @@ mod tests {
         assert!(v.migrated);
 
         save(&mut v).unwrap();
+        let bak = v.migration_backup_path().expect("a migrated vault names its copy");
         assert_eq!(
-            Sha256::digest(std::fs::read(atomic::backup_path(&p)).unwrap()),
+            Sha256::digest(std::fs::read(&bak).unwrap()),
             original_hash,
-            "a same-session retry must not overwrite the pre-migration .bak"
+            "a same-session retry must not overwrite the pre-migration copy"
         );
+    }
+
+    #[test]
+    fn migration_copy_is_named_after_the_old_schema_and_survives_a_password_change() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v1_favorite.vault");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("v1_favorite.vault");
+        std::fs::copy(&fixture, &p).unwrap();
+        let original_hash = Sha256::digest(std::fs::read(&p).unwrap());
+
+        let mut v = open(&p, b"fixture-password", None).unwrap();
+        let from = v.migrated_from.expect("the fixture is migrated on open");
+        let bak = v.migration_backup_path().unwrap();
+        assert_eq!(bak, dir.path().join(format!("v1_favorite.vault.bak-schema{from}")));
+        assert!(!bak.exists(), "opening alone writes nothing");
+
+        // The first write is a password change: it must still keep the copy,
+        // and removing its own transient `.bak` must not touch it.
+        change_password(&mut v, b"new-password", None, KeyfileAction::Keep).unwrap();
+        assert_eq!(Sha256::digest(std::fs::read(&bak).unwrap()), original_hash);
+        assert!(!atomic::backup_path(&p).exists());
+
+        // A later save in the same session leaves it alone too.
+        save(&mut v).unwrap();
+        assert_eq!(Sha256::digest(std::fs::read(&bak).unwrap()), original_hash);
+        assert_eq!(v.migrated_from, Some(from), "kept for the session, after the save");
+
+        // Reopened, the file is current: no migration, no copy named.
+        drop(v);
+        let again = open(&p, b"new-password", None).unwrap();
+        assert!(!again.migrated && again.migrated_from.is_none() && again.migration_backup_path().is_none());
     }
 
     #[test]

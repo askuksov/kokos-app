@@ -678,6 +678,7 @@ export const en: Record<string, string> = {
   "entryType.card": "Card",
   "entryType.secure_note": "Secure Note",
   "entryType.wifi": "Wi-Fi",
+  "entryType.ssh_key": "SSH Key",
 
   "theme.system": "System",
   "theme.dark": "Dark",
@@ -712,6 +713,7 @@ export const en: Record<string, string> = {
   "editor.titleLabel.card": "Card name",
   "editor.titleLabel.secure_note": "Note title",
   "editor.titleLabel.wifi": "Name",
+  "editor.titleLabel.ssh_key": "Key name",
   "editor.revealing": "Revealing…",
   "editor.revealToEdit": "Reveal to edit",
   "editor.fieldHidden": "{name} (hidden)",
@@ -842,6 +844,10 @@ export const en: Record<string, string> = {
   "palette.hintClose": "close",
   "palette.hintBack": "back",
 
+  "migration.title": "Vault updated to a new format",
+  "migration.olderVersions": "This version of Kokos stores SSH keys, so it updated the vault format. Kokos 0.3.0 and earlier can no longer open this vault: update Kokos on every device that syncs it.",
+  "migration.backupAt": "A copy of the vault as it was before the update is kept here:",
+  "migration.ok": "Got it",
   "generator.ariaLabel": "Generate password",
   "generator.length": "Length",
   "generator.passwordLengthAriaLabel": "Password length",

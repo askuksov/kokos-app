@@ -4,7 +4,7 @@
 //! implementation writes `INSERT INTO entries_fts (id, ...)`, so renaming
 //! it to `entry_id` would silently break its search.
 
-pub const SCHEMA_VERSION: &str = "9";
+pub const SCHEMA_VERSION: &str = "10";
 
 pub const TARGET_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS folders (
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS entries (
     id TEXT PRIMARY KEY,
     folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
-    entry_type TEXT NOT NULL DEFAULT 'login' CHECK (entry_type IN ('login','card','secure_note','wifi')),
+    entry_type TEXT NOT NULL DEFAULT 'login' CHECK (entry_type IN ('login','card','secure_note','wifi','ssh_key')),
     icon_id TEXT REFERENCES icons(id) ON DELETE SET NULL,
     notes TEXT,
     is_favorite INTEGER DEFAULT 0,

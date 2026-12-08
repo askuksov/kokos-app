@@ -178,7 +178,7 @@ export function VaultProvider({ children, vaultId }: { children: React.ReactNode
   useEffect(() => {
     refreshStatus().catch((e) => {
       console.error("vault_status failed:", e);
-      setStatus({ open: false, locked: false, path: null, hint: null, migrated: false });
+      setStatus({ open: false, locked: false, path: null, hint: null, migrated: false, migration_backup: null });
     });
   }, [refreshStatus]);
 
