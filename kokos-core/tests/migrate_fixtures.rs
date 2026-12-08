@@ -80,7 +80,7 @@ fn adds_history_table_and_schema_version() {
     let v: String = c
         .query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, "9");
+    assert_eq!(v, kokos_core::db::schema::SCHEMA_VERSION);
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn migrating_legacy_rebuilds_fts_without_secrets() {
     assert_eq!(by_name, 1, "the field NAME remains searchable after the rebuild");
     let v: String = conn.query_row(
         "SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "9");
+    assert_eq!(v, kokos_core::db::schema::SCHEMA_VERSION);
 }
 
 #[test]
@@ -250,7 +250,7 @@ fn migrating_v6_adds_entry_fields_field_type_check_and_normalizes() {
     let v: String = c
         .query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, "9");
+    assert_eq!(v, kokos_core::db::schema::SCHEMA_VERSION);
 }
 
 #[test]
@@ -277,14 +277,14 @@ fn fresh_db_rejects_bad_entry_field_type_at_db() {
 #[test]
 fn refuses_a_future_schema_version_without_stamping_it_down() {
     let c = kokos_core::db::create_fresh().unwrap();
-    c.execute("UPDATE metadata SET value = '10' WHERE key = 'schema_version'", []).unwrap();
+    c.execute("UPDATE metadata SET value = '11' WHERE key = 'schema_version'", []).unwrap();
 
     let err = migrate(&c).unwrap_err();
-    assert!(matches!(err, kokos_core::VaultError::UnsupportedVersion { found: 10 }));
+    assert!(matches!(err, kokos_core::VaultError::UnsupportedVersion { found: 11 }));
 
     let v: String =
         c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "10", "a refused future-version migration must not touch the stored version");
+    assert_eq!(v, "11", "a refused future-version migration must not touch the stored version");
 }
 
 #[test]
@@ -377,5 +377,221 @@ fn migrating_v8_adds_phone_to_field_type_check() {
     let v: String = c
         .query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, "9");
+    assert_eq!(v, kokos_core::db::schema::SCHEMA_VERSION);
+}
+
+/// Turns a fresh (current) database back into a schema-9 one: the `entries`
+/// table with the v9 entry_type CHECK (no 'ssh_key') and version "9".
+fn downgrade_to_v9(c: &rusqlite::Connection) {
+    c.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TRIGGER IF EXISTS entries_fts_ai;
+         DROP TRIGGER IF EXISTS entries_fts_ad;
+         DROP TRIGGER IF EXISTS entries_fts_au;
+         DROP TRIGGER IF EXISTS entry_fields_fts_ai;
+         DROP TRIGGER IF EXISTS entry_fields_fts_au;
+         DROP TRIGGER IF EXISTS entry_fields_fts_ad;
+         DROP TABLE entries;
+         CREATE TABLE entries (
+             id TEXT PRIMARY KEY,
+             folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+             title TEXT NOT NULL,
+             entry_type TEXT NOT NULL DEFAULT 'login' CHECK (entry_type IN ('login','card','secure_note','wifi')),
+             icon_id TEXT REFERENCES icons(id) ON DELETE SET NULL,
+             notes TEXT,
+             is_favorite INTEGER DEFAULT 0,
+             is_deleted INTEGER DEFAULT 0,
+             deleted_at INTEGER,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX idx_entries_folder ON entries(folder_id);
+         CREATE INDEX idx_entries_deleted ON entries(is_deleted);
+         CREATE INDEX idx_entries_title ON entries(title);
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+    c.execute_batch(kokos_core::db::schema::FTS_TRIGGERS).unwrap();
+    c.execute("UPDATE metadata SET value = '9' WHERE key = 'schema_version'", []).unwrap();
+}
+
+fn count(c: &rusqlite::Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn entries_sql(c: &rusqlite::Connection) -> String {
+    c.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='entries'", [], |r| r.get(0)).unwrap()
+}
+
+/// A v9 vault with every entry type and everything that hangs off an entry.
+fn v9_vault() -> rusqlite::Connection {
+    let c = kokos_core::db::create_fresh().unwrap();
+    downgrade_to_v9(&c);
+    c.execute_batch(
+        "INSERT INTO folders (id, parent_id, name, created_at, updated_at) VALUES ('fo1', 'root', 'Work', 1, 1);
+         INSERT INTO icons (id, name, data) VALUES ('ic1', 'globe', X'89504E47');
+         INSERT INTO entries (id, folder_id, title, entry_type, icon_id, notes, is_favorite, is_deleted, deleted_at, created_at, updated_at) VALUES
+             ('e_login', 'fo1', 'Mailbox', 'login', 'ic1', 'login notes', 1, 0, NULL, 10, 11),
+             ('e_card', 'root', 'Visa', 'card', NULL, NULL, 0, 0, NULL, 12, 13),
+             ('e_note', 'root', 'Recipe', 'secure_note', NULL, 'flour and water', 0, 0, NULL, 14, 15),
+             ('e_wifi', 'fo1', 'Home network', 'wifi', NULL, NULL, 0, 0, NULL, 16, 17),
+             ('e_trash', 'root', 'Old thing', 'login', NULL, NULL, 0, 1, 99, 18, 19);
+         INSERT INTO entry_fields (id, entry_id, template_id, name, value, is_protected, field_type, sort_order) VALUES
+             ('f1', 'e_login', 'tpl_username', 'Username', 'quokka', 0, 'text', 0),
+             ('f2', 'e_login', 'tpl_password', 'Password', 'pw-one', 1, 'secret', 1),
+             ('f3', 'e_card', NULL, 'Card number', '4000000000000002', 1, 'text', 0),
+             ('f4', 'e_note', NULL, 'Note', 'knead well', 0, 'text', 0),
+             ('f5', 'e_wifi', NULL, 'Network name (SSID)', 'MarmotNet', 0, 'text', 0);
+         INSERT INTO tags (id, name, color) VALUES ('t1', 'travel', '#16A34A');
+         INSERT INTO entry_tags (entry_id, tag_id) VALUES ('e_login', 't1'), ('e_wifi', 't1');
+         INSERT INTO attachments (id, entry_id, filename, mime_type, data, size, created_at)
+             VALUES ('a1', 'e_note', 'scan.png', 'image/png', X'0102030405', 5, 20);
+         INSERT INTO entry_field_history (id, entry_id, field_name, value, changed_at)
+             VALUES ('h1', 'e_login', 'Password', 'pw-zero', 9);
+         INSERT INTO entry_relations (id, source_id, target_id, relation_type, created_at)
+             VALUES ('r1', 'e_login', 'e_wifi', 'related', 21);",
+    )
+    .unwrap();
+    c
+}
+
+#[test]
+fn migrating_v9_rebuilds_entries_and_keeps_everything_attached() {
+    let c = v9_vault();
+    assert!(!entries_sql(&c).contains("'ssh_key'"), "pre-state must lack ssh_key");
+    let before = |c: &rusqlite::Connection| {
+        [
+            "SELECT COUNT(*) FROM entries",
+            "SELECT COUNT(*) FROM entry_fields",
+            "SELECT COUNT(*) FROM entry_tags",
+            "SELECT COUNT(*) FROM attachments",
+            "SELECT COUNT(*) FROM entry_field_history",
+            "SELECT COUNT(*) FROM entry_relations",
+        ]
+        .map(|q| count(c, q))
+    };
+    let counts = before(&c);
+    assert_eq!(counts, [5, 5, 2, 1, 1, 1]);
+    let row = |c: &rusqlite::Connection| -> (String, Option<String>, String, String, Option<String>, Option<String>, i64, i64, Option<i64>, i64, i64) {
+        c.query_row(
+            "SELECT id, folder_id, title, entry_type, icon_id, notes, is_favorite, is_deleted, deleted_at, created_at, updated_at
+             FROM entries WHERE id = 'e_login'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        )
+        .unwrap()
+    };
+    let login_before = row(&c);
+
+    assert!(migrate(&c).unwrap());
+
+    assert!(entries_sql(&c).contains("'ssh_key'"), "migration must widen the CHECK");
+    assert_eq!(before(&c), counts, "no row may be lost to a cascade");
+    assert_eq!(row(&c), login_before, "every column is copied as is");
+    let types: Vec<String> = c
+        .prepare("SELECT entry_type FROM entries ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(types, ["card", "login", "secure_note", "login", "wifi"]);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+    assert_eq!(fk, 1, "foreign keys are enforced again");
+    for idx in ["idx_entries_folder", "idx_entries_deleted", "idx_entries_title"] {
+        assert_eq!(
+            count(&c, &format!("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='{idx}'")),
+            1,
+            "{idx} must be back"
+        );
+    }
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"), 6, "all FTS triggers are back");
+    let v: String = c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, kokos_core::db::schema::SCHEMA_VERSION);
+
+    // Search still finds live entries (title, notes, unprotected fields)
+    // and not the trashed one or protected values.
+    let hits = |q: &str| count(&c, &format!("SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '{q}'"));
+    assert_eq!(hits("Mailbox"), 1);
+    assert_eq!(hits("knead"), 1);
+    assert_eq!(hits("MarmotNet"), 1);
+    assert_eq!(hits("thing"), 0, "trashed entries stay out of the index");
+    assert_eq!(hits("4000000000000002"), 0, "protected values stay out of the index");
+
+    // The new type is accepted, and the triggers index it.
+    c.execute(
+        "INSERT INTO entries (id, folder_id, title, entry_type, created_at, updated_at)
+         VALUES ('e_ssh', 'root', 'Deploy key', 'ssh_key', 30, 30)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(hits("Deploy"), 1);
+
+    // Cascades still work against the rebuilt table.
+    c.execute("DELETE FROM entries WHERE id = 'e_login'", []).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_fields WHERE entry_id = 'e_login'"), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 'e_login'"), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_field_history WHERE entry_id = 'e_login'"), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_relations"), 0);
+}
+
+#[test]
+fn migrating_v9_nulls_dangling_folder_and_icon_instead_of_failing() {
+    let c = v9_vault();
+    c.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         UPDATE entries SET folder_id = 'gone-folder', icon_id = 'gone-icon' WHERE id = 'e_note';
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+    assert!(migrate(&c).unwrap());
+    let (folder, icon): (Option<String>, Option<String>) = c
+        .query_row("SELECT folder_id, icon_id FROM entries WHERE id = 'e_note'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((folder, icon), (None, None));
+    let (folder, icon): (Option<String>, Option<String>) = c
+        .query_row("SELECT folder_id, icon_id FROM entries WHERE id = 'e_login'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((folder.as_deref(), icon.as_deref()), (Some("fo1"), Some("ic1")), "valid references are kept");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
+fn migrating_the_legacy_image_also_reaches_the_v10_check() {
+    let c = open_in_memory(&legacy_image()).unwrap();
+    assert!(migrate(&c).unwrap());
+    assert!(entries_sql(&c).contains("'ssh_key'"));
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entries"), 2);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_fields"), 1);
+    c.execute(
+        "INSERT INTO entries (id, title, entry_type, created_at, updated_at) VALUES ('k', 'Key', 'ssh_key', 1, 1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_v10_vault_opens_without_a_rebuild() {
+    let c = kokos_core::db::create_fresh().unwrap();
+    assert!(entries_sql(&c).contains("'ssh_key'"), "a fresh vault is born with the v10 CHECK");
+    c.execute(
+        "INSERT INTO entries (id, folder_id, title, entry_type, created_at, updated_at)
+         VALUES ('e1', 'root', 'Deploy key', 'ssh_key', 1, 1)",
+        [],
+    )
+    .unwrap();
+    let changes = c.total_changes();
+    assert!(!migrate(&c).unwrap(), "a current vault is not migrated");
+    assert_eq!(c.total_changes(), changes, "and nothing is written");
+}
+
+#[test]
+fn a_fresh_vault_rejects_an_unknown_entry_type() {
+    let c = kokos_core::db::create_fresh().unwrap();
+    let err = c.execute(
+        "INSERT INTO entries (id, title, entry_type, created_at, updated_at) VALUES ('x', 'X', 'gpg_key', 1, 1)",
+        [],
+    );
+    assert!(err.is_err());
 }

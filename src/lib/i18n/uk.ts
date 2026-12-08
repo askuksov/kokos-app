@@ -678,6 +678,7 @@ export const uk: Record<string, string> = {
   "entryType.card": "Картка",
   "entryType.secure_note": "Захищена нотатка",
   "entryType.wifi": "Wi-Fi",
+  "entryType.ssh_key": "SSH-ключ",
 
   "theme.system": "Системна",
   "theme.dark": "Темна",
@@ -712,6 +713,7 @@ export const uk: Record<string, string> = {
   "editor.titleLabel.card": "Назва картки",
   "editor.titleLabel.secure_note": "Заголовок нотатки",
   "editor.titleLabel.wifi": "Назва",
+  "editor.titleLabel.ssh_key": "Назва ключа",
   "editor.revealing": "Розкриття…",
   "editor.revealToEdit": "Показати",
   "editor.fieldHidden": "{name} (приховано)",
@@ -842,6 +844,10 @@ export const uk: Record<string, string> = {
   "palette.hintClose": "закрити",
   "palette.hintBack": "назад",
 
+  "migration.title": "Сховище переведено на новий формат",
+  "migration.olderVersions": "Ця версія Kokos зберігає SSH-ключі, тому оновила формат сховища. Kokos 0.3.0 і ранніші версії більше не відкриють це сховище: оновіть Kokos на всіх пристроях, де воно синхронізується.",
+  "migration.backupAt": "Копія сховища в тому вигляді, яким воно було до оновлення, лежить тут:",
+  "migration.ok": "Зрозуміло",
   "generator.ariaLabel": "Згенерувати пароль",
   "generator.length": "Довжина",
   "generator.passwordLengthAriaLabel": "Довжина пароля",

@@ -136,11 +136,15 @@ pub fn remove_backup(path: &Path) -> std::io::Result<()> {
 /// fsync, rename. A crash or a full disk mid-copy therefore never leaves a
 /// truncated `.bak` in place of a good one.
 pub fn backup(path: &Path) -> Result<()> {
+    backup_to(path, &backup_path(path))
+}
+
+/// `backup`, to a chosen path.
+pub fn backup_to(path: &Path, bak: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let bak = backup_path(path);
-    let (dir, tmp) = temp_sibling(&bak)?;
+    let (dir, tmp) = temp_sibling(bak)?;
 
     let result: Result<()> = (|| {
         let mut src = std::fs::File::open(path)?;
@@ -149,7 +153,7 @@ pub fn backup(path: &Path) -> Result<()> {
         harden_permissions(&f, path)?;
         std::io::copy(&mut src, &mut f)?;
         f.sync_all()?;
-        rename_replacing(&tmp, &bak)
+        rename_replacing(&tmp, bak)
     })();
 
     if let Err(e) = result {

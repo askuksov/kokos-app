@@ -16,6 +16,7 @@ use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
+use crate::entries::{SSH_PRIVATE_KEY, SSH_PUBLIC_KEY};
 use crate::item_import::{
     card_expiry, clean_uris, lenient, s, title_for, CappedVec, Count, ElementBudget, ImportItem, ItemBuilder, ManagerImportReport,
     MAX_ITEM_FIELDS, MAX_PARSE_ELEMENTS,
@@ -650,12 +651,12 @@ fn map_item(
         }
         // The private key is protected text, not a password for the health report.
         "sshKey" => {
-            b.push(None, "Private key", get(|c| &c.private_key), true, "text");
-            b.push(None, "Public key", get(|c| &c.public_key), false, "text");
+            b.push(None, SSH_PRIVATE_KEY, get(|c| &c.private_key), true, "text");
+            b.push(None, SSH_PUBLIC_KEY, get(|c| &c.public_key), false, "text");
             if let Some(c) = content {
                 sections(b, name, &c.sections);
             }
-            ("secure_note", title_for(name, None), note.to_string())
+            ("ssh_key", title_for(name, None), note.to_string())
         }
         "wifi" => {
             b.push(None, "Network name (SSID)", get(|c| &c.ssid), false, "text");
@@ -989,6 +990,10 @@ mod tests {
         assert_eq!(security, 0);
 
         // SSH key and note
+        let ssh_type: String = conn
+            .query_row("SELECT entry_type FROM entries WHERE title = 'Server key'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ssh_type, "ssh_key");
         assert_eq!(field(&conn, "Server key", "Private key").3, 1);
         assert_eq!(field(&conn, "Diary", "Note").1, "dear diary");
 

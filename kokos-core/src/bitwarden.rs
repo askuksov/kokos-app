@@ -14,6 +14,7 @@ use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
+use crate::entries::{SSH_FINGERPRINT, SSH_PRIVATE_KEY, SSH_PUBLIC_KEY};
 use crate::item_import::{card_expiry, clean_uris, title_for, ImportItem, ItemBuilder, MAX_ITEM_FIELDS};
 pub use crate::item_import::ManagerImportReport as BitwardenImportReport;
 
@@ -467,15 +468,15 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<ImportItem> {
             }
             ("secure_note", title_for(name, None), notes)
         }
-        // SSH key: a secure note; the private key is protected text (not a
-        // password for the health report).
+        // SSH key; the private key is protected text (not a password for
+        // the health report).
         5 => {
             if let Some(k) = it.ssh_key.as_ref() {
-                b.push(None, "Private key", s(&k.private_key), true, "text");
-                b.push(None, "Public key", s(&k.public_key), false, "text");
-                b.push(None, "Fingerprint", s(&k.key_fingerprint), false, "text");
+                b.push(None, SSH_PRIVATE_KEY, s(&k.private_key), true, "text");
+                b.push(None, SSH_PUBLIC_KEY, s(&k.public_key), false, "text");
+                b.push(None, SSH_FINGERPRINT, s(&k.key_fingerprint), false, "text");
             }
-            ("secure_note", title_for(name, None), notes)
+            ("ssh_key", title_for(name, None), notes)
         }
         _ => return None,
     };
@@ -917,7 +918,7 @@ mod tests {
         assert_eq!((ssn.2.as_str(), ssn.3), ("text", 1));
 
         // SSH key
-        assert_eq!(entry_type(&conn, "Server key"), "secure_note");
+        assert_eq!(entry_type(&conn, "Server key"), "ssh_key");
         assert_eq!(field(&conn, "Server key", "Private key").3, 1);
     }
 

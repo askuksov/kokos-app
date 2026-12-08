@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::entries::{Entry, Field};
+use crate::entries::{self, Entry, Field};
 use crate::error::Result;
 use crate::url_match::host_of;
 
@@ -195,6 +195,9 @@ const TPL_USERNAME: &str = "tpl_username";
 /// Default Wi-Fi fields (see `entries::default_fields`) sent without sharing.
 const WIFI_PUBLIC_FIELDS: [&str; 2] = ["Network name (SSID)", "Security"];
 const TPL_URL: &str = "tpl_url";
+/// Default SSH key fields that are key material (see `allowed_value`).
+const SSH_KEY_FIELDS: [&str; 4] =
+    [entries::SSH_PRIVATE_KEY, entries::SSH_PUBLIC_KEY, entries::SSH_FINGERPRINT, entries::SSH_PASSPHRASE];
 
 /// Whether a field's value may leave the app at all (before any transform).
 pub fn allowed_value(entry_type: &str, f: &Field, share_notes: bool) -> bool {
@@ -212,6 +215,18 @@ pub fn allowed_value(entry_type: &str, f: &Field, share_notes: bool) -> bool {
     // it. Any other Wi-Fi field (router admin, notes) follows the switch.
     if entry_type == "wifi" && f.template_id.is_none() && WIFI_PUBLIC_FIELDS.contains(&f.name.as_str()) {
         return true;
+    }
+    // An SSH key is sorted by its host. The key material itself never
+    // leaves, not even the public half or its fingerprint, whatever the
+    // switch says; other fields (comment, custom ones) follow it.
+    if entry_type == "ssh_key" && f.template_id.is_none() {
+        let name = f.name.as_str();
+        if name == entries::SSH_HOST {
+            return true;
+        }
+        if SSH_KEY_FIELDS.contains(&name) {
+            return false;
+        }
     }
     share_notes
 }
@@ -745,6 +760,36 @@ mod tests {
         assert!(!off.contains("body text"), "{off}");
         let on = serde_json::to_string(&to_mcp_entry(&n, false, SHARE, &key(1))).unwrap();
         assert!(on.contains("body text"), "{on}");
+    }
+
+    #[test]
+    fn ssh_key_sends_its_host_and_never_key_material() {
+        let conn = db::create_fresh().unwrap();
+        let e = mk(
+            &conn,
+            "ssh_key",
+            "Deploy key",
+            None,
+            vec![
+                nf(None, "Private key", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END", true, "text"),
+                nf(None, "Public key", "ssh-ed25519 AAAAC3Nza-public-half", false, "text"),
+                nf(None, "Fingerprint", "SHA256:fingerprint-value", false, "text"),
+                nf(None, "Passphrase", "key-passphrase-1", true, "secret"),
+                nf(None, "Host", "build.example.net", false, "text"),
+                nf(None, "Comment", "ci@example.net", false, "text"),
+            ],
+        );
+        for flags in [NO_SHARE, SHARE] {
+            let json = serde_json::to_string(&to_mcp_entry(&e, false, flags, &key(1))).unwrap();
+            assert!(json.contains("build.example.net"), "{json}");
+            for secret in ["BEGIN OPENSSH", "AAAAC3Nza-public-half", "SHA256:fingerprint-value", "key-passphrase-1"] {
+                assert!(!json.contains(secret), "{secret} leaked: {json}");
+            }
+        }
+        let off = serde_json::to_string(&to_mcp_entry(&e, false, NO_SHARE, &key(1))).unwrap();
+        assert!(!off.contains("ci@example.net"), "the comment follows the switch: {off}");
+        let on = serde_json::to_string(&to_mcp_entry(&e, false, SHARE, &key(1))).unwrap();
+        assert!(on.contains("ci@example.net"), "{on}");
     }
 
     #[test]

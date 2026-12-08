@@ -16,6 +16,7 @@ import { TextImportReview } from "../components/TextImportReview";
 import { ImportDoneToast } from "../components/ImportDoneToast";
 import { DiscardChangesConfirm } from "../components/DiscardChangesConfirm";
 import { RestoreBindNotice } from "../components/RestoreBindNotice";
+import { MigrationNotice } from "../components/MigrationNotice";
 import { useVault } from "../state/VaultContext";
 import { useSettings } from "../state/SettingsContext";
 import { useTextImport } from "../state/TextImportContext";
@@ -232,6 +233,7 @@ export function VaultScreen() {
       {lastReport && <ImportDoneToast report={lastReport} onDismiss={dismissToast} />}
       <ClipboardPill />
       <RestoreBindNotice />
+      <MigrationNotice />
       {discardAsk && (
         <DiscardChangesConfirm
           onCancel={() => setDiscardAsk(null)}

@@ -41,6 +41,7 @@ import { tagColor } from "../lib/tagColors";
 import {
   entryTypeMeta,
   SECURE_NOTE_BODY_FIELD_NAME,
+  SSH_PRIVATE_KEY_FIELD_NAME,
   WIFI_SECURITY_FIELD_NAME,
   WIFI_SECURITY_OPTIONS,
   type EntryType,
@@ -243,15 +244,19 @@ function PasswordRow({
   onChange,
   disabled,
   trailing,
+  alwaysMultiline,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
   trailing?: React.ReactNode;
+  /** A textarea from the start, so pasting a multi-line value (an SSH
+   * private key) keeps its line breaks. */
+  alwaysMultiline?: boolean;
 }) {
   const inputId = useId();
-  const multiline = useMultiline(value);
+  const multiline = useMultiline(value) || !!alwaysMultiline;
   return (
     <div className={"kv-float" + (value ? " has-value" : "")}>
       <div className="kv-generator-field-wrap">
@@ -546,6 +551,7 @@ function EditableFieldRow({
         onChange={onChange}
         disabled={disabled}
         trailing={generatorTrigger}
+        alwaysMultiline={entryType === "ssh_key" && row.name === SSH_PRIVATE_KEY_FIELD_NAME}
       />
     );
   }
