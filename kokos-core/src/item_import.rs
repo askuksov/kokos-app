@@ -501,6 +501,10 @@ pub(crate) fn s(v: &Option<String>) -> &str {
 
 fn content_hasher(entry_type: &str, title: &str, notes: &str) -> Sha256 {
     let mut h = Sha256::new();
+    // Before SSH keys had their own type the importers stored them as secure
+    // notes with the same fields; hashing both alike keeps re-importing the
+    // same export after the upgrade from adding a second copy.
+    let entry_type = if entry_type == "ssh_key" { "secure_note" } else { entry_type };
     feed(&mut h, entry_type);
     feed(&mut h, title);
     feed(&mut h, notes);
@@ -916,6 +920,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!((rep.entries, rep.skipped_duplicates), (0, 2));
+    }
+
+    fn ssh_item(entry_type: &'static str) -> ImportItem {
+        let mut b = ItemBuilder::new();
+        b.push(None, "Private key", "-----BEGIN KEY-----", true, "text");
+        b.push(None, "Public key", "ssh-ed25519 AAA", false, "text");
+        b.finish(entry_type, "Server key".into(), "", false, "", '/')
+    }
+
+    #[test]
+    fn an_ssh_key_matches_the_secure_note_an_older_import_made() {
+        let conn = db::create_fresh().unwrap();
+        // What the importers wrote before SSH keys had their own type.
+        import(&conn, &[ssh_item("secure_note")], ManagerImportReport::default(), 1).unwrap();
+        let rep = import(&conn, &[ssh_item("ssh_key")], ManagerImportReport::default(), 2).unwrap();
+        assert_eq!((rep.entries, rep.skipped_duplicates), (0, 1));
+        // An unrelated note is still told apart.
+        let rep = import(&conn, &[with_file("Server key", None)], ManagerImportReport::default(), 3).unwrap();
+        assert_eq!(rep.entries, 1);
     }
 
     #[test]
