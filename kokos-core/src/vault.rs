@@ -62,12 +62,12 @@ impl OpenVault {
     /// when `open` migrated it; `None` otherwise. Named after the old schema
     /// so the transient `.bak` of a password change, or a later migration,
     /// never overwrites it.
+    ///
+    /// A name that would pass the usual 255-byte file name limit keeps the
+    /// start of the vault's name, cut at a character boundary, so the copy
+    /// can always be written (a plain `.bak` fit where this suffix may not).
     pub fn migration_backup_path(&self) -> Option<PathBuf> {
-        self.migrated_from.map(|from| {
-            let mut p = self.path.as_os_str().to_owned();
-            p.push(format!(".bak-schema{from}"));
-            PathBuf::from(p)
-        })
+        self.migrated_from.map(|from| migration_backup_name(&self.path, from))
     }
 
     /// Ordering triple for the sync core (device_id + current revision +
@@ -331,6 +331,19 @@ fn ensure_fits(v: &OpenVault, max: u64) -> Result<()> {
     v.header.write(&mut head);
     let image = crate::attachments::db_image_bytes(&v.conn)?;
     check_container_size(head.len(), u64::try_from(image).unwrap_or(0), max)
+}
+
+/// `<file>.bak-schema<from>`, kept within `MAX_FILE_NAME_BYTES`.
+fn migration_backup_name(path: &Path, from: u32) -> PathBuf {
+    const MAX_FILE_NAME_BYTES: usize = 255;
+    let suffix = format!(".bak-schema{from}");
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let room = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len());
+    let mut cut = name.len().min(room);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    path.with_file_name(format!("{}{suffix}", &name[..cut]))
 }
 
 /// Takes the pre-migration copy once per session; see `save`.
@@ -865,6 +878,17 @@ mod tests {
             original_hash,
             "a same-session retry must not overwrite the pre-migration copy"
         );
+    }
+
+    #[test]
+    fn migration_backup_name_stays_within_the_file_name_limit() {
+        let dir = Path::new("/vaults");
+        assert_eq!(migration_backup_name(&dir.join("a.kokos"), 9), dir.join("a.kokos.bak-schema9"));
+        let long = format!("{}.kokos", "ж".repeat(122)); // 250 bytes
+        let bak = migration_backup_name(&dir.join(&long), 9);
+        let name = bak.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= 255, "{} bytes", name.len());
+        assert!(name.ends_with(".bak-schema9") && name.starts_with("жж"), "{name}");
     }
 
     #[test]

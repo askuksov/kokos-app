@@ -189,9 +189,17 @@ pub fn delete(conn: &Connection, id: &str, now: i64) -> Result<()> {
         })
         .optional()?
         .ok_or(VaultError::FolderNotFound)?;
-    // A Go-migrated top-level folder has parent_id NULL, and a corrupt one may
-    // point at itself; either way its contents land in root.
-    let dest = parent.as_deref().filter(|p| *p != id).unwrap_or("root");
+    // A Go-migrated top-level folder has parent_id NULL, a corrupt one may
+    // point at itself, and a Go vault may name a parent that is gone; in each
+    // case its contents land in root (`entries.folder_id` must reference an
+    // existing folder).
+    let parent_exists = |p: &str| -> Result<bool> {
+        Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)", [p], |r| r.get(0))?)
+    };
+    let dest = match parent.as_deref().filter(|p| *p != id) {
+        Some(p) if parent_exists(p)? => p,
+        _ => "root",
+    };
     tx.execute(
         "UPDATE folders SET parent_id = ?1, updated_at = ?2 WHERE parent_id = ?3",
         rusqlite::params![dest, now, id],
@@ -963,6 +971,24 @@ mod tests {
             let sub = get_folder(&conn, "self-sub").unwrap()
                 .unwrap_or_else(|| panic!("[{label}] subfolder survives"));
             assert_eq!(sub.parent_id.as_deref(), Some("root"), "[{label}] subfolder lands in root");
+        }
+    }
+
+    #[test]
+    fn delete_folder_with_a_missing_parent_moves_contents_to_root() {
+        for (label, conn) in both_dbs() {
+            let now = crate::db::now_unix();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            seed_folder(&conn, "orphan", "Orphan", Some("gone-parent"));
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            seed_entry(&conn, "in-orphan", "In Orphan", 0);
+            conn.execute("UPDATE entries SET folder_id = 'orphan' WHERE id = 'in-orphan'", []).unwrap();
+
+            delete(&conn, "orphan", now).unwrap_or_else(|e| panic!("[{label}] delete failed: {e:?}"));
+
+            let folder: Option<String> = conn.query_row(
+                "SELECT folder_id FROM entries WHERE id = 'in-orphan'", [], |r| r.get(0)).unwrap();
+            assert_eq!(folder.as_deref(), Some("root"), "[{label}] entry lands in root, not the missing parent");
         }
     }
 
