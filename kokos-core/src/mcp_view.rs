@@ -224,11 +224,30 @@ pub fn allowed_value(entry_type: &str, f: &Field, share_notes: bool) -> bool {
         if name == entries::SSH_HOST {
             return true;
         }
+        // (`field_value` sends only its host part; see `ssh_host`.)
         if SSH_KEY_FIELDS.contains(&name) {
             return false;
         }
     }
     share_notes
+}
+
+/// The host of an SSH destination as typed in a key's Host field
+/// (`user@host`, `ssh://user@host:2222`, `host`, an alias): the account is
+/// left out, it is a login. `None` when no plausible host remains.
+fn ssh_host(v: &str) -> Option<String> {
+    let v = v.strip_prefix("ssh://").unwrap_or(v);
+    let host = v.rsplit('@').next().unwrap_or(v).trim();
+    let host = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None if host.matches(':').count() == 1 => host.split(':').next().unwrap_or(host),
+        None => host,
+    };
+    let host = host.trim_end_matches('/');
+    let plausible = !host.is_empty()
+        && host.len() <= 253
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '*' | '?'));
+    plausible.then(|| host.to_ascii_lowercase())
 }
 
 /// The value as sent: filtered by `allowed_value`, URLs stripped, accounts
@@ -238,7 +257,9 @@ pub fn field_value(entry_type: &str, f: &Field, flags: VaultFlags, p: &Pseudonym
         return None;
     }
     let v = f.value.as_deref().map(str::trim).filter(|v| !v.is_empty())?;
-    let out = if f.field_type == "url" || f.template_id.as_deref() == Some(TPL_URL) {
+    let out = if entry_type == "ssh_key" && f.template_id.is_none() && f.name == entries::SSH_HOST {
+        ssh_host(v)?
+    } else if f.field_type == "url" || f.template_id.as_deref() == Some(TPL_URL) {
         strip_url(v)
     } else if f.field_type == "email" || f.template_id.as_deref() == Some(TPL_USERNAME) {
         if flags.share_logins {
@@ -788,6 +809,11 @@ mod tests {
         }
         let off = serde_json::to_string(&to_mcp_entry(&e, false, NO_SHARE, &key(1))).unwrap();
         assert!(!off.contains("ci@example.net"), "the comment follows the switch: {off}");
+
+        // The account in a destination is a login: only the host goes out.
+        let d = mk(&conn, "ssh_key", "Bastion", None, vec![nf(None, "Host", "deploy@Bastion.Example.net", false, "text")]);
+        let json = serde_json::to_string(&to_mcp_entry(&d, false, NO_SHARE, &key(1))).unwrap();
+        assert!(json.contains("bastion.example.net") && !json.contains("deploy"), "{json}");
         let on = serde_json::to_string(&to_mcp_entry(&e, false, SHARE, &key(1))).unwrap();
         assert!(on.contains("ci@example.net"), "{on}");
     }
@@ -1006,5 +1032,22 @@ mod tests {
         let json = serde_json::to_string(&find_duplicates(&conn).unwrap()).unwrap();
         assert!(!json.contains("dup-secret-77"), "{json}");
         assert!(!json.contains("\"u\""), "raw login must not appear: {json}");
+    }
+
+    #[test]
+    fn ssh_host_keeps_only_the_host() {
+        for (input, want) in [
+            ("bastion.example.net", Some("bastion.example.net")),
+            ("deploy@bastion.example.net", Some("bastion.example.net")),
+            ("ssh://git@git.example.org:2222/", Some("git.example.org")),
+            ("ops@10.0.0.7:22", Some("10.0.0.7")),
+            ("admin@[2001:db8::1]:22", Some("2001:db8::1")),
+            ("2001:db8::1", Some("2001:db8::1")),
+            ("my-alias", Some("my-alias")),
+            ("user@", None),
+            ("two words", None),
+        ] {
+            assert_eq!(ssh_host(input).as_deref(), want, "{input}");
+        }
     }
 }
