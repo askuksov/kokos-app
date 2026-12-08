@@ -1,11 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { generatePassword } from "../ipc/commands";
-import type { GenOpts } from "../ipc/types";
+import type { GeneratorMode, GeneratorSettings } from "../ipc/types";
+import {
+  type ClassKey,
+  MAX_EXCLUDE_LEN,
+  MAX_LENGTH,
+  MAX_SEPARATOR_LEN,
+  MAX_WORDS,
+  MIN_LENGTH,
+  MIN_WORDS,
+  SIMILAR_CHARS,
+  normalizeGenerator,
+  remainingChars,
+} from "../lib/generatorCharset";
+import { useSettings } from "../state/SettingsContext";
 import { useClipboard } from "../state/ClipboardContext";
 import { useT, useTn } from "../state/LangContext";
 import "./GeneratorPopover.css";
-
-type ClassKey = "upper" | "lower" | "digits" | "symbols";
 
 const CLASS_KEYS: ClassKey[] = ["upper", "lower", "digits", "symbols"];
 const CLASS_LABEL_KEYS: Record<ClassKey, string> = {
@@ -27,9 +38,13 @@ const CLASS_SAMPLES: Record<ClassKey, string> = {
   symbols: "#$%",
 };
 
-const MIN_LENGTH = 8;
-const MAX_LENGTH = 64;
-const DEFAULT_LENGTH = 16;
+const MIN_KEY: Record<ClassKey, "min_upper" | "min_lower" | "min_digits" | "min_symbols"> = {
+  upper: "min_upper",
+  lower: "min_lower",
+  digits: "min_digits",
+  symbols: "min_symbols",
+};
+const MODES: GeneratorMode[] = ["password", "passphrase"];
 
 export interface GeneratorPopoverProps {
   /** Called with the generated password when the user clicks "Use". The
@@ -51,9 +66,14 @@ export interface GeneratorPopoverProps {
  * Template: ManageTags.tsx's `ColorPopover`/`.kv-color-pop` (position:
  * absolute, icon-button-anchored, z-index 30).
  *
+ * Two modes: a character password or a passphrase (EFF word list). Both
+ * modes' options live in one `GeneratorSettings` object, seeded from the
+ * saved `settings.generator` and written back there on "Use" — the browser
+ * extension's generator reads the same saved options.
+ *
  * Backend contract:
- * `generate_password(opts: GenOptsDto) -> Result<String>`
- * (src-tauri/src/commands.rs) wraps `kokos_core::generator::generate` — a
+ * `generate_password(opts: GeneratorSettings) -> Result<{ value, entropy_bits }>`
+ * (src-tauri/src/commands.rs) wraps `kokos_core::generator` — a
  * pure CSPRNG draw, no session/vault/save involved, same "pure, returns
  * only the final value" shape as `reveal_field`. The returned string is a
  * secret: it flows generate -> this component's own `value` state ->
@@ -89,20 +109,28 @@ export function GeneratorPopover({ onUse, onClose, disabled }: GeneratorPopoverP
   const { copySecret } = useClipboard();
   const t = useT();
   const tn = useTn();
-  const [length, setLength] = useState(DEFAULT_LENGTH);
-  const [enabled, setEnabled] = useState<Record<ClassKey, boolean>>({
-    upper: true,
-    lower: true,
-    digits: true,
-    symbols: true,
-  });
-  const [mins, setMins] = useState<Record<ClassKey, number>>({
-    upper: 1,
-    lower: 1,
-    digits: 1,
-    symbols: 1,
-  });
+  const { settings, update } = useSettings();
+  // Seeded once from the saved options; later saves (ours, on Use) must not
+  // reset what the user is editing.
+  const [opts, setOpts] = useState<GeneratorSettings>(() => normalizeGenerator(settings.generator));
+  const set = <K extends keyof GeneratorSettings>(key: K, v: GeneratorSettings[K]) =>
+    setOpts((cur) => ({ ...cur, [key]: v }));
+  const { length, exclude_similar: excludeSimilar, exclude } = opts;
+  const enabled: Record<ClassKey, boolean> = {
+    upper: opts.upper,
+    lower: opts.lower,
+    digits: opts.digits,
+    symbols: opts.symbols,
+  };
+  const mins: Record<ClassKey, number> = {
+    upper: opts.min_upper,
+    lower: opts.min_lower,
+    digits: opts.min_digits,
+    symbols: opts.min_symbols,
+  };
+  const isPhrase = opts.mode === "passphrase";
   const [value, setValue] = useState("");
+  const [entropyBits, setEntropyBits] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   // Options key the current `value` was generated with. Compared with the
@@ -128,22 +156,35 @@ export function GeneratorPopover({ onUse, onClose, disabled }: GeneratorPopoverP
     (enabled.lower ? mins.lower : 0) +
     (enabled.digits ? mins.digits : 0) +
     (enabled.symbols ? mins.symbols : 0);
-  const invalidReason = !anyClassEnabled
+  // An enabled class with a minimum but no characters left after the
+  // exclusions: the backend rejects it, so name the class here.
+  const starvedClass = CLASS_KEYS.find(
+    (key) => enabled[key] && mins[key] > 0 && remainingChars(key, excludeSimilar, exclude) === "",
+  );
+  const anyCharLeft = CLASS_KEYS.some(
+    (key) => enabled[key] && remainingChars(key, excludeSimilar, exclude) !== "",
+  );
+  const invalidReason = isPhrase
+    ? null
+    : !anyClassEnabled
     ? t("generator.enableAtLeastOneClass")
     : enabledMinSum > length
       ? t("generator.minimumsExceedLength")
-      : null;
+      : [...exclude].length > MAX_EXCLUDE_LEN
+        ? t("generator.excludeTooLong", { n: MAX_EXCLUDE_LEN })
+        : starvedClass
+          ? t("generator.classExcluded", { class: t(CLASS_LABEL_KEYS[starvedClass]) })
+          : !anyCharLeft
+            ? t("generator.allExcluded")
+            : null;
 
-  const currentOpts: GenOpts = {
-    length,
-    upper: enabled.upper,
-    lower: enabled.lower,
-    digits: enabled.digits,
-    symbols: enabled.symbols,
-    min_upper: enabled.upper ? mins.upper : 0,
-    min_lower: enabled.lower ? mins.lower : 0,
-    min_digits: enabled.digits ? mins.digits : 0,
-    min_symbols: enabled.symbols ? mins.symbols : 0,
+  // Disabled classes carry no minimum (the backend rejects one).
+  const currentOpts: GeneratorSettings = {
+    ...opts,
+    min_upper: opts.upper ? opts.min_upper : 0,
+    min_lower: opts.lower ? opts.min_lower : 0,
+    min_digits: opts.digits ? opts.min_digits : 0,
+    min_symbols: opts.symbols ? opts.min_symbols : 0,
   };
   const currentKey = JSON.stringify(currentOpts);
   // The shown value was generated with other options than the current ones
@@ -158,9 +199,10 @@ export function GeneratorPopover({ onUse, onClose, disabled }: GeneratorPopoverP
     const opts = currentOpts;
     const key = currentKey;
     try {
-      const pw = await generatePassword(opts);
+      const generated = await generatePassword(opts);
       if (closedRef.current || seq !== genSeqRef.current) return;
-      setValue(pw);
+      setValue(generated.value);
+      setEntropyBits(generated.entropy_bits);
       setValueKey(key);
     } catch (e) {
       if (closedRef.current || seq !== genSeqRef.current) return;
@@ -173,39 +215,33 @@ export function GeneratorPopover({ onUse, onClose, disabled }: GeneratorPopoverP
     if (invalidReason) {
       genSeqRef.current++;
       setValue("");
+      setEntropyBits(null);
       setError(null);
       setValueKey(null);
       return;
     }
     void runGenerate();
-  }, [
-    length,
-    enabled.upper,
-    enabled.lower,
-    enabled.digits,
-    enabled.symbols,
-    mins.upper,
-    mins.lower,
-    mins.digits,
-    mins.symbols,
-  ]);
+  }, [currentKey]);
 
   function toggleClass(key: ClassKey) {
-    const turningOff = enabled[key];
-    setEnabled((cur) => ({ ...cur, [key]: !cur[key] }));
-    if (turningOff) {
-      setMins((cur) => ({ ...cur, [key]: 0 }));
-    }
+    setOpts((cur) => {
+      const turningOff = cur[key];
+      return { ...cur, [key]: !cur[key], ...(turningOff ? { [MIN_KEY[key]]: 0 } : {}) };
+    });
   }
 
   function setMin(key: ClassKey, raw: number) {
     const v = Number.isFinite(raw) ? Math.min(length, Math.max(0, Math.trunc(raw))) : 0;
-    setMins((cur) => ({ ...cur, [key]: v }));
+    set(MIN_KEY[key], v);
   }
 
   function handleUse() {
     if (invalidReason || stale || !value) return;
     onUse(value);
+    // Remember these options as the default (here and for the browser
+    // extension). `update` never rejects; a failed write shows the app's
+    // settings-save banner.
+    void update({ generator: currentOpts });
     onClose();
   }
 
@@ -229,55 +265,159 @@ export function GeneratorPopover({ onUse, onClose, disabled }: GeneratorPopoverP
     symbols: /[^A-Za-z0-9]/.test(value),
   };
 
+  const wordCount = isPhrase && value ? opts.words : 0;
+
   return (
     <div
       className="kv-generator-pop"
       role="group"
       aria-label={t("generator.ariaLabel")}
     >
-      <div className="kv-generator-length">
-        <span className="kv-generator-length-label">{t("generator.length")}</span>
-        <input
-          type="range"
-          className="kv-generator-range"
-          min={MIN_LENGTH}
-          max={MAX_LENGTH}
-          value={length}
-          disabled={disabled}
-          aria-label={t("generator.passwordLengthAriaLabel")}
-          onChange={(e) => setLength(Number(e.target.value))}
-        />
-        <span className="kv-generator-length-value">{length}</span>
+      <div className="kv-generator-modes" role="radiogroup" aria-label={t("generator.modeAriaLabel")}>
+        {MODES.map((mode) => (
+          <button
+            key={mode}
+            type="button"
+            role="radio"
+            aria-checked={opts.mode === mode}
+            className={`kv-generator-mode${opts.mode === mode ? " is-on" : ""}`}
+            disabled={disabled}
+            onClick={() => set("mode", mode)}
+          >
+            {t(mode === "password" ? "generator.modePassword" : "generator.modePassphrase")}
+          </button>
+        ))}
       </div>
 
-      <div className="kv-generator-classes">
-        {CLASS_KEYS.map((key) => (
-          <div key={key} className="kv-generator-class-row">
+      {isPhrase ? (
+        <>
+          <div className="kv-generator-length">
+            <span className="kv-generator-length-label">{t("generator.words")}</span>
+            <input
+              type="range"
+              className="kv-generator-range"
+              min={MIN_WORDS}
+              max={MAX_WORDS}
+              value={opts.words}
+              disabled={disabled}
+              aria-label={t("generator.wordsAriaLabel")}
+              onChange={(e) => set("words", Number(e.target.value))}
+            />
+            <span className="kv-generator-length-value">{opts.words}</span>
+          </div>
+
+          <div className="kv-generator-classes">
+            <div className="kv-generator-class-row">
+              <span className="kv-generator-field-label">{t("generator.separator")}</span>
+              <input
+                type="text"
+                className="kv-generator-text is-short"
+                value={opts.separator}
+                maxLength={MAX_SEPARATOR_LEN}
+                disabled={disabled}
+                aria-label={t("generator.separatorAriaLabel")}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                onChange={(e) =>
+                  set("separator", [...e.target.value.replace(/\p{Cc}/gu, "")].slice(0, MAX_SEPARATOR_LEN).join(""))
+                }
+              />
+            </div>
             <label className="kv-generator-check">
               <input
                 type="checkbox"
-                checked={enabled[key]}
+                checked={opts.capitalize}
                 disabled={disabled}
-                onChange={() => toggleClass(key)}
+                onChange={() => set("capitalize", !opts.capitalize)}
               />
-              {t(CLASS_LABEL_KEYS[key])}
+              {t("generator.capitalize")}
             </label>
-            <div className="kv-generator-min">
-              <span className="kv-generator-min-label">{t("generator.minAbbrev")}</span>
+            <label className="kv-generator-check">
               <input
-                type="number"
-                className="kv-generator-number"
-                min={0}
-                max={length}
-                value={mins[key]}
-                disabled={disabled || !enabled[key]}
-                aria-label={t(CLASS_MIN_ARIA_KEYS[key])}
-                onChange={(e) => setMin(key, Number(e.target.value))}
+                type="checkbox"
+                checked={opts.include_digit}
+                disabled={disabled}
+                onChange={() => set("include_digit", !opts.include_digit)}
               />
-            </div>
+              {t("generator.includeDigit")}
+            </label>
           </div>
-        ))}
-      </div>
+        </>
+      ) : (
+        <>
+          <div className="kv-generator-length">
+            <span className="kv-generator-length-label">{t("generator.length")}</span>
+            <input
+              type="range"
+              className="kv-generator-range"
+              min={MIN_LENGTH}
+              max={MAX_LENGTH}
+              value={length}
+              disabled={disabled}
+              aria-label={t("generator.passwordLengthAriaLabel")}
+              onChange={(e) => set("length", Number(e.target.value))}
+            />
+            <span className="kv-generator-length-value">{length}</span>
+          </div>
+
+          <div className="kv-generator-classes">
+            {CLASS_KEYS.map((key) => (
+              <div key={key} className="kv-generator-class-row">
+                <label className="kv-generator-check">
+                  <input
+                    type="checkbox"
+                    checked={enabled[key]}
+                    disabled={disabled}
+                    onChange={() => toggleClass(key)}
+                  />
+                  {t(CLASS_LABEL_KEYS[key])}
+                </label>
+                <div className="kv-generator-min">
+                  <span className="kv-generator-min-label">{t("generator.minAbbrev")}</span>
+                  <input
+                    type="number"
+                    className="kv-generator-number"
+                    min={0}
+                    max={length}
+                    value={mins[key]}
+                    disabled={disabled || !enabled[key]}
+                    aria-label={t(CLASS_MIN_ARIA_KEYS[key])}
+                    onChange={(e) => setMin(key, Number(e.target.value))}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="kv-generator-exclude">
+            <label className="kv-generator-check">
+              <input
+                type="checkbox"
+                checked={excludeSimilar}
+                disabled={disabled}
+                onChange={() => set("exclude_similar", !excludeSimilar)}
+              />
+              {t("generator.excludeSimilar")}
+              <span className="kv-generator-sample">{SIMILAR_CHARS.split("").join(" ")}</span>
+            </label>
+            <input
+              type="text"
+              className="kv-generator-text"
+              value={exclude}
+              disabled={disabled}
+              placeholder={t("generator.excludePlaceholder")}
+              aria-label={t("generator.excludeAriaLabel")}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              onChange={(e) => set("exclude", e.target.value)}
+            />
+          </div>
+        </>
+      )}
 
       {invalidReason ? (
         <p className="kv-generator-hint">{invalidReason}</p>
@@ -301,14 +441,23 @@ export function GeneratorPopover({ onUse, onClose, disabled }: GeneratorPopoverP
       )}
 
       <div className="kv-generator-meta">
-        <span>{tn("generator.charactersCount", value.length)}</span>
-        <span className="kv-generator-comp">
-          {CLASS_KEYS.map((key) => (
-            <span key={key} className={composition[key] ? "is-on" : ""}>
-              {CLASS_SAMPLES[key]}
-            </span>
-          ))}
+        <span>
+          {isPhrase
+            ? tn("generator.wordsCount", wordCount)
+            : tn("generator.charactersCount", value.length)}
+          {entropyBits !== null && !stale && (
+            <> · {t("generator.entropyBits", { n: Math.floor(entropyBits) })}</>
+          )}
         </span>
+        {!isPhrase && (
+          <span className="kv-generator-comp">
+            {CLASS_KEYS.map((key) => (
+              <span key={key} className={composition[key] ? "is-on" : ""}>
+                {CLASS_SAMPLES[key]}
+              </span>
+            ))}
+          </span>
+        )}
       </div>
 
       <div className="kv-generator-actions">

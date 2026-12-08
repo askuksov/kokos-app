@@ -12438,6 +12438,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Bundled word list
+
+### kokos-core/src/wordlists/eff_large_wordlist.txt
+
+The EFF Long Wordlist, used unmodified by the passphrase generator.
+Copyright Electronic Frontier Foundation (https://www.eff.org/dice).
+Licensed under the Creative Commons Attribution 3.0 United States
+licence: https://creativecommons.org/licenses/by/3.0/us/
+
 ## Bundled fonts
 
 ### Geist and Geist Mono

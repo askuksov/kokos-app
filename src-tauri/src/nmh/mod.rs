@@ -718,7 +718,7 @@ pub fn dispatch(
         "save_login" => handlers::save_login(app, &req, &caller.origin),
         "update_login" => handlers::update_login(app, &req, scope, &caller.origin),
         "login_password_matches" => handlers::login_password_matches(app, &req, scope),
-        "generate_password" => handlers::generate_password(&req),
+        "generate_password" => handlers::generate_password(app, &req),
         "request_unlock" => handlers::request_unlock(app, &req),
         _ => Response::err(
             &req.id,
