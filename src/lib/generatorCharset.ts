@@ -51,7 +51,8 @@ export const GENERATOR_DEFAULTS: GeneratorSettings = {
 export const MIN_LENGTH = 8;
 export const MAX_LENGTH = 64;
 export const MIN_WORDS = 3;
-export const MAX_WORDS = 12;
+/** Same as `generator::MAX_WORDS`, so a saved value is never cut down. */
+export const MAX_WORDS = 20;
 /** Same cap as `generator::MAX_SEPARATOR_LEN` (code points). */
 export const MAX_SEPARATOR_LEN = 8;
 

@@ -847,6 +847,7 @@ export const en: Record<string, string> = {
   "migration.title": "Vault updated to a new format",
   "migration.olderVersions": "This version of Kokos stores SSH keys, so it updated the vault format. Kokos 0.3.0 and earlier can no longer open this vault: update Kokos on every device that syncs it.",
   "migration.backupAt": "A copy of the vault as it was before the update is kept here:",
+  "migration.backupPassword": "The copy opens with the password the vault had at that moment. Delete it once you no longer need it, especially after changing the password.",
   "migration.ok": "Got it",
   "generator.ariaLabel": "Generate password",
   "generator.length": "Length",

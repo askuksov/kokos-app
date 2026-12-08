@@ -63,8 +63,15 @@ pub struct Settings {
     pub tray_intro_seen: bool,
     /// The generator's last used options. The in-app generator starts from
     /// them, and a browser extension asking for a password without options
-    /// gets one made with them.
+    /// gets one made with them. A malformed value falls back to the defaults
+    /// on its own instead of failing the whole file.
+    #[serde(deserialize_with = "generator_or_default")]
     pub generator: GeneratorSettings,
+}
+
+fn generator_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<GeneratorSettings, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// Generator options as the UI edits them: both modes' options side by side,
@@ -600,5 +607,18 @@ mod tests {
             Ok(GenRequest::Password(o)) => assert_eq!(o.min_upper, 0),
             other => panic!("expected a password request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_malformed_generator_value_resets_only_the_generator() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("settings.json"),
+            br#"{ "lang": "uk", "auto_lock_minutes": 7, "generator": { "length": -1, "words": "x" } }"#,
+        )
+        .unwrap();
+        let s = load(d.path());
+        assert_eq!((s.lang.as_str(), s.auto_lock_minutes), ("uk", 7), "the rest of the file is kept");
+        assert_eq!(s.generator, GeneratorSettings::default());
     }
 }

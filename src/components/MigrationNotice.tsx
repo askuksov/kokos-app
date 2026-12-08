@@ -53,6 +53,7 @@ export function MigrationNotice() {
           <p>{t("migration.olderVersions")}</p>
           <p>{t("migration.backupAt")}</p>
           <p className="kv-migration-path">{backup}</p>
+          <p className="kv-settings-row-hint">{t("migration.backupPassword")}</p>
         </div>
         <div className="kv-modal-footer">
           <button type="button" className="kv-btn is-primary" onClick={close}>

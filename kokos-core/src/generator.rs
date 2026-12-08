@@ -142,12 +142,17 @@ fn effective_classes(opts: &GenOpts) -> Result<(Vec<u8>, Vec<(Vec<u8>, usize)>)>
     Ok((charset, classes))
 }
 
-/// Strength of a password from `opts`: `length * log2(charset size)` over
-/// the charset left after the exclusions. The per-class minimums take away
-/// a fraction of a bit at most, so they are not subtracted.
+/// Strength of a password from `opts`, following how `generate` draws it:
+/// each required character from its own class, the rest from the union of
+/// what the exclusions left. Large minimums over a small class therefore
+/// count for little (eight required digits from one remaining digit are 0
+/// bits). The shuffle's choice of positions is not counted, so this errs low.
 pub fn password_entropy_bits(opts: &GenOpts) -> Result<f64> {
-    let (charset, _) = effective_classes(opts)?;
-    Ok(opts.length as f64 * (charset.len() as f64).log2())
+    let (charset, classes) = effective_classes(opts)?;
+    let required: usize = classes.iter().map(|(_, min)| min).sum();
+    let required_bits: f64 = classes.iter().map(|(set, min)| *min as f64 * (set.len() as f64).log2()).sum();
+    let free = opts.length.saturating_sub(required);
+    Ok(required_bits + free as f64 * (charset.len() as f64).log2())
 }
 
 /// The EFF Long Wordlist, unmodified: `<five dice digits>\t<word>` per line.
@@ -468,9 +473,11 @@ mod tests {
 
     #[test]
     fn password_entropy_counts_the_charset_left_after_exclusions() {
-        // 26 + 26 + 10 + 26 = 88 characters.
+        // 26 + 26 + 10 + 26 = 88 characters; one required character from
+        // each class, twelve from all 88.
         let full = password_entropy_bits(&base()).unwrap();
-        assert!((full - 16.0 * 88f64.log2()).abs() < 1e-9, "full = {full}");
+        let expected = 26f64.log2() * 3.0 + 10f64.log2() + 12.0 * 88f64.log2();
+        assert!((full - expected).abs() < 1e-9, "full = {full}");
         let digits_only = GenOpts {
             upper: false, lower: false, symbols: false,
             min_upper: 0, min_lower: 0, min_symbols: 0,
@@ -552,9 +559,24 @@ mod tests {
     fn generate_with_entropy_dispatches_on_the_mode() {
         let (pw, bits) = generate_with_entropy(&GenRequest::Password(base())).unwrap();
         assert_eq!(pw.chars().count(), 16);
-        assert!(bits > 100.0);
-        let (p, bits) = generate_with_entropy(&GenRequest::Passphrase(phrase())).unwrap();
-        assert!(p.split('-').count() >= 5, "{p}");
-        assert!(bits > 64.0);
+        assert_eq!(bits, password_entropy_bits(&base()).unwrap());
+        let spaced = PassphraseOpts { separator: " ".into(), ..phrase() };
+        let (p, bits) = generate_with_entropy(&GenRequest::Passphrase(spaced.clone())).unwrap();
+        assert_eq!(p.split(' ').count(), 5, "{p}");
+        assert_eq!(bits, passphrase_entropy_bits(&spaced).unwrap());
+    }
+
+    #[test]
+    fn password_entropy_follows_large_minimums() {
+        // Eight required digits out of eight characters: 8 * log2(10), not
+        // 8 * log2(88).
+        let all_digits = GenOpts { length: 8, min_upper: 0, min_lower: 0, min_digits: 8, min_symbols: 0, ..base() };
+        let bits = password_entropy_bits(&all_digits).unwrap();
+        assert!((bits - 8.0 * 10f64.log2()).abs() < 1e-9, "{bits}");
+
+        // Only "9" is left for the eight required digits: always "99999999".
+        let forced = GenOpts { exclude: "012345678".into(), ..all_digits };
+        assert_eq!(generate(&forced).unwrap(), "99999999");
+        assert_eq!(password_entropy_bits(&forced).unwrap(), 0.0);
     }
 }
