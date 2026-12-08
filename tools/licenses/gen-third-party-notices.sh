@@ -142,6 +142,20 @@ cat vendor/keepass-0.8.7/LICENSE* >> "$tmp" 2>/dev/null || \
   echo "(licence file not found in vendor/keepass-0.8.7 — investigate)" >> "$tmp"
 echo '```' >> "$tmp"
 
+# The passphrase word list is embedded in the binary (include_str!) and is
+# data, not a crate, so no scan above sees it. Append its licence explicitly.
+{
+  echo
+  echo "## Bundled word list"
+  echo
+  echo "### kokos-core/src/wordlists/eff_large_wordlist.txt"
+  echo
+  echo "The EFF Long Wordlist, used unmodified by the passphrase generator."
+  echo "Copyright Electronic Frontier Foundation (https://www.eff.org/dice)."
+  echo "Licensed under the Creative Commons Attribution 3.0 United States"
+  echo "licence: https://creativecommons.org/licenses/by/3.0/us/"
+} >> "$tmp"
+
 # The bundled fonts are copied into src/assets/fonts rather than installed
 # from npm, so neither scan above sees them. Append their licence explicitly.
 {

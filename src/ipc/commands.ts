@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AttachmentBytes, AttachmentMeta, AuditEntry, ManagerImportReport, CopyResult, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, GenOpts, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
+import type { AttachmentBytes, AttachmentMeta, AuditEntry, ManagerImportReport, CopyResult, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, Generated, GeneratorSettings, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
 
 export const vaultStatus = (vaultId?: string) => invoke<StatusInfo>("vault_status", { vaultId });
 export const pickVaultPath = (mode: "open" | "save") =>
@@ -156,7 +156,7 @@ export const revealField = (entryId: string, fieldId: string, vaultId?: string) 
 export const totpCode = (entryId: string, fieldId: string, vaultId?: string) =>
   invoke<TotpCode>("totp_code", { entryId, fieldId, vaultId });
 
-export const generatePassword = (opts: GenOpts) => invoke<string>("generate_password", { opts });
+export const generatePassword = (opts: GeneratorSettings) => invoke<Generated>("generate_password", { opts });
 
 export const listFolders = (vaultId?: string) => invoke<FolderNode[]>("list_folders", { vaultId });
 export const createFolder = (name: string, parentId: string | null, vaultId?: string) =>
@@ -281,6 +281,7 @@ export type Settings = {
   close_to_tray: boolean;
   lock_on_close: boolean;
   tray_intro_seen: boolean;
+  generator: GeneratorSettings;
 };
 export const getSettings = () => invoke<Settings>("get_settings");
 export const setSettings = (settings: Settings) => invoke<void>("set_settings", { settings });

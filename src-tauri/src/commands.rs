@@ -2850,25 +2850,21 @@ pub fn ai_suggest_tags_for_draft(
         .collect())
 }
 
-#[derive(Deserialize)]
-pub struct GenOptsDto {
-    pub length: usize,
-    pub upper: bool, pub lower: bool, pub digits: bool, pub symbols: bool,
-    #[serde(default)] pub min_upper: usize,
-    #[serde(default)] pub min_lower: usize,
-    #[serde(default)] pub min_digits: usize,
-    #[serde(default)] pub min_symbols: usize,
+/// A generated secret and its strength estimate in bits.
+#[derive(Serialize)]
+pub struct GeneratedDto {
+    pub value: String,
+    pub entropy_bits: f64,
 }
 
-/// Pure: no session, no save. Returns the generated password (leaves the
-/// backend only as its final value, like reveal_field).
+/// Pure: no session, no save. Returns the generated password or passphrase
+/// (leaves the backend only as its final value, like reveal_field). Saving
+/// the options as the new default is the caller's `set_settings`.
 #[tauri::command]
-pub fn generate_password(opts: GenOptsDto) -> CmdResult<String> {
-    let o = kokos_core::generator::GenOpts {
-        length: opts.length, upper: opts.upper, lower: opts.lower, digits: opts.digits, symbols: opts.symbols,
-        min_upper: opts.min_upper, min_lower: opts.min_lower, min_digits: opts.min_digits, min_symbols: opts.min_symbols,
-    };
-    kokos_core::generator::generate(&o).map_err(|e| e.to_string())
+pub fn generate_password(opts: crate::settings::GeneratorSettings) -> CmdResult<GeneratedDto> {
+    let req = opts.to_request()?;
+    let (value, entropy_bits) = kokos_core::generator::generate_with_entropy(&req).map_err(|e| e.to_string())?;
+    Ok(GeneratedDto { value, entropy_bits })
 }
 
 #[tauri::command]
@@ -7263,7 +7259,7 @@ mod tests {
         build_new_entries, built_first_secret, fast_unlock_keyfile_guard, gdrive_upload_pending, keyfile_was_changed, merge_open_vaults, mode_may_reconcile, parse_browser, plan_reconcile, resolve_commit_folders,
         pull_mode_outcome, sanitize_whitelist_ids, validate_chrome_id, validate_firefox_id,
         CommitEntry, CommitField, CommitProposal, CompromisedFieldDto, EntrySummaryDto,
-        FolderSuggestionDto, GenOptsDto, HibpReportDto, KeyfileActionDto, PullMode, SearchFilters, SemanticHitDto,
+        FolderSuggestionDto, HibpReportDto, generate_password, KeyfileActionDto, PullMode, SearchFilters, SemanticHitDto,
         TagSuggestionDto, attachment_bytes_dto, import_file_within_cap,
         note_activity_should_advance,
     };
@@ -7357,17 +7353,36 @@ mod tests {
     }
 
     #[test]
-    fn gen_opts_deserializes_snake_case_payload() {
-        let o: GenOptsDto = serde_json::from_str(
-            r#"{"length":20,"upper":true,"lower":true,"digits":true,"symbols":false,"min_upper":2,"min_lower":3,"min_digits":1,"min_symbols":0}"#,
+    fn generator_options_deserialize_snake_case_payload() {
+        let o: crate::settings::GeneratorSettings = serde_json::from_str(
+            r#"{"mode":"password","length":20,"upper":true,"lower":true,"digits":true,"symbols":false,"min_upper":2,"min_lower":3,"min_digits":1,"min_symbols":0,"exclude_similar":true,"exclude":"xyz","words":6,"separator":".","capitalize":true,"include_digit":true}"#,
         )
         .unwrap();
         assert_eq!(o.length, 20);
         assert!(o.upper && o.lower && o.digits && !o.symbols);
-        assert_eq!(o.min_upper, 2);
-        assert_eq!(o.min_lower, 3);
-        assert_eq!(o.min_digits, 1);
-        assert_eq!(o.min_symbols, 0);
+        assert_eq!((o.min_upper, o.min_lower, o.min_digits, o.min_symbols), (2, 3, 1, 0));
+        assert!(o.exclude_similar);
+        assert_eq!(o.exclude, "xyz");
+        assert_eq!((o.words, o.separator.as_str(), o.capitalize, o.include_digit), (6, ".", true, true));
+    }
+
+    #[test]
+    fn generate_password_returns_value_and_entropy_for_both_modes() {
+        let pw = generate_password(crate::settings::GeneratorSettings::default()).unwrap();
+        assert_eq!(pw.value.chars().count(), 20);
+        assert!(pw.entropy_bits > 100.0);
+        let phrase = generate_password(crate::settings::GeneratorSettings {
+            mode: "passphrase".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(phrase.value.split('-').filter(|w| !w.is_empty()).count() >= 5, "{}", phrase.value);
+        assert!(phrase.entropy_bits > 64.0 && phrase.entropy_bits < 65.0, "{}", phrase.entropy_bits);
+        assert!(generate_password(crate::settings::GeneratorSettings {
+            mode: "bogus".into(),
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]
@@ -7426,12 +7441,12 @@ mod tests {
 
     #[test]
     fn gen_opts_camelcase_min_key_is_silently_ignored() {
-        let o: GenOptsDto = serde_json::from_str(
-            r#"{"length":16,"upper":true,"lower":true,"digits":true,"symbols":true,"minUpper":2}"#,
+        let o: crate::settings::GeneratorSettings = serde_json::from_str(
+            r#"{"length":16,"upper":true,"lower":true,"digits":true,"symbols":true,"minUpper":5}"#,
         )
         .unwrap();
         assert_eq!(
-            o.min_upper, 0,
+            o.min_upper, 1,
             "camelCase 'minUpper' must NOT set min_upper — the silent-ignore this contract guards against"
         );
     }

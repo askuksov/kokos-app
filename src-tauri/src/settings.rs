@@ -61,6 +61,87 @@ pub struct Settings {
     /// The one-time "Kokos keeps running in the tray" dialog was answered
     /// with "Hide to tray". Backend-written by `tray_hide_window`.
     pub tray_intro_seen: bool,
+    /// The generator's last used options. The in-app generator starts from
+    /// them, and a browser extension asking for a password without options
+    /// gets one made with them.
+    pub generator: GeneratorSettings,
+}
+
+/// Generator options as the UI edits them: both modes' options side by side,
+/// `mode` choosing which one generates.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct GeneratorSettings {
+    /// "password" | "passphrase".
+    pub mode: String,
+    pub length: usize,
+    pub upper: bool,
+    pub lower: bool,
+    pub digits: bool,
+    pub symbols: bool,
+    pub min_upper: usize,
+    pub min_lower: usize,
+    pub min_digits: usize,
+    pub min_symbols: usize,
+    pub exclude_similar: bool,
+    pub exclude: String,
+    pub words: usize,
+    pub separator: String,
+    pub capitalize: bool,
+    pub include_digit: bool,
+}
+
+impl Default for GeneratorSettings {
+    fn default() -> Self {
+        Self {
+            mode: "password".into(),
+            length: 20,
+            upper: true,
+            lower: true,
+            digits: true,
+            symbols: true,
+            min_upper: 1,
+            min_lower: 1,
+            min_digits: 1,
+            min_symbols: 1,
+            exclude_similar: false,
+            exclude: String::new(),
+            words: 5,
+            separator: "-".into(),
+            capitalize: false,
+            include_digit: false,
+        }
+    }
+}
+
+impl GeneratorSettings {
+    /// The core request for the selected mode. Option values are checked by
+    /// the generator itself; only the mode name is checked here.
+    pub fn to_request(&self) -> Result<kokos_core::generator::GenRequest, String> {
+        use kokos_core::generator::{GenOpts, GenRequest, PassphraseOpts};
+        match self.mode.as_str() {
+            "password" => Ok(GenRequest::Password(GenOpts {
+                length: self.length,
+                upper: self.upper,
+                lower: self.lower,
+                digits: self.digits,
+                symbols: self.symbols,
+                min_upper: if self.upper { self.min_upper } else { 0 },
+                min_lower: if self.lower { self.min_lower } else { 0 },
+                min_digits: if self.digits { self.min_digits } else { 0 },
+                min_symbols: if self.symbols { self.min_symbols } else { 0 },
+                exclude_similar: self.exclude_similar,
+                exclude: self.exclude.clone(),
+            })),
+            "passphrase" => Ok(GenRequest::Passphrase(PassphraseOpts {
+                words: self.words,
+                separator: self.separator.clone(),
+                capitalize: self.capitalize,
+                include_digit: self.include_digit,
+            })),
+            other => Err(format!("unknown generator mode: {other}")),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -95,6 +176,7 @@ impl Default for Settings {
             close_to_tray: true,
             lock_on_close: true,
             tray_intro_seen: false,
+            generator: GeneratorSettings::default(),
         }
     }
 }
@@ -475,5 +557,48 @@ mod tests {
         let r = mark_done(d.path(), &mut s, OnboardingFact::Backup);
         assert!(r.is_err(), "a directory where the file belongs makes the rename fail");
         assert!(s.onboarding_backup_done, "the cache still reflects the fact");
+    }
+
+    #[test]
+    fn generator_settings_default_and_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(load(d.path()).generator, GeneratorSettings::default());
+        let mut s = Settings::default();
+        s.generator.mode = "passphrase".into();
+        s.generator.words = 7;
+        s.generator.separator = " ".into();
+        save(d.path(), &s).unwrap();
+        assert_eq!(load(d.path()).generator, s.generator);
+    }
+
+    #[test]
+    fn partial_generator_settings_fill_in_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("settings.json"),
+            br#"{ "lang": "ru", "generator": { "mode": "passphrase" } }"#,
+        )
+        .unwrap();
+        let s = load(d.path());
+        assert_eq!(s.lang, "ru", "the rest of the file is kept");
+        assert_eq!(s.generator.mode, "passphrase");
+        assert_eq!(s.generator.words, 5);
+        assert_eq!(s.generator.length, 20);
+    }
+
+    #[test]
+    fn generator_settings_map_to_the_selected_mode() {
+        use kokos_core::generator::GenRequest;
+        let g = GeneratorSettings::default();
+        assert!(matches!(g.to_request(), Ok(GenRequest::Password(_))));
+        let p = GeneratorSettings { mode: "passphrase".into(), ..GeneratorSettings::default() };
+        assert!(matches!(p.to_request(), Ok(GenRequest::Passphrase(o)) if o.words == 5 && o.separator == "-"));
+        assert!(GeneratorSettings { mode: "pin".into(), ..GeneratorSettings::default() }.to_request().is_err());
+        // A disabled class carries no minimum, whatever the stored value.
+        let no_upper = GeneratorSettings { upper: false, ..GeneratorSettings::default() };
+        match no_upper.to_request() {
+            Ok(GenRequest::Password(o)) => assert_eq!(o.min_upper, 0),
+            other => panic!("expected a password request, got {other:?}"),
+        }
     }
 }

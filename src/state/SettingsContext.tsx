@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { Settings } from "../ipc/commands";
 import { getSettings, setSettings } from "../ipc/commands";
+import { GENERATOR_DEFAULTS } from "../lib/generatorCharset";
 
 const DEFAULTS: Settings = {
   lang: "en",
@@ -29,6 +30,7 @@ const DEFAULTS: Settings = {
   close_to_tray: true,
   lock_on_close: true,
   tray_intro_seen: false,
+  generator: GENERATOR_DEFAULTS,
 };
 
 const Ctx = createContext<{
