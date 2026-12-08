@@ -595,3 +595,43 @@ fn a_fresh_vault_rejects_an_unknown_entry_type() {
     );
     assert!(err.is_err());
 }
+
+/// The common real-world path: a vault the Go version created, already
+/// migrated by Kokos 0.1–0.3. Its `entries` got `entry_type` (with the old
+/// CHECK) through ALTER and still declares no foreign keys, nor do its
+/// `entry_tags`, `attachments` and `entry_relations`. This one does go
+/// through the rebuild.
+#[test]
+fn migrating_a_go_vault_already_at_v9_rebuilds_entries() {
+    let c = open_in_memory(&legacy_image()).unwrap();
+    c.execute_batch(
+        "ALTER TABLE entries ADD COLUMN is_favorite INTEGER DEFAULT 0;
+         ALTER TABLE entries ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'login'
+             CHECK (entry_type IN ('login','card','secure_note','wifi'));
+         UPDATE entries SET is_favorite = 1 WHERE id = 'e1';
+         INSERT INTO entries (id, folder_id, title, entry_type, created_at, updated_at)
+             VALUES ('e3', 'gone', 'Router', 'wifi', 1, 1);
+         INSERT INTO entry_tags VALUES ('e3', 't-fav');
+         INSERT INTO attachments VALUES ('a1', 'e3', 'cfg.txt', 'text/plain', X'01', 1, 1);
+         INSERT INTO entry_relations VALUES ('r1', 'e1', 'e3', 'related', 1);
+         INSERT INTO metadata (key, value) VALUES ('schema_version', '9');",
+    )
+    .unwrap();
+    assert!(!entries_sql(&c).contains("'ssh_key'"));
+
+    assert!(migrate(&c).unwrap());
+
+    assert!(entries_sql(&c).contains("'ssh_key'"), "the old ALTER-added CHECK is replaced");
+    assert!(entries_sql(&c).contains("REFERENCES folders"), "the rebuilt table declares its foreign keys");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entries"), 3);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_fields"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_tags"), 2);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM attachments"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_relations"), 1);
+    assert_eq!(count(&c, "SELECT is_favorite FROM entries WHERE id = 'e1'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entries WHERE id = 'e3' AND entry_type = 'wifi' AND folder_id IS NULL"), 1,
+        "a folder that is gone becomes NULL");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'Router'"), 1);
+}
+

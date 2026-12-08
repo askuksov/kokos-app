@@ -241,14 +241,20 @@ fn first_save_after_migration_backs_up_pre_migration_bytes() {
 
     let mut v = vault::open(&p, FIXTURE_PW, None).unwrap();
     assert!(v.migrated, "fixture must actually migrate for this test to mean anything");
+    let bak_path = v.migration_backup_path().expect("a migrated vault names its copy");
+    assert_eq!(
+        bak_path.file_name().unwrap().to_string_lossy(),
+        format!("v1_favorite.vault.bak-schema{}", v.migrated_from.unwrap())
+    );
     vault::save(&mut v).unwrap();
 
-    let bak = std::fs::read(dir.path().join("v1_favorite.vault.bak")).unwrap();
+    let bak = std::fs::read(&bak_path).unwrap();
     assert_eq!(
         Sha256::digest(&bak),
         original_hash,
-        ".bak must be byte-identical to the file as it was before the migrated save"
+        "the copy must be byte-identical to the file as it was before the migrated save"
     );
+    assert!(!dir.path().join("v1_favorite.vault.bak").exists(), "no plain .bak is left behind");
 }
 
 /// A `.bak` left over from an earlier session (e.g. a migration months ago)
@@ -263,11 +269,11 @@ fn migrated_save_replaces_a_stale_bak_from_an_earlier_session() {
     let dir = tempfile::tempdir().unwrap();
     let p = copy_fixture("v1_favorite.vault", &dir);
     let original_hash = Sha256::digest(std::fs::read(&p).unwrap());
-    let bak_path = dir.path().join("v1_favorite.vault.bak");
-    std::fs::write(&bak_path, b"stale .bak from an earlier migration cycle").unwrap();
 
     let mut v = vault::open(&p, FIXTURE_PW, None).unwrap();
     assert!(v.migrated, "fixture must actually migrate for this test to mean anything");
+    let bak_path = v.migration_backup_path().unwrap();
+    std::fs::write(&bak_path, b"stale copy from an earlier migration cycle").unwrap();
     vault::save(&mut v).unwrap();
     assert!(!v.migrated, "migrated must clear once the backing-up save has succeeded");
 
@@ -282,18 +288,23 @@ fn migrated_save_replaces_a_stale_bak_from_an_earlier_session() {
 fn change_password_on_a_migrated_vault_clears_migrated() {
     let dir = tempfile::tempdir().unwrap();
     let p = copy_fixture("v1_favorite.vault", &dir);
-    let bak_path = dir.path().join("v1_favorite.vault.bak");
+    let original = std::fs::read(&p).unwrap();
+    let transient_bak = dir.path().join("v1_favorite.vault.bak");
 
     let mut v = vault::open(&p, FIXTURE_PW, None).unwrap();
     assert!(v.migrated, "fixture must actually migrate for this test to mean anything");
+    let copy = v.migration_backup_path().unwrap();
     vault::change_password(&mut v, b"new-pw", None, KeyfileAction::Keep).unwrap();
     assert!(!v.migrated, "the migrated DB is on disk after change_password");
-    assert!(!bak_path.exists());
+    assert!(!transient_bak.exists(), "the password change removes its own .bak");
+    assert_eq!(std::fs::read(&copy).unwrap(), original, "the pre-migration copy is kept");
 
     vault::save(&mut v).unwrap();
-    assert!(
-        !bak_path.exists(),
-        "a later save must not take a pre-migration .bak of an already-migrated file"
+    assert!(!transient_bak.exists());
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        original,
+        "a later save must not replace the pre-migration copy with the migrated file"
     );
 }
 
@@ -304,9 +315,9 @@ fn second_save_after_migration_does_not_reclobber_bak() {
     let dir = tempfile::tempdir().unwrap();
     let p = copy_fixture("v1_favorite.vault", &dir);
     let original_hash = Sha256::digest(std::fs::read(&p).unwrap());
-    let bak_path = dir.path().join("v1_favorite.vault.bak");
 
     let mut v = vault::open(&p, FIXTURE_PW, None).unwrap();
+    let bak_path = v.migration_backup_path().unwrap();
     vault::save(&mut v).unwrap();
     assert!(!v.migrated, "migrated must clear once the backing-up save has succeeded");
     assert_eq!(Sha256::digest(std::fs::read(&bak_path).unwrap()), original_hash);
@@ -332,9 +343,9 @@ fn bak_after_migration_save_is_still_a_valid_v1_container() {
     let p = copy_fixture("v1_favorite.vault", &dir);
 
     let mut v = vault::open(&p, FIXTURE_PW, None).unwrap();
+    let bak_path = v.migration_backup_path().unwrap();
     vault::save(&mut v).unwrap();
 
-    let bak_path = dir.path().join("v1_favorite.vault.bak");
     let reopened = vault::open(&bak_path, FIXTURE_PW, None).unwrap();
     assert_eq!(reopened.header.version, 1, ".bak must be the untouched pre-migration v1 file");
     assert!(reopened.migrated, ".bak must still be legacy schema, i.e. genuinely pre-migration");
