@@ -257,7 +257,11 @@ pub fn field_value(entry_type: &str, f: &Field, flags: VaultFlags, p: &Pseudonym
         return None;
     }
     let v = f.value.as_deref().map(str::trim).filter(|v| !v.is_empty())?;
-    let out = if entry_type == "ssh_key" && f.template_id.is_none() && f.name == entries::SSH_HOST {
+    let out = if entry_type == "ssh_key"
+        && f.template_id.is_none()
+        && f.field_type != "url"
+        && f.name == entries::SSH_HOST
+    {
         ssh_host(v)?
     } else if f.field_type == "url" || f.template_id.as_deref() == Some(TPL_URL) {
         strip_url(v)
@@ -814,6 +818,11 @@ mod tests {
         let d = mk(&conn, "ssh_key", "Bastion", None, vec![nf(None, "Host", "deploy@Bastion.Example.net", false, "text")]);
         let json = serde_json::to_string(&to_mcp_entry(&d, false, NO_SHARE, &key(1))).unwrap();
         assert!(json.contains("bastion.example.net") && !json.contains("deploy"), "{json}");
+
+        // A URL-typed field named Host stays on the URL path: host only.
+        let u = mk(&conn, "ssh_key", "Portal", None, vec![nf(None, "Host", "https://portal.example.net/?invite=abc", false, "url")]);
+        let json = serde_json::to_string(&to_mcp_entry(&u, false, NO_SHARE, &key(1))).unwrap();
+        assert!(json.contains("portal.example.net") && !json.contains("invite"), "{json}");
         let on = serde_json::to_string(&to_mcp_entry(&e, false, SHARE, &key(1))).unwrap();
         assert!(on.contains("ci@example.net"), "{on}");
     }
