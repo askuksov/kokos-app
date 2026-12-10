@@ -333,17 +333,29 @@ fn ensure_fits(v: &OpenVault, max: u64) -> Result<()> {
     check_container_size(head.len(), u64::try_from(image).unwrap_or(0), max)
 }
 
-/// `<file>.bak-schema<from>`, kept within `MAX_FILE_NAME_BYTES`.
+/// `<file>.bak-schema<from>`, the file name's own bytes plus the suffix.
+/// Past `MAX_FILE_NAME_BYTES` the name is cut and a short hash of the whole
+/// original name keeps it apart from other vaults sharing the same start;
+/// the suffix always makes it differ from the vault's own name.
 fn migration_backup_name(path: &Path, from: u32) -> PathBuf {
+    use sha2::{Digest, Sha256};
     const MAX_FILE_NAME_BYTES: usize = 255;
     let suffix = format!(".bak-schema{from}");
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let room = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len());
-    let mut cut = name.len().min(room);
-    while !name.is_char_boundary(cut) {
+    let name = path.file_name().unwrap_or_default();
+    if name.as_encoded_bytes().len() + suffix.len() <= MAX_FILE_NAME_BYTES {
+        let mut bak = name.to_owned();
+        bak.push(&suffix);
+        return path.with_file_name(bak);
+    }
+    let digest = Sha256::digest(name.as_encoded_bytes());
+    let tag: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let tail = format!("-{tag}{suffix}");
+    let lossy = name.to_string_lossy();
+    let mut cut = lossy.len().min(MAX_FILE_NAME_BYTES.saturating_sub(tail.len()));
+    while !lossy.is_char_boundary(cut) {
         cut -= 1;
     }
-    path.with_file_name(format!("{}{suffix}", &name[..cut]))
+    path.with_file_name(format!("{}{tail}", &lossy[..cut]))
 }
 
 /// Takes the pre-migration copy once per session; see `save`.
@@ -889,6 +901,27 @@ mod tests {
         let name = bak.file_name().unwrap().to_str().unwrap();
         assert!(name.len() <= 255, "{} bytes", name.len());
         assert!(name.ends_with(".bak-schema9") && name.starts_with("жж"), "{name}");
+
+        // Two long names that share their start still get their own copies.
+        let other = format!("{}x.kokos", "ж".repeat(122));
+        assert_ne!(bak, migration_backup_name(&dir.join(other), 9));
+        // A name that already looks like a copy never maps onto itself.
+        let looks_like_copy = dir.join(format!("{}.bak-schema1", "a".repeat(243)));
+        assert_ne!(migration_backup_name(&looks_like_copy, 1), looks_like_copy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_backup_name_keeps_non_utf8_names_apart() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new("/vaults");
+        let a = dir.join(std::ffi::OsStr::from_bytes(b"vault\xff.kokos"));
+        let b = dir.join(std::ffi::OsStr::from_bytes(b"vault\xfe.kokos"));
+        assert_ne!(migration_backup_name(&a, 9), migration_backup_name(&b, 9));
+        assert_eq!(
+            migration_backup_name(&a, 9).file_name().unwrap().as_bytes(),
+            b"vault\xff.kokos.bak-schema9"
+        );
     }
 
     #[test]

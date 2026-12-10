@@ -253,7 +253,7 @@ pub(crate) const SUMMARY_COLS: &str = concat!("e.id, e.title, e.is_favorite, e.u
          AND ef.field_type <> 'otp'
          AND (ef.template_id IS NULL OR ef.template_id <> 'tpl_totp')
          AND (ef.field_type = 'secret' OR ef.is_protected = 1)
-         AND NOT (e.entry_type = 'ssh_key' AND ef.template_id IS NULL AND ef.name = 'Private key')
+         AND (e.entry_type <> 'ssh_key' OR (ef.template_id IS NULL AND ef.name = 'Passphrase'))
        ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1) AS password_field_id");
 
 pub(crate) fn map_summary(r: &rusqlite::Row) -> rusqlite::Result<EntrySummary> {
@@ -1828,16 +1828,21 @@ mod tests {
         assert_eq!(by_title("Otp C").password_field_id, None);
         assert_eq!(by_title("Protected D").password_field_id.as_deref(), Some(protected_d_id.as_str()));
 
-        // An SSH key's "password" is its passphrase, never the private key
-        // (SSH_PRIVATE_KEY, spelled out in SUMMARY_COLS).
+        // An SSH key's "password" is its passphrase (SSH_PASSPHRASE, spelled
+        // out in SUMMARY_COLS), never the private key or another secret.
         let ssh = create(&conn, NewEntry {
             title: "Key E".into(), folder_id: None, notes: None, entry_type: "ssh_key".into(),
             fields: default_fields("ssh_key"),
         }, 1000).unwrap();
         let passphrase_id = ssh.fields.iter().find(|f| f.name == SSH_PASSPHRASE).unwrap().id.clone();
+        let mut key_only_fields: Vec<NewField> =
+            default_fields("ssh_key").into_iter().filter(|f| f.name != SSH_PASSPHRASE).collect();
+        // A custom secret placed first is not the passphrase either.
+        key_only_fields.insert(0, NewField { template_id: None, name: "Deploy token".into(),
+            value: Some("tok".into()), is_protected: true, field_type: "secret".into() });
         let key_only = create(&conn, NewEntry {
             title: "Key F".into(), folder_id: None, notes: None, entry_type: "ssh_key".into(),
-            fields: default_fields("ssh_key").into_iter().filter(|f| f.name != SSH_PASSPHRASE).collect(),
+            fields: key_only_fields,
         }, 1000).unwrap();
         let all = list(&conn, View::All).unwrap();
         let by_title = |t: &str| all.iter().find(|e| e.title == t).unwrap();
