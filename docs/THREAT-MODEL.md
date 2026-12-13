@@ -95,7 +95,9 @@ and an easy trap for anyone adding a new command.
 
 - `kokos-core/src/crypto.rs`: Argon2id KDF (default params: 65536 KiB
   memory, time cost 3, parallelism 4 — validated range 1024–1,048,576 KiB /
-  1–100 iterations / parallelism ≥1) and XChaCha20-Poly1305 AEAD, no AAD.
+  1–100 iterations / parallelism ≥1 for reading a header, narrowed to
+  19,456–262,144 KiB / 2–10 iterations for a new vault by `validate_for_new`)
+  and XChaCha20-Poly1305 AEAD, no AAD.
   Keys are `Zeroizing<[u8; 32]>`. Known-answer tests cross-check both the KDF
   and the AEAD against independently-generated Go reference vectors, so a
   silent drift in algorithm, parameter mapping, or version would fail these
@@ -259,10 +261,15 @@ take/return raw `bytes: &[u8]` and build a `multipart/related` body around
 them with no encryption or decryption step in that file — the bytes handed
 to `reqwest` are exactly the ciphertext blob `vault::save` already produced.
 Reconciliation (`resolve_lww`, tie-broken by `rev` → `modified` →
-`device`, lexicographically) runs against the ordering triple
-(`OpenVault::sync_meta`) after the vault is already open and decrypted
-locally — a pre-decrypt step cannot perform last-writer-wins, so the
-comparison itself never touches plaintext either.
+`device`, lexicographically) compares the local ordering triple
+(`OpenVault::sync_meta`, read from the decrypted vault) with the Drive copy's
+triple, which is read from the file's Drive `appProperties` before anything is
+downloaded. The comparison never touches plaintext, but the remote triple is
+plaintext metadata that nothing authenticates: someone with write access to the
+Drive app folder can raise `rev` and make a device pull an older copy. The
+replaced local file is kept as `<vault>.conflict-r<rev>-<ts>.bak`
+(`commands.rs::backup_conflict_copy`), so the change is recoverable but not
+flagged.
 `src-tauri/src/sync_config.rs` persists only a Drive file id, revision
 number, and last-sync timestamp per vault (`sync.json`, 0600) — its own
 comment states it "never holds secrets"; OAuth tokens live in the OS
@@ -484,7 +491,7 @@ it inherits the ACL of the user profile directory) checks.
 
 | Risk | Boundary | Likelihood / impact | Mitigation | Status |
 |---|---|---|---|---|
-| Master-password brute force | Crypto core | Low likelihood (requires the vault file) / high impact | Argon2id, default 64 MiB memory / 3 iterations / parallelism 4, tunable up to 1 GiB memory / 100 iterations | Mitigated |
+| Master-password brute force | Crypto core | Low likelihood (requires the vault file) / high impact | Argon2id, 64 MiB memory / 3 iterations / parallelism 4 for new vaults (the app sends the defaults; `validate_for_new` accepts 19–256 MiB and 2–10 iterations) | Mitigated |
 | Crafted `.kokos` KDF cost bomb (DoS on open) | Crypto core / file format | Low likelihood (victim must open a hostile file) / low (transient hang, not compromise) | Open-time ceiling rejects an unauthenticated header asking for >256 MiB or >10 iterations *before* Argon2 runs (`Argon2Params::within_open_budget`), distinct from `validate()`'s wider create-time bounds (kept compatible with the reference implementation) | Mitigated |
 | Nonce reuse (AEAD) | Crypto core | Very low / high (nonce reuse breaks XChaCha20-Poly1305 confidentiality) | Fresh random 24-byte nonce generated on every `save`/`change_password`, never reused or derived | Mitigated |
 | Secret in logs/Debug output | Crypto core, KDBX parser, sync | Low / high | Hand-written redacting `Debug` impls on `OpenVault`, `PendingRestore`, `KdbxEntry`, `KdbxField`; TOTP/NMH host explicitly never logs | Mitigated |
@@ -496,7 +503,8 @@ it inherits the ACL of the user profile directory) checks.
 | Tampered or substituted AI model download | Local AI | Low / medium | Opt-in download from commit-pinned URLs; SHA-256 verified before the file is accepted, fail-closed with no temp left behind; 3 GiB size ceiling | Mitigated |
 | Vault secrets reaching the embedding index | Local AI | Low / high | Whitelist-only `embedding_input` (title, domain, folder, tags, entry type), pinned by a boundary test; vector sidecar AEAD-encrypted under a vault-key subkey, never synced | Mitigated |
 | AI output injecting values not present in an imported text file | Local AI | Medium / medium | Integrity guard accepts only verbatim spans of the source text; proposals are reviewed before being committed to the vault | Mitigated |
-| Sync server sees plaintext | Sync providers | Low / high | Only ciphertext bytes are ever handed to the Drive/folder transport; LWW reconcile runs post-decrypt, locally | Mitigated |
+| Sync server sees plaintext | Sync providers | Low / high | Only ciphertext bytes are ever handed to the Drive/folder transport; LWW reconcile runs locally and never on plaintext | Mitigated |
+| Rollback through forged Drive metadata | Sync providers | Low / medium (an older genuine copy replaces a newer one) | The replaced local file is kept as a `.conflict-…bak` copy; the remote revision in `appProperties` is not authenticated | Accepted residual |
 | Clipboard exposure | N/A (OS clipboard) | Medium / medium | Auto-clear after `clipboard_seconds` (default 30s, user-configurable), plus clear-on-exit; unconditional clear on read failure | Accepted residual |
 | Vault file stolen at rest | Crypto core / file format | Medium / high | File is fully AEAD-encrypted; header carries no secret material; atomic-save file permissions never widen (0600 for a new vault) | Mitigated |
 | Keychain re-prompt / ACL | macOS platform | High (dev builds) / low (annoyance, not a break) | Keychain ACL is pinned to the binary's code signature (see boundary 7); a stable code-signing identity for release builds avoids the re-prompt | Mitigated (dev-mode limitation documented, not fixed) |
