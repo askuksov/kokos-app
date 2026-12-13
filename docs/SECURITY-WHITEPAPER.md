@@ -1,6 +1,6 @@
 # Kokos Password Manager — Security Whitepaper
 
-_Last updated: 2026-12-12. Describes Kokos 0.4.0._
+_Last updated: 2026-12-13. Describes Kokos 0.4.0._
 
 This document explains how Kokos protects your vault: which keys exist, where
 they live, what is encrypted and with what, what can leave your device, and
@@ -26,7 +26,8 @@ anything that matters.
   clients ask the app; they never hold the vault or its key.
 - **No security through obscurity.** The code is public under the MIT License,
   and the vault's protection rests only on your master password and standard
-  primitives, never on the secrecy of the file format.
+  primitives, never on the secrecy of the file format. The format itself is
+  [published](FORMAT.md).
 
 ## 2. Architecture
 
@@ -65,6 +66,9 @@ version, flags (for example "a key file is required"), the optional password
 hint, the Argon2id parameters, the salt and the nonce. It contains no secret
 material. Everything else — every entry, field, folder, tag, attachment,
 password history and the vault's activity log — is in the encrypted body.
+The [file format specification](FORMAT.md) describes every byte of the header,
+the key derivation, the encryption and the database inside, with test vectors,
+so a vault can be read and written without Kokos.
 
 **Saving.** Each save encrypts the whole database again with a new nonce and
 writes it to a temporary file in the same folder, flushes it to disk, renames
