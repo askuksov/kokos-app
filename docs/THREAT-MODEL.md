@@ -299,9 +299,10 @@ synced folder — it has no encryption/decryption logic to check.
   export bundle (only live in the encrypted `.kokos` file).
 - `kokos-core/src/format/header.rs`: vault-file header parse — bounded reads
   via a `Reader` that checks slice bounds with `checked_add`/`.get(..)`
-  (no panics on a truncated/hostile header), capped at a 4096-byte read
-  window (`HEADER_READ_LIMIT`) so a malicious file can't force reading past
-  the header before the magic/version are even known.
+  (no panics on a truncated/hostile header). `read_header_only` reads at
+  most `HEADER_READ_LIMIT` bytes (the 80 fixed header bytes plus the largest
+  hint the `u16` length allows), so showing a hint never reads the whole
+  file; a full open is capped at 1 GiB (`MAX_VAULT_FILE_SIZE`).
 - `kokos-core/src/totp.rs`: `otpauth://` URI / bare-base32 parsing. Bad
   base32 is a typed `VaultError::TotpParse`, not a panic;
   `code_at` explicitly guards `period=0` (would divide by zero) and
@@ -492,7 +493,7 @@ it inherits the ACL of the user profile directory) checks.
 | Risk | Boundary | Likelihood / impact | Mitigation | Status |
 |---|---|---|---|---|
 | Master-password brute force | Crypto core | Low likelihood (requires the vault file) / high impact | Argon2id, 64 MiB memory / 3 iterations / parallelism 4 for new vaults (the app sends the defaults; `validate_for_new` accepts 19–256 MiB and 2–10 iterations) | Mitigated |
-| Crafted `.kokos` KDF cost bomb (DoS on open) | Crypto core / file format | Low likelihood (victim must open a hostile file) / low (transient hang, not compromise) | Open-time ceiling rejects an unauthenticated header asking for >256 MiB or >10 iterations *before* Argon2 runs (`Argon2Params::within_open_budget`), distinct from `validate()`'s wider create-time bounds (kept compatible with the reference implementation) | Mitigated |
+| Crafted `.kokos` KDF cost bomb (DoS on open) | Crypto core / file format | Low likelihood (victim must open a hostile file) / low (transient hang, not compromise) | Open-time ceiling rejects an unauthenticated header asking for >256 MiB or >10 iterations *before* Argon2 runs (`Argon2Params::within_open_budget`), on top of `validate()`'s wider general bounds; a new vault must also pass `validate_for_new` (at least 19 MiB and 2 iterations, at most the open ceiling). The format is specified in [FORMAT.md](FORMAT.md) | Mitigated |
 | Nonce reuse (AEAD) | Crypto core | Very low / high (nonce reuse breaks XChaCha20-Poly1305 confidentiality) | Fresh random 24-byte nonce generated on every `save`/`change_password`, never reused or derived | Mitigated |
 | Secret in logs/Debug output | Crypto core, KDBX parser, sync | Low / high | Hand-written redacting `Debug` impls on `OpenVault`, `PendingRestore`, `KdbxEntry`, `KdbxField`; TOTP/NMH host explicitly never logs | Mitigated |
 | Phishing via loose domain match | NMH | Medium / medium | Strict eTLD+1 equality (public suffix list), not a "last two labels" heuristic; backslash-authority spoof blocked; no https-to-http downgrade | Mitigated |
