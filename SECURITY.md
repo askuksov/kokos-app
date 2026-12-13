@@ -55,7 +55,8 @@ vulnerability surface this policy tracks.
 
 Other attacks by a same-user process ARE in scope: secrets at rest, secrets
 reaching logs or debug output, and whatever a same-user process can reach
-without the master password. See `docs/THREAT-MODEL.md` for the full model.
+without the master password. See `docs/THREAT-MODEL.md` for the full model, and
+`docs/SECURITY-WHITEPAPER.md` for a readable overview and the known limitations.
 
 ## Verifying a release
 

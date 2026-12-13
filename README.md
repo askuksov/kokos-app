@@ -122,6 +122,9 @@ needs an OAuth client of your own. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security and privacy
 
+- The [security whitepaper](docs/SECURITY-WHITEPAPER.md) explains how the vault
+  is encrypted, what can leave your device, and the known limitations. The
+  engineering detail is in the [threat model](docs/THREAT-MODEL.md).
 - Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
   Never in a public issue.
 - [PRIVACY.md](PRIVACY.md) lists every case in which Kokos sends data off your
