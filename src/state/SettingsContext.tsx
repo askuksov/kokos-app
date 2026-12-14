@@ -30,6 +30,9 @@ const DEFAULTS: Settings = {
   close_to_tray: true,
   lock_on_close: true,
   tray_intro_seen: false,
+  legacy_fast_unlock_purged: false,
+  legacy_fast_unlock_notice: false,
+  legacy_fast_unlock_blocked: false,
   generator: GENERATOR_DEFAULTS,
 };
 

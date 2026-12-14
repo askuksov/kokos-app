@@ -9,6 +9,7 @@ pub mod gdrive;
 mod icloud_macos;
 mod ipc_listener;
 mod keyring_store;
+mod legacy_fast_unlock;
 mod mcp;
 pub mod nmh;
 mod paths;
@@ -199,6 +200,7 @@ pub fn run() {
             text_import::ai_gen_model_download_status,
             commands::ai_text_import_commit,
             commands::keychain_has,
+            commands::dismiss_legacy_fast_unlock_notice,
             commands::keychain_unlock,
             commands::biometric_available,
             commands::biometric_enable,
@@ -257,6 +259,32 @@ pub fn run() {
                     paths::allow(&st.allowed_paths, p);
                 }
                 *st.restored_locked.lock().unwrap() = paths;
+            }
+
+            // Windows/Linux: master passwords saved for fast unlock by older
+            // versions are readable by any process of the user, so they are
+            // removed. Off the main thread: on Linux it waits on D-Bus.
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let st = app.state::<state::AppState>();
+                let purged = st.settings.lock().map(|s| s.legacy_fast_unlock_purged).unwrap_or(true);
+                if !purged {
+                    let handle = app.handle().clone();
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        let outcome = legacy_fast_unlock::purge();
+                        let st = handle.state::<state::AppState>();
+                        let notice = {
+                            let Ok(mut s) = st.settings.lock() else { return };
+                            settings::apply_purge(&mut s, outcome);
+                            let _ = settings::save(&dir, &s);
+                            s.legacy_fast_unlock_notice
+                        };
+                        if notice {
+                            let _ = handle.emit("legacy-fast-unlock-notice", ());
+                        }
+                    });
+                }
             }
 
             {

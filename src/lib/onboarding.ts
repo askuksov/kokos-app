@@ -74,6 +74,12 @@ export function stepTitleKey(step: OnboardingStep, isMac: boolean): string {
   return isMac && step.titleKeyMac ? step.titleKeyMac : step.titleKey;
 }
 
-export function doneCount(ctx: OnboardingCtx): number {
-  return ONBOARDING_STEPS.filter((s) => s.done(ctx)).length;
+/// Linux has no fast unlock: the system key store does not keep the master
+/// password from other programs, so the step is left out there.
+export function stepsFor(linux: boolean): OnboardingStep[] {
+  return linux ? ONBOARDING_STEPS.filter((s) => s.id !== "fastUnlock") : ONBOARDING_STEPS;
+}
+
+export function doneCount(ctx: OnboardingCtx, steps: OnboardingStep[] = ONBOARDING_STEPS): number {
+  return steps.filter((s) => s.done(ctx)).length;
 }

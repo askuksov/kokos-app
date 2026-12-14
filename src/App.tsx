@@ -15,6 +15,7 @@ import { NmhUnlock } from "./components/NmhUnlock";
 import { McpReview } from "./components/McpReview";
 import { McpIndicator } from "./components/McpIndicator";
 import { TrayIntro } from "./components/TrayIntro";
+import { LegacyFastUnlockNotice } from "./components/LegacyFastUnlockNotice";
 import { Topbar } from "./components/Topbar";
 import { lockAll } from "./ipc/commands";
 import { clearClipboard } from "./lib/clipboard";
@@ -101,6 +102,7 @@ export default function App() {
             <McpReview />
             <McpIndicator />
             <TrayIntro />
+            <LegacyFastUnlockNotice />
             <SettingsSaveError />
           </TabsProvider>
         </ClipboardProvider>

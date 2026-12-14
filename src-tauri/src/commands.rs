@@ -1259,11 +1259,18 @@ struct ReconcileOps {
 ///   vault again, so delete both.
 /// - password-only -> keep convenience alive: rewrite each copy that EXISTS
 ///   with the new password (Touch ID survives a rotation, no re-enroll).
-fn plan_reconcile(requires_keyfile: bool, has_keyring: bool, has_biometric: bool) -> ReconcileOps {
+/// - `plain_allowed` false (see `PLAIN_FAST_UNLOCK`) -> a plain copy left
+///   over from an older version is deleted, never rewritten.
+fn plan_reconcile(requires_keyfile: bool, has_keyring: bool, has_biometric: bool, plain_allowed: bool) -> ReconcileOps {
     if requires_keyfile {
         ReconcileOps { store_keyring: false, store_biometric: false, delete_keyring: true, delete_biometric: true }
     } else {
-        ReconcileOps { store_keyring: has_keyring, store_biometric: has_biometric, delete_keyring: false, delete_biometric: false }
+        ReconcileOps {
+            store_keyring: has_keyring && plain_allowed,
+            store_biometric: has_biometric,
+            delete_keyring: has_keyring && !plain_allowed,
+            delete_biometric: false,
+        }
     }
 }
 
@@ -1275,9 +1282,13 @@ fn plan_reconcile(requires_keyfile: bool, has_keyring: bool, has_biometric: bool
 /// Blocking; on Linux a locked keyring asks the user first.
 fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) -> bool {
     use crate::keyring_store::Presence;
-    let keyring = crate::keyring_store::probe(path);
+    // Off macOS a plain copy can only be one an older version left, and the
+    // startup purge removes those. Not probed here: on Windows the probe reads
+    // the secret, and a failure would ask the user to toggle a setting that
+    // does not exist there.
+    let keyring = if PLAIN_FAST_UNLOCK { crate::keyring_store::probe(path) } else { Presence::No };
     let has_biometric = crate::biometric_macos::has_biometric(path);
-    let ops = plan_reconcile(requires_keyfile, keyring == Presence::Yes, has_biometric);
+    let ops = plan_reconcile(requires_keyfile, keyring == Presence::Yes, has_biometric, PLAIN_FAST_UNLOCK);
     // Nothing is stored for an unknown copy: that could turn on a fast unlock
     // the user never enabled.
     let mut current = requires_keyfile || keyring != Presence::Unknown;
@@ -5788,6 +5799,9 @@ pub async fn nmh_grants_forget_origin(
 /// entry. Secret boundary: the password goes only to the OS keyring.
 #[tauri::command]
 pub async fn keychain_enable(state: State<'_, AppState>, master_password: String) -> CmdResult<()> {
+    if !PLAIN_FAST_UNLOCK {
+        return Err("fast_unlock_unsupported_platform".to_string());
+    }
     let (id, path, requires_keyfile) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let id = resolve_vault_id(&reg, None)?;
@@ -5876,7 +5890,7 @@ pub async fn keychain_disable(state: State<'_, AppState>) -> CmdResult<()> {
 /// on Linux the probe waits for a D-Bus reply.
 #[tauri::command]
 pub async fn keychain_has(state: State<'_, AppState>, path: String) -> CmdResult<bool> {
-    if !crate::paths::is_allowed(&state.allowed_paths, &path) {
+    if !PLAIN_FAST_UNLOCK || !crate::paths::is_allowed(&state.allowed_paths, &path) {
         return Ok(false);
     }
     tauri::async_runtime::spawn_blocking(move || crate::keyring_store::has(&path))
@@ -5898,6 +5912,10 @@ pub async fn keychain_unlock(
     use tauri::Emitter;
     if !crate::paths::is_allowed(&state.allowed_paths, &path) {
         return Err(VaultError::PathNotAllowed.to_string());
+    }
+    if !PLAIN_FAST_UNLOCK {
+        // A copy an older version saved here is never read.
+        return Err("fast_unlock_read_failed".to_string());
     }
     {
         let reg = state.sessions.lock().map_err(|e| e.to_string())?;
@@ -5968,12 +5986,32 @@ pub async fn keychain_unlock(
     Ok(result)
 }
 
+/// The user closed the notice that saved master passwords were removed.
+#[tauri::command]
+pub fn dismiss_legacy_fast_unlock_notice(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    use tauri::Manager;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let mut s = state.settings.lock().map_err(|e| e.to_string())?;
+    if s.legacy_fast_unlock_notice || s.legacy_fast_unlock_blocked {
+        s.legacy_fast_unlock_notice = false;
+        s.legacy_fast_unlock_blocked = false;
+        crate::settings::save(&dir, &s).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Hardware + enrollment probe (never prompts) — lets Settings and
 /// the Lock screen decide whether to offer Touch ID at all.
 #[tauri::command]
 pub fn biometric_available() -> CmdResult<bool> {
     Ok(crate::biometric_macos::is_biometric_available())
 }
+
+/// Whether the master password may be saved in the OS keyring without a
+/// gate. Only on macOS, where the Keychain item is bound to the app's code
+/// signature; the Windows Credential Manager and the Linux Secret Service let
+/// any process of the user read it without asking.
+const PLAIN_FAST_UNLOCK: bool = cfg!(target_os = "macos");
 
 /// Fast-unlock stores only the master password; a key-file vault also needs
 /// the key file to open, so a stored copy could never unlock it. Refuse to
@@ -7978,14 +8016,14 @@ mod tests {
 
     #[test]
     fn reconcile_password_only_rewrites_only_present_copies() {
-        let ops = plan_reconcile(false, true, true);
+        let ops = plan_reconcile(false, true, true, true);
         assert!(ops.store_keyring && ops.store_biometric);
         assert!(!ops.delete_keyring && !ops.delete_biometric);
 
-        let ops = plan_reconcile(false, false, true);
+        let ops = plan_reconcile(false, false, true, true);
         assert!(!ops.store_keyring && ops.store_biometric);
 
-        let ops = plan_reconcile(false, false, false);
+        let ops = plan_reconcile(false, false, false, true);
         assert!(!ops.store_keyring && !ops.store_biometric);
         assert!(!ops.delete_keyring && !ops.delete_biometric);
     }
@@ -8007,8 +8045,22 @@ mod tests {
     }
 
     #[test]
+    fn plain_copy_is_never_rewritten_off_macos() {
+        let ops = plan_reconcile(false, true, false, false);
+        assert!(!ops.store_keyring, "no new plain copy where it is not allowed");
+        assert!(ops.delete_keyring, "a leftover plain copy is removed instead");
+        let ops = plan_reconcile(false, false, false, false);
+        assert!(!ops.store_keyring && !ops.delete_keyring);
+    }
+
+    #[test]
+    fn plain_fast_unlock_only_on_macos() {
+        assert_eq!(super::PLAIN_FAST_UNLOCK, cfg!(target_os = "macos"));
+    }
+
+    #[test]
     fn reconcile_keyfile_required_deletes_both_and_stores_neither() {
-        let ops = plan_reconcile(true, true, true);
+        let ops = plan_reconcile(true, true, true, true);
         assert!(ops.delete_keyring && ops.delete_biometric);
         assert!(!ops.store_keyring && !ops.store_biometric);
     }
