@@ -281,12 +281,16 @@ export type Settings = {
   close_to_tray: boolean;
   lock_on_close: boolean;
   tray_intro_seen: boolean;
+  legacy_fast_unlock_purged: boolean;
+  legacy_fast_unlock_notice: boolean;
+  legacy_fast_unlock_blocked: boolean;
   generator: GeneratorSettings;
 };
 export const getSettings = () => invoke<Settings>("get_settings");
 export const setSettings = (settings: Settings) => invoke<void>("set_settings", { settings });
 export const appVersion = () => invoke<string>("app_version");
 export const trayHideWindow = () => invoke<void>("tray_hide_window");
+export const dismissLegacyFastUnlockNotice = () => invoke<void>("dismiss_legacy_fast_unlock_notice");
 export const traySupported = () => invoke<boolean>("tray_supported");
 export const appQuit = () => invoke<void>("app_quit");
 
