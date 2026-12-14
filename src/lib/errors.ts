@@ -5,6 +5,7 @@ const ERROR_TOKENS: ReadonlyArray<readonly [string, string]> = [
   ["biometric_store_failed", "errors.biometricStoreFailed"],
   ["fast_unlock_keyfile_unsupported", "errors.fastUnlockKeyfileUnsupported"],
   ["fast_unlock_store_failed", "errors.fastUnlockStoreFailed"],
+  ["fast_unlock_unsupported_platform", "errors.fastUnlockUnsupportedPlatform"],
   ["fast_unlock_read_failed", "errors.fastUnlockReadFailed"],
   ["gdrive_token_store_failed", "errors.gdriveTokenStoreFailed"],
   ["schema_version_invalid", "errors.schemaVersionInvalid"],

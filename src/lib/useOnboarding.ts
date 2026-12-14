@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { biometricHas, keychainHas, nmhStatus, syncStatus } from "../ipc/commands";
 import type { SyncStatusInfo } from "../ipc/types";
-import { IS_MAC } from "./platform";
+import { IS_LINUX, IS_MAC } from "./platform";
 import { useSettings } from "../state/SettingsContext";
 import { useVault } from "../state/VaultContext";
 import type { SettingsTab } from "../state/VaultContext";
-import { ONBOARDING_STEPS, doneCount } from "./onboarding";
+import { doneCount, stepsFor } from "./onboarding";
 import type { OnboardingCtx } from "./onboarding";
+
+const STEPS = stepsFor(IS_LINUX);
 
 type Probe = {
   nmh: OnboardingCtx["nmh"];
@@ -64,9 +66,9 @@ export function useOnboarding() {
   return {
     visible,
     collapsed: settings.onboarding_collapsed,
-    steps: ONBOARDING_STEPS.map((step) => ({ step, done: step.done(ctx) })),
-    done: doneCount(ctx),
-    total: ONBOARDING_STEPS.length,
+    steps: STEPS.map((step) => ({ step, done: step.done(ctx) })),
+    done: doneCount(ctx, STEPS),
+    total: STEPS.length,
     isMac: IS_MAC,
     setCollapsed: (v: boolean) => void update({ onboarding_collapsed: v }),
     dismiss: () => void update({ onboarding_dismissed: true }),

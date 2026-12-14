@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::legacy_fast_unlock::PurgeOutcome;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -61,6 +63,16 @@ pub struct Settings {
     /// The one-time "Kokos keeps running in the tray" dialog was answered
     /// with "Hide to tray". Backend-written by `tray_hide_window`.
     pub tray_intro_seen: bool,
+    /// Windows/Linux: every master password saved for fast unlock by an
+    /// older version has been removed (`legacy_fast_unlock::purge`).
+    /// Backend-written.
+    pub legacy_fast_unlock_purged: bool,
+    /// The purge removed something and the user has not dismissed the notice
+    /// saying so yet. Backend-written.
+    pub legacy_fast_unlock_notice: bool,
+    /// The store asked to confirm a deletion, so an entry is left for the user
+    /// to remove. Backend-written.
+    pub legacy_fast_unlock_blocked: bool,
     /// The generator's last used options. The in-app generator starts from
     /// them, and a browser extension asking for a password without options
     /// gets one made with them. A malformed value falls back to the defaults
@@ -183,6 +195,9 @@ impl Default for Settings {
             close_to_tray: true,
             lock_on_close: true,
             tray_intro_seen: false,
+            legacy_fast_unlock_purged: false,
+            legacy_fast_unlock_notice: false,
+            legacy_fast_unlock_blocked: false,
             generator: GeneratorSettings::default(),
         }
     }
@@ -220,7 +235,8 @@ pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
 /// direct flip here would bypass that audit.
 /// `onboarding_eligible`/`onboarding_backup_done`/`onboarding_import_done` are
 /// observations the backend makes, so the WebView cannot forge them, and so is
-/// `tray_intro_seen` (set by `tray_hide_window`); the other
+/// `tray_intro_seen` (set by `tray_hide_window`) and the
+/// `legacy_fast_unlock_*` flags (set by the startup purge); the other
 /// `onboarding_*` fields are plain user choices and stay editable.
 /// Everything else stays user-editable.
 pub fn preserve_backend_managed(incoming: &mut Settings, cached: &Settings) {
@@ -232,6 +248,24 @@ pub fn preserve_backend_managed(incoming: &mut Settings, cached: &Settings) {
     incoming.onboarding_backup_done = cached.onboarding_backup_done;
     incoming.onboarding_import_done = cached.onboarding_import_done;
     incoming.tray_intro_seen = cached.tray_intro_seen;
+    incoming.legacy_fast_unlock_purged = cached.legacy_fast_unlock_purged;
+    incoming.legacy_fast_unlock_notice = cached.legacy_fast_unlock_notice;
+    incoming.legacy_fast_unlock_blocked = cached.legacy_fast_unlock_blocked;
+}
+
+/// Records a purge run. The purge counts as done only once nothing may be
+/// left; a notice raised by an earlier run stays until the user dismisses it.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn apply_purge(s: &mut Settings, outcome: PurgeOutcome) {
+    if outcome.removed > 0 || outcome.blocked {
+        s.legacy_fast_unlock_notice = true;
+    }
+    if outcome.blocked {
+        s.legacy_fast_unlock_blocked = true;
+    }
+    if !outcome.pending {
+        s.legacy_fast_unlock_purged = true;
+    }
 }
 
 /// A one-shot event the getting-started card has no live state to query for.
@@ -418,6 +452,51 @@ mod tests {
         assert_eq!(incoming.open_vaults, vec!["/x/a.kokos".to_string()]);
         assert_eq!(incoming.active_vault.as_deref(), Some("/x/a.kokos"));
         assert_eq!(incoming.lang, "ru");
+    }
+
+    #[test]
+    fn preserve_backend_managed_locks_legacy_fast_unlock_flags() {
+        let mut cached = Settings::default();
+        cached.legacy_fast_unlock_purged = true;
+        cached.legacy_fast_unlock_notice = true;
+        let mut incoming = Settings::default();
+        preserve_backend_managed(&mut incoming, &cached);
+        assert!(incoming.legacy_fast_unlock_purged);
+        assert!(incoming.legacy_fast_unlock_notice);
+    }
+
+    #[test]
+    fn pending_purge_keeps_flag_unset() {
+        let mut s = Settings::default();
+        apply_purge(&mut s, PurgeOutcome { removed: 1, pending: true, blocked: false });
+        assert!(!s.legacy_fast_unlock_purged);
+        assert!(s.legacy_fast_unlock_notice);
+    }
+
+    #[test]
+    fn finished_purge_sets_flag() {
+        let mut s = Settings::default();
+        apply_purge(&mut s, PurgeOutcome { removed: 0, pending: false, blocked: false });
+        assert!(s.legacy_fast_unlock_purged);
+        assert!(!s.legacy_fast_unlock_notice);
+    }
+
+    #[test]
+    fn blocked_delete_raises_the_manual_notice() {
+        let mut s = Settings::default();
+        apply_purge(&mut s, PurgeOutcome { removed: 0, pending: true, blocked: true });
+        assert!(s.legacy_fast_unlock_notice);
+        assert!(s.legacy_fast_unlock_blocked);
+        assert!(!s.legacy_fast_unlock_purged);
+    }
+
+    #[test]
+    fn a_later_empty_run_keeps_the_notice() {
+        let mut s = Settings::default();
+        apply_purge(&mut s, PurgeOutcome { removed: 2, pending: true, blocked: false });
+        apply_purge(&mut s, PurgeOutcome { removed: 0, pending: false, blocked: false });
+        assert!(s.legacy_fast_unlock_purged);
+        assert!(s.legacy_fast_unlock_notice, "the notice waits until the user dismisses it");
     }
 
     #[test]

@@ -97,7 +97,7 @@ pub fn run(mode: Mode) -> i32 {
 
 /// No installer calls the cleanup flags outside Windows, so both are no-ops.
 #[cfg(not(windows))]
-mod platform {
+pub(crate) mod platform {
     use crate::nmh::manifest::Browser;
 
     pub type Target = Vec<u16>;
@@ -122,7 +122,7 @@ mod platform {
 #[cfg(windows)]
 /// Windows: the credential store via `CredEnumerateW`/`CredDeleteW`, and the
 /// browser registration via `nmh::manifest`.
-mod platform {
+pub(crate) mod platform {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 

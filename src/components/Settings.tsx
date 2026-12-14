@@ -6,7 +6,7 @@ import { useSettings } from "../state/SettingsContext";
 import { useT, useTn } from "../state/LangContext";
 import { errorMessage } from "../lib/errors";
 import { formatDateTimeSec } from "../lib/format";
-import { IS_MAC, IS_WINDOWS } from "../lib/platform";
+import { IS_LINUX, IS_MAC, IS_WINDOWS } from "../lib/platform";
 import { TraySettings } from "./TraySettings";
 import {
   keychainHas,
@@ -447,7 +447,7 @@ export function Settings() {
       return;
     }
     let ignore = false;
-    Promise.allSettled([keychainHas(p), biometricHas(p), biometricAvailable()]).then(
+    Promise.allSettled([IS_MAC ? keychainHas(p) : Promise.resolve(false), biometricHas(p), biometricAvailable()]).then(
       ([khR, bhR, avR]) => {
         if (ignore) return;
         const kh = khR.status === "fulfilled" && khR.value;
@@ -1755,7 +1755,7 @@ export function Settings() {
                 {t(IS_MAC ? "settings.storageHintMac" : IS_WINDOWS ? "settings.storageHintWindows" : "settings.storageHintLinux")}
               </span>
             </div>
-            {requiresKeyfile ? (
+            {IS_LINUX ? null : requiresKeyfile ? (
               <span className="kv-settings-row-hint">{t("settings.storageKeyfileUnsupported")}</span>
             ) : (
               <span className="kv-settings-select-wrap">
@@ -1767,7 +1767,7 @@ export function Settings() {
                   onChange={(e) => onSelectStorage(e.target.value as StorageMode)}
                 >
                   <option value="off">{t("common.off")}</option>
-                  <option value="password">{t("settings.storagePassword")}</option>
+                  {IS_MAC && <option value="password">{t("settings.storagePassword")}</option>}
                   {available && <option value="touchid">{t("settings.storageTouchId")}</option>}
                 </select>
               </span>
@@ -1827,7 +1827,9 @@ export function Settings() {
               {error}
             </p>
           )}
-          <p className="kv-settings-warn">{t(IS_MAC ? "settings.storageWarningMac" : "settings.storageWarning")}</p>
+          {!IS_LINUX && (
+            <p className="kv-settings-warn">{t(IS_MAC ? "settings.storageWarningMac" : "settings.storageWarning")}</p>
+          )}
 
           <div className="kv-settings-row">
             <div className="kv-settings-row-text">

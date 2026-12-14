@@ -11,6 +11,8 @@ export const MENU_CLOSE_VAULT = "menu-close-vault";
 export const MENU_LOCK_ALL = "menu-lock-all";
 
 export const TRAY_CLOSE_INTRO = "tray-close-intro";
+
+export const LEGACY_FAST_UNLOCK_NOTICE = "legacy-fast-unlock-notice";
 export const TRAY_OPEN_SETTINGS = "tray-open-settings";
 export const TRAY_FOCUS_VAULT = "tray-focus-vault";
 
