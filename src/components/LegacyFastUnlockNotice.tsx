@@ -6,6 +6,7 @@ import { useSettings } from "../state/SettingsContext";
 import { biometricAvailable, dismissLegacyFastUnlockNotice } from "../ipc/commands";
 import { LEGACY_FAST_UNLOCK_NOTICE } from "../lib/events";
 import { IS_WINDOWS } from "../lib/platform";
+import "./LegacyFastUnlockNotice.css";
 
 /**
  * Tells the user, once, that the master passwords an older version saved for
@@ -77,8 +78,10 @@ export function LegacyFastUnlockNotice() {
           <h2 id={titleId}>{t("legacyFastUnlock.title")}</h2>
         </div>
         <div className="kv-modal-body">
-          <p>{t(settings.legacy_fast_unlock_blocked ? "legacyFastUnlock.blocked" : "legacyFastUnlock.removed")}</p>
-          <p>{t(next)}</p>
+          <p className="kv-legacy-notice-line">
+            {t(settings.legacy_fast_unlock_blocked ? "legacyFastUnlock.blocked" : "legacyFastUnlock.removed")}
+          </p>
+          <p className="kv-legacy-notice-line">{t(next)}</p>
         </div>
         <div className="kv-modal-footer">
           <button type="button" className="kv-btn is-primary" onClick={close}>
