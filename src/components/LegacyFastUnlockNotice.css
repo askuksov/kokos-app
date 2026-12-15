@@ -1,0 +1,18 @@
+.kv-legacy-notice-line {
+  padding: 6px 18px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-1);
+}
+
+.kv-legacy-notice-line + .kv-legacy-notice-line {
+  padding-top: 0;
+}
+
+.kv-legacy-notice-line:first-child {
+  padding-top: 12px;
+}
+
+.kv-legacy-notice-line:last-child {
+  padding-bottom: 12px;
+}
