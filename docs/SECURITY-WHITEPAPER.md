@@ -102,17 +102,23 @@ below 19 MiB and 2 iterations or above that ceiling.
 - **Failed unlocks.** The app counts failed attempts on each vault and writes
   the count into the vault's activity log at the next successful unlock.
 
-**Convenience unlock.** If you turn it on, the master password is stored in the
-operating system's credential store:
+**Convenience unlock.** If you turn it on, the master password is stored on
+this device, protected by the operating system:
 
 - **macOS:** the Keychain, with access tied to the app's code signature. With
   Touch ID, a separate Keychain item that the system releases only after a
   fingerprint match with the currently enrolled fingers; it never syncs to
   iCloud and is destroyed if the Mac's login password is removed. Every Touch ID
   failure looks the same to the caller.
-- **Windows:** Credential Manager. **Linux:** the Secret Service (for example
-  GNOME Keyring or KWallet). On both, any program running as your user can
-  usually read the stored item (section 10).
+- **Windows:** Windows Hello. Each vault gets its own Windows Hello key, held
+  by Windows (in the TPM where there is one). The master password is sealed
+  with a key derived from that key's signature, which Windows gives out only
+  after you pass Windows Hello (face, fingerprint or PIN); Credential Manager
+  holds only the sealed copy. Windows Hello does not work over Remote Desktop.
+- **Linux:** not available. The Secret Service (for example GNOME Keyring or
+  KWallet) lets any program running as your user read a stored item while the
+  keyring is unlocked, so Kokos does not store the master password there.
+  Copies saved by older versions are deleted at startup, on Windows too.
 
 ## 5. The browser extension
 
@@ -229,8 +235,9 @@ information.
 
 1. **No protection against malware running as you.** While a vault is
    unlocked, its key and contents are in the app's memory. A program running
-   under your user account can read that memory, the vault file, and on Windows
-   and Linux the saved master password if you turned on convenience unlock.
+   under your user account can read that memory and the vault file, and on
+   Windows it can raise a Windows Hello prompt for the Kokos key: if you confirm
+   a prompt you did not expect, it gets the master password.
    Kokos's protections are for the vault at rest, a stolen locked device and a
    copy of the file; a compromised account is the operating system's problem,
    and no application can fully solve it.
