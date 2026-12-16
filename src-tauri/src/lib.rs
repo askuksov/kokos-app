@@ -6,6 +6,7 @@ mod biometric_macos;
 mod commands;
 mod device;
 pub mod gdrive;
+mod hello_blob;
 mod icloud_macos;
 mod ipc_listener;
 mod keyring_store;

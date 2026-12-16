@@ -66,6 +66,10 @@ open = "5"
 base64 = "0.22"
 urlencoding = "2"
 sha2 = "0.10"
+# Windows Hello: the master password is sealed under a key derived from a
+# Hello signature (`hello_blob.rs`). Same cipher as kokos-core.
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 # getpeereid(2) for the native-messaging socket peer-uid gate (layer A).
