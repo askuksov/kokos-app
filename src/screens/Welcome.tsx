@@ -24,6 +24,7 @@ import { useT } from "../state/LangContext";
 import { PasswordField } from "../components/PasswordField";
 import { fileBasename, tildify } from "../lib/format";
 import { errorMessage, keepsSavedPassword } from "../lib/errors";
+import { IS_WINDOWS } from "../lib/platform";
 import { RestoreWizard } from "./RestoreWizard";
 import kokosLogo from "../assets/kokos-logo.png";
 import { IconSvg } from "../components/IconSvg";
@@ -441,7 +442,7 @@ export function WelcomeScreen() {
                   onClick={onTouchIdUnlock}
                   disabled={busy || asking}
                 >
-                  {t("common.unlockTouchId")}
+                  {t(IS_WINDOWS ? "common.unlockHello" : "common.unlockTouchId")}
                 </button>
               )}
               {pending.kind === "open" && pendingHasSaved && !openRequiresKeyfile && (

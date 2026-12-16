@@ -5,7 +5,7 @@ import "./GettingStarted.css";
 
 export function GettingStarted({ onboarding }: { onboarding: Onboarding }) {
   const t = useT();
-  const { collapsed, steps, done, total, isMac, setCollapsed, dismiss, deferSync, goTo } = onboarding;
+  const { collapsed, steps, done, total, isMac, isWindows, setCollapsed, dismiss, deferSync, goTo } = onboarding;
   const progress = t("onboarding.progress", { done, total });
 
   if (collapsed) {
@@ -48,7 +48,7 @@ export function GettingStarted({ onboarding }: { onboarding: Onboarding }) {
 
       <ul className="kv-onboarding-steps">
         {steps.map(({ step, done: stepDone }) => {
-          const title = t(stepTitleKey(step, isMac));
+          const title = t(stepTitleKey(step, isMac, isWindows));
           return (
             <li key={step.id} className={"kv-onboarding-step" + (stepDone ? " is-done" : "")}>
               <span role="checkbox" aria-checked={stepDone} aria-disabled="true" aria-label={title}>

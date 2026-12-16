@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { biometricHas, keychainHas, nmhStatus, syncStatus } from "../ipc/commands";
 import type { SyncStatusInfo } from "../ipc/types";
-import { IS_LINUX, IS_MAC } from "./platform";
+import { IS_LINUX, IS_MAC, IS_WINDOWS } from "./platform";
 import { useSettings } from "../state/SettingsContext";
 import { useVault } from "../state/VaultContext";
 import type { SettingsTab } from "../state/VaultContext";
@@ -70,6 +70,7 @@ export function useOnboarding() {
     done: doneCount(ctx, STEPS),
     total: STEPS.length,
     isMac: IS_MAC,
+    isWindows: IS_WINDOWS,
     setCollapsed: (v: boolean) => void update({ onboarding_collapsed: v }),
     dismiss: () => void update({ onboarding_dismissed: true }),
     deferSync: () => void update({ onboarding_sync_deferred: true }),

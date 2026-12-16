@@ -1,8 +1,10 @@
 import type { TFn } from "./i18n";
+import { IS_WINDOWS } from "./platform";
 
 const ERROR_TOKENS: ReadonlyArray<readonly [string, string]> = [
   ["biometric_unsupported_build", "settings.touchIdUnsupportedBuild"],
-  ["biometric_store_failed", "errors.biometricStoreFailed"],
+  ["biometric_store_failed", IS_WINDOWS ? "errors.helloStoreFailed" : "errors.biometricStoreFailed"],
+  ["biometric_unlock_failed", IS_WINDOWS ? "errors.helloUnlockFailed" : "errors.touchIdUnlockFailed"],
   ["fast_unlock_keyfile_unsupported", "errors.fastUnlockKeyfileUnsupported"],
   ["fast_unlock_store_failed", "errors.fastUnlockStoreFailed"],
   ["fast_unlock_unsupported_platform", "errors.fastUnlockUnsupportedPlatform"],

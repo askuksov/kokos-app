@@ -291,6 +291,11 @@ export function Settings() {
 
   const [mode, setMode] = useState<StorageMode>("off");
   const [available, setAvailable] = useState(false);
+  // A master-password change could not re-seal the fast-unlock copy. On
+  // Windows the old copy is then removed, so the setting reads Off.
+  const staleKey = IS_WINDOWS ? "errors.helloStale" : "errors.fastUnlockStale";
+  // The availability probe answered: until then "not set up" would flash.
+  const [availableKnown, setAvailableKnown] = useState(false);
   const [pending, setPending] = useState<"password" | "touchid" | null>(null);
   const [pw, setPw] = useState("");
   const [confirmingOff, setConfirmingOff] = useState(false);
@@ -455,6 +460,7 @@ export function Settings() {
         const av = avR.status === "fulfilled" && avR.value;
         setMode(bh ? "touchid" : kh ? "password" : "off");
         setAvailable(av);
+        setAvailableKnown(true);
       },
     );
     return () => {
@@ -708,7 +714,7 @@ export function Settings() {
       }
 
 
-      if (!fastUnlockCurrent) setError(t(kfAction === "set" ? "errors.fastUnlockLeftover" : "errors.fastUnlockStale"));
+      if (!fastUnlockCurrent) setError(t(kfAction === "set" ? "errors.fastUnlockLeftover" : staleKey));
       setKfAction(null);
       setKfCurPw("");
       setKfCurKeyfile(null);
@@ -794,7 +800,7 @@ export function Settings() {
       }
 
       onMpClose();
-      if (!fastUnlockCurrent) setError(t(requiresKeyfile ? "errors.fastUnlockLeftover" : "errors.fastUnlockStale"));
+      if (!fastUnlockCurrent) setError(t(requiresKeyfile ? "errors.fastUnlockLeftover" : staleKey));
       setKfReload((n) => n + 1);
       setHeaderReload((n) => n + 1);
       setAuditReload((n) => n + 1);
@@ -1768,11 +1774,18 @@ export function Settings() {
                 >
                   <option value="off">{t("common.off")}</option>
                   {IS_MAC && <option value="password">{t("settings.storagePassword")}</option>}
-                  {available && <option value="touchid">{t("settings.storageTouchId")}</option>}
+                  {/* Shown while on even where the gate is out of reach (Windows
+                      Hello over Remote Desktop), so it can still be turned off. */}
+                  {(available || mode === "touchid") && (
+                    <option value="touchid">{t(IS_WINDOWS ? "settings.storageHello" : "settings.storageTouchId")}</option>
+                  )}
                 </select>
               </span>
             )}
           </div>
+          {IS_WINDOWS && availableKnown && !available && mode !== "touchid" && !requiresKeyfile && (
+            <p className="kv-settings-row-hint">{t("settings.helloUnavailable")}</p>
+          )}
           {confirmingOff && (
             <div
               style={{ display: "flex", justifyContent: "flex-end", gap: 8, padding: "10px 4px" }}
@@ -1828,7 +1841,9 @@ export function Settings() {
             </p>
           )}
           {!IS_LINUX && (
-            <p className="kv-settings-warn">{t(IS_MAC ? "settings.storageWarningMac" : "settings.storageWarning")}</p>
+            <p className="kv-settings-warn">
+              {t(IS_MAC ? "settings.storageWarningMac" : IS_WINDOWS ? "settings.storageWarningWindows" : "settings.storageWarning")}
+            </p>
           )}
 
           <div className="kv-settings-row">
