@@ -46,7 +46,7 @@ interface. It runs on macOS, Linux and Windows.
   one-time codes or card data, and every change waits for your approval in the
   app. See [docs/ai-assistant.md](docs/ai-assistant.md).
 - **Auto-lock and clipboard auto-clear.** Optional Touch ID or keychain unlock
-  on macOS.
+  on macOS, and Windows Hello on Windows.
 
 <p align="center">
 <picture>
