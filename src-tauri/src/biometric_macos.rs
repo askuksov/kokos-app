@@ -196,10 +196,10 @@ fn store_error_message(code: i32) -> String {
 #[cfg(target_os = "macos")]
 pub fn unlock_biometric(path: &str) -> Result<String, String> {
     let options = PasswordOptions::new_generic_password(SERVICE, &account(path));
-    let bytes = generic_password(options).map_err(|_| "biometric unlock failed".to_string())?;
+    let bytes = generic_password(options).map_err(|_| crate::gated_unlock::UNLOCK_FAILED.to_string())?;
     String::from_utf8(bytes).map_err(|e| {
         let _ = Zeroizing::new(e.into_bytes());
-        "biometric unlock failed".to_string()
+        crate::gated_unlock::UNLOCK_FAILED.to_string()
     })
 }
 
