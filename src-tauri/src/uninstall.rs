@@ -51,8 +51,20 @@ where
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows backend calls it
 pub fn is_kokos_credential(target: &str, user: &str, comment: &str) -> bool {
     !user.is_empty()
-        && target == format!("{user}.{}", crate::keyring_store::SERVICE)
+        && [crate::keyring_store::SERVICE, crate::hello_windows::SERVICE]
+            .iter()
+            .any(|service| target == format!("{user}.{service}"))
         && comment.starts_with("keyring v")
+}
+
+/// The account of a Windows Hello blob credential, whose Hello key the purge
+/// deletes too. `None` for any other credential of ours.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows backend calls it
+pub fn hello_account(target: &str) -> Option<&str> {
+    target
+        .strip_suffix(crate::hello_windows::SERVICE)
+        .and_then(|t| t.strip_suffix('.'))
+        .filter(|a| !a.is_empty())
 }
 
 pub fn scan_exit_code<T>(credentials: &Result<Vec<T>, u32>, browsers: &[Browser]) -> i32 {
@@ -82,7 +94,9 @@ pub fn run(mode: Mode) -> i32 {
             let mut failures = match &credentials {
                 Ok(targets) => targets
                     .iter()
-                    .filter(|t| platform::delete_credential(t).is_err())
+                    // The Hello key first: a blob left behind still leads a
+                    // later purge to its key.
+                    .filter(|t| platform::delete_hello_key(t).is_err() || platform::delete_credential(t).is_err())
                     .count(),
                 Err(_) => 1,
             };
@@ -107,6 +121,10 @@ pub(crate) mod platform {
     }
 
     pub fn delete_credential(_target: &Target) -> Result<(), u32> {
+        Ok(())
+    }
+
+    pub fn delete_hello_key(_target: &Target) -> Result<(), String> {
         Ok(())
     }
 
@@ -191,6 +209,15 @@ pub(crate) mod platform {
         Ok(())
     }
 
+    /// The Windows Hello key behind a Hello blob credential; nothing for any
+    /// other credential.
+    pub fn delete_hello_key(target: &Target) -> Result<(), String> {
+        match super::hello_account(&lossy(target)) {
+            Some(account) => crate::hello_windows::delete_key_of(account),
+            None => Ok(()),
+        }
+    }
+
     pub fn registered_browsers() -> Vec<Browser> {
         // `is_installed` reads the registry here and ignores `home`, so a
         // missing APPDATA must not hide a registered browser.
@@ -271,6 +298,19 @@ mod tests {
             r"C:\a.kokos",
             "keyring v3.6.3",
         ));
+    }
+
+    #[test]
+    fn hello_blob_credential_is_ours() {
+        assert!(is_kokos_credential(r"C:\a.kokos.Kokos-Hello", r"C:\a.kokos", "keyring v3.6.3"));
+        assert_eq!(hello_account(r"C:\a.kokos.Kokos-Hello"), Some(r"C:\a.kokos"));
+        assert_eq!(hello_account(r"C:\a.kokos.Kokos"), None);
+    }
+
+    #[test]
+    fn foreign_hello_suffix_is_not_ours() {
+        assert!(!is_kokos_credential("other.Kokos-Hello", "someone", "keyring v3.6.3"));
+        assert!(!is_kokos_credential(r"C:\a.kokos.Kokos-Hello", r"C:\a.kokos", "Created by another app"));
     }
 
     #[test]

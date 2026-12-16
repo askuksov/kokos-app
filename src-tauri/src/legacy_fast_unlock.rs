@@ -69,13 +69,19 @@ fn search_failed(error_name: Option<&str>) -> PurgeOutcome {
     PurgeOutcome { pending: !gone, ..PurgeOutcome::default() }
 }
 
+/// The account of a plain `Kokos` credential (`<account>.Kokos`); `None` for
+/// any other credential of ours, a Windows Hello blob above all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn legacy_account(target: &str) -> Option<&str> {
+    target.strip_suffix(crate::keyring_store::SERVICE).and_then(|t| t.strip_suffix('.'))
+}
+
 /// Deletes every saved master password. Blocking: it talks to the credential
 /// store and, on Linux, waits a bounded time for D-Bus replies. Never asks the
 /// user anything.
 #[cfg(windows)]
 pub fn purge() -> PurgeOutcome {
     use crate::uninstall::platform;
-    let suffix = format!(".{}", crate::keyring_store::SERVICE);
     let targets = match platform::kokos_credentials() {
         Ok(t) => t,
         Err(_) => return PurgeOutcome { pending: true, ..PurgeOutcome::default() },
@@ -83,7 +89,7 @@ pub fn purge() -> PurgeOutcome {
     let mut out = PurgeOutcome::default();
     for target in targets {
         let name = String::from_utf16_lossy(&target);
-        let account = name.strip_suffix(&suffix).unwrap_or("");
+        let account = legacy_account(&name).unwrap_or("");
         if !is_master_password_account(account) {
             continue;
         }
@@ -204,6 +210,13 @@ mod tests {
         assert_eq!(item_action(None), ItemAction::Unsure);
         assert_eq!(item_action(Some("gdrive:/a.kokos")), ItemAction::Keep);
         assert_eq!(item_action(Some("/a.kokos")), ItemAction::Delete);
+    }
+
+    #[test]
+    fn hello_blobs_are_not_legacy_entries() {
+        assert_eq!(legacy_account(r"C:\a.kokos.Kokos"), Some(r"C:\a.kokos"));
+        assert_eq!(legacy_account(r"C:\a.kokos.Kokos-Hello"), None);
+        assert_eq!(legacy_account(r"gdrive:C:\a.kokos.Kokos"), Some(r"gdrive:C:\a.kokos"));
     }
 
     #[test]
