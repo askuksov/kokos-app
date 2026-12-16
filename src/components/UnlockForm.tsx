@@ -14,6 +14,7 @@ import { useT } from "../state/LangContext";
 import { PasswordField } from "./PasswordField";
 import { KeyfileField } from "./KeyfileField";
 import { errorMessage, keepsSavedPassword } from "../lib/errors";
+import { IS_WINDOWS } from "../lib/platform";
 
 // The unlock controls for one vault: hint, Touch ID, saved password, master
 // password (+ key file). Shared by the locked tab screen and the extension
@@ -137,7 +138,7 @@ export function UnlockForm({
       {hint && <p className="kv-lock-hint">{t("common.hint", { hint })}</p>}
       {hasBiometric && !requiresKeyfile && (
         <button type="button" className="kv-btn is-primary is-lg is-block" onClick={onTouchIdUnlock} disabled={busy || asking}>
-          {t("common.unlockTouchId")}
+          {t(IS_WINDOWS ? "common.unlockHello" : "common.unlockTouchId")}
         </button>
       )}
       {hasSaved && !requiresKeyfile && (

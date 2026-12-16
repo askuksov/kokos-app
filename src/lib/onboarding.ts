@@ -17,8 +17,10 @@ export type OnboardingStepId = "browser" | "backup" | "sync" | "fastUnlock" | "i
 export type OnboardingStep = {
   id: OnboardingStepId;
   titleKey: string;
-  /// macOS says "Touch ID" where the other platforms say "Fast unlock".
+  /// macOS says "Touch ID" and Windows "Windows Hello" where Linux would say
+  /// "Fast unlock".
   titleKeyMac?: string;
+  titleKeyWin?: string;
   descKey: string;
   tab: SettingsTab;
   done: (c: OnboardingCtx) => boolean;
@@ -57,6 +59,7 @@ export const ONBOARDING_STEPS: OnboardingStep[] = [
     id: "fastUnlock",
     titleKey: "onboarding.fastUnlock.title",
     titleKeyMac: "onboarding.fastUnlock.titleMac",
+    titleKeyWin: "onboarding.fastUnlock.titleWin",
     descKey: "onboarding.fastUnlock.desc",
     tab: "security",
     done: (c) => c.fastUnlock,
@@ -70,8 +73,10 @@ export const ONBOARDING_STEPS: OnboardingStep[] = [
   },
 ];
 
-export function stepTitleKey(step: OnboardingStep, isMac: boolean): string {
-  return isMac && step.titleKeyMac ? step.titleKeyMac : step.titleKey;
+export function stepTitleKey(step: OnboardingStep, isMac: boolean, isWindows = false): string {
+  if (isMac && step.titleKeyMac) return step.titleKeyMac;
+  if (isWindows && step.titleKeyWin) return step.titleKeyWin;
+  return step.titleKey;
 }
 
 /// Linux has no fast unlock: the system key store does not keep the master
