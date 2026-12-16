@@ -301,8 +301,9 @@ value is plain text.
 
 None of these is ever written into a `.kokos` file:
 
-- the master password (Kokos keeps it only in the operating system's keychain,
-  and only when the user turns on fast unlock);
+- the master password (Kokos keeps it only in the operating system's keychain
+  on macOS, or sealed under Windows Hello on Windows, and only when the user
+  turns on fast unlock);
 - the key file or its digest;
 - Google Drive tokens (the operating system's keychain only);
 - app settings and per-device state (sync settings, the list of recent vaults,

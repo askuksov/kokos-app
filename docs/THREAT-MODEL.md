@@ -35,13 +35,15 @@ the project).
 
 | Asset | Where it lives | Protection |
 |---|---|---|
-| Master password | Never persisted in plaintext; typed by the user or retrieved via keychain/Touch ID | Argon2id-derived key stands in for it everywhere else; the keychain/Touch ID copies are OS-protected (see boundary 7) |
+| Master password | Never persisted in plaintext; typed by the user or retrieved via keychain/Touch ID (macOS) or Windows Hello (Windows) | Argon2id-derived key stands in for it everywhere else; the stored copies are OS-protected (see boundaries 7 and 10) |
 | Argon2id-derived key | In memory only, while a vault is open (`OpenVault.key`, `kokos-core/src/vault.rs`) | `Zeroizing<[u8; 32]>` — wiped on drop/lock/close (`kokos-core/src/session.rs`); redacted in `Debug` (`OpenVault`'s hand-written `impl Debug`) |
 | Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext (SQLite keeps its temporary data in memory too); re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`). SQLite's heap blocks are zeroed before they are freed (`kokos-core/src/db/wipe_alloc.rs`); for the limits see "Memory remnants after lock" under "Accepted / deferred risks" |
 | Optional key file | User-supplied file on disk; only its SHA-256 digest is mixed into the KDF input (`kokos-core/src/keyfile.rs`) | The file's raw bytes are read into a `Zeroizing<Vec<u8>>` and never stored by Kokos |
 | TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | Display uses `totp_code`, which returns only the current 6/8-digit code, the remaining seconds and the period. The seed itself crosses the Rust↔JS IPC boundary when the user enters or saves it, and on an explicit "Reveal to edit" through `reveal_field` (protected fields of an unlocked vault only; see "Frontend XSS surface" under "Accepted / deferred risks") |
-| Saved master password (fast unlock) and Google Drive refresh token | macOS Keychain, service `Kokos`; Windows Credential Manager; Linux Secret Service (`src-tauri/src/keyring_store.rs`) | macOS: OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7). Windows and Linux have no per-app binding: any process of the same user can typically read the credential, or the Secret Service item while its keyring is unlocked (see the UDS peer-auth entry under "Accepted / deferred risks") |
+| Saved master password (fast unlock, macOS only) | macOS Keychain, service `Kokos` (`src-tauri/src/keyring_store.rs`) | OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7). Not offered on Windows and Linux, where the credential store has no per-app binding; copies saved there by older versions are deleted at startup (`src-tauri/src/legacy_fast_unlock.rs`) |
+| Google Drive refresh token | macOS Keychain / Windows Credential Manager / Linux Secret Service, service `Kokos`, account `gdrive:<vault path>` | macOS as above. Windows and Linux: readable by any process of the same user (accepted, see "Drive refresh token in the credential store" under "Accepted / deferred risks") |
 | Touch-ID-gated secret | A separate macOS Keychain item, service `Kokos-Biometric` (`src-tauri/src/biometric_macos.rs`) | `SecAccessControl` with `BIOMETRY_CURRENT_SET`, protection class `AccessibleWhenPasscodeSetThisDeviceOnly` (device-bound, no iCloud sync) |
+| Windows-Hello-sealed secret | Windows Credential Manager, service `Kokos-Hello` (`src-tauri/src/hello_windows.rs`, `src-tauri/src/hello_blob.rs`) | Sealed (XChaCha20-Poly1305) under a key derived from a Windows Hello signature; the blob alone opens nothing (see boundary 10) |
 
 ## Trust boundaries
 
@@ -488,6 +490,35 @@ it inherits the ACL of the user profile directory) checks.
   vault answers `locked` rather than `vault_not_found`, which reveals that a
   vault at that path is open in the app.
 
+### 10. Windows Hello (Windows fast unlock)
+
+- Each vault with fast unlock on gets its own Windows Hello key
+  (`KeyCredentialManager`, name `kokos-` + 16 hex of SHA-256 of the vault
+  path), held by Windows: in the TPM where there is one, otherwise a software
+  key protected by Windows.
+- Enabling signs a fresh 32-byte random salt with that key. The signature
+  (RSA PKCS#1 v1.5, deterministic) goes through
+  `HKDF-SHA256(salt, info = "kokos-hello-v1")` into a 32-byte key that seals
+  the master password with XChaCha20-Poly1305; version and salt are
+  associated data (`src-tauri/src/hello_blob.rs`). Only
+  `version | salt | nonce | ciphertext` is stored, in Credential Manager under
+  service `Kokos-Hello`.
+- Windows produces a signature only after the user passes Windows Hello
+  (face, fingerprint or the Windows PIN), so a process that reads the blob
+  from Credential Manager gets nothing it can open. Unlocking signs the salt
+  again, derives the same key and opens the blob, all inside one
+  `spawn_blocking` closure together with `vault::open`; Kokos's copies of the
+  signature, the key and the password are `Zeroizing`. The WinRT buffer
+  Windows returns the signature in cannot be wiped by the app.
+- Every unlock failure (no blob, key gone, cancelled, wrong PIN, damaged
+  blob) collapses to one generic error. The setting reads as off when the key
+  is gone (Hello or PIN reset), checked without a prompt
+  (`KeyCredentialManager::OpenAsync`).
+- Windows Hello does not work in a Remote Desktop session; the setting then
+  shows as unavailable.
+- Uninstall (`--uninstall-purge`) removes the `Kokos-Hello` credentials and
+  their Windows Hello keys.
+
 ## Risks & mitigations
 
 | Risk | Boundary | Likelihood / impact | Mitigation | Status |
@@ -516,6 +547,27 @@ it inherits the ACL of the user profile directory) checks.
 
 ## Accepted / deferred risks
 
+- **Windows Hello prompt raised by another program (ACCEPTED):** any process
+  of the user can open the vault's Windows Hello key by name and ask for a
+  signature. Windows then shows its own Hello prompt, which does not say which
+  program asked. A user who confirms an unexpected prompt hands that process
+  the key to the sealed master password. Mitigation is the user: Kokos asks
+  only when the user unlocks a vault with Windows Hello, turns it on, or
+  changes the master password, so a prompt at any other time is a warning
+  sign. Same trade-off as other password managers using Windows Hello.
+- **Windows Hello without a TPM (ACCEPTED):** on a machine without a TPM the
+  Hello key is a software key protected by Windows, not by hardware. The gate
+  still needs the user's face, fingerprint or PIN.
+- **Drive refresh token in the credential store (ACCEPTED):** on Windows and
+  Linux the Google Drive refresh token stays in Credential Manager / the
+  Secret Service, readable by any process of the user. It gives access to the
+  encrypted vault file on Drive, never to its contents.
+- **Leftover saved passwords on Linux (ACCEPTED):** the startup purge cannot
+  delete an entry in a locked keyring, or one the Secret Service wants
+  confirmed (KeePassXC can ask); it retries at every launch, and in the second
+  case tells the user to remove the entry. Until then the old copy stays
+  readable whenever the keyring is unlocked. Kokos itself never reads it.
+
 - **UDS peer-auth gap (MITIGATED — defense-in-depth):** `nmh.sock`
   is reachable by filesystem permissions alone (directory `0700`, socket file
   `0600`), so any process running as the same user can connect and present a
@@ -541,9 +593,11 @@ it inherits the ACL of the user profile directory) checks.
   already running as this user can read the encrypted vault file and may read
   the app's own memory. What it gets from the OS credential store depends on
   the platform: on macOS the `Kokos` keychain item is ACL-pinned to the app's
-  code signature and `Kokos-Biometric` needs Touch ID (see boundary 7), while
-  Windows Credential Manager and the Linux Secret Service have no such per-app
-  binding. No application-level mechanism defends against
+  code signature and `Kokos-Biometric` needs Touch ID (see boundary 7); on
+  Windows the `Kokos-Hello` blob opens only with a Windows Hello signature (see
+  boundary 10); on Linux no master password is stored. Windows Credential
+  Manager and the Linux Secret Service themselves have no per-app binding. No
+  application-level mechanism defends against
   same-user code execution; only OS-level process isolation would. The token
   binds a connection to the current listener generation and raises the bar a
   step; the uid gate closes the narrow root-bypass case. Plain
