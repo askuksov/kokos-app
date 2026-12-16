@@ -30,6 +30,18 @@ fn key_name(account: &str) -> String {
     format!("kokos-{hex}")
 }
 
+/// Whether `image` (a process's full image path) is the system's Windows
+/// Hello prompt host, `CredentialUIBroker.exe` in `system_dir`. Only that
+/// process's window is ever raised: any program can name a window class the
+/// same way and pose as the prompt.
+fn is_credential_broker(image: &str, system_dir: &str) -> bool {
+    if system_dir.is_empty() {
+        return false;
+    }
+    let expected = format!("{}\\CredentialUIBroker.exe", system_dir.trim_end_matches('\\'));
+    image.eq_ignore_ascii_case(&expected)
+}
+
 /// Hello unlock is set up when both halves are there: the sealed blob and
 /// the key that opens it.
 fn hello_present(blob: bool, key: bool) -> bool {
@@ -210,9 +222,13 @@ mod focus {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, SetForegroundWindow, ASFW_ANY,
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SetForegroundWindow,
     };
 
     /// Stops the search when dropped.
@@ -225,13 +241,11 @@ mod focus {
     }
 
     pub fn bring_prompt_forward() -> Guard {
-        // Let whichever process shows the prompt take the foreground.
-        // SAFETY: plain call with a constant.
-        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         let done = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&done);
         std::thread::spawn(move || {
             let class: Vec<u16> = "Credential Dialog Xaml Host\0".encode_utf16().collect();
+            let system_dir = system_dir();
             // Until the request is answered: the window found first may be
             // the previous prompt closing, so every new one is raised too.
             let mut raised: HWND = std::ptr::null_mut();
@@ -240,14 +254,58 @@ mod focus {
                 // NULL window name matches any title.
                 let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
                 if !hwnd.is_null() && hwnd != raised {
-                    // SAFETY: `hwnd` was just returned by FindWindowW.
-                    unsafe { SetForegroundWindow(hwnd) };
                     raised = hwnd;
+                    if let Some(pid) = broker_pid(hwnd, &system_dir) {
+                        // SAFETY: plain calls; `hwnd` was just returned by
+                        // FindWindowW and belongs to the checked process.
+                        unsafe {
+                            AllowSetForegroundWindow(pid);
+                            SetForegroundWindow(hwnd);
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
         Guard(done)
+    }
+
+    /// The process id behind `hwnd` if it is the system's credential broker.
+    fn broker_pid(hwnd: HWND, system_dir: &str) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid out pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: plain call; the handle is closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; `process` is open.
+        let ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        // SAFETY: `process` came from OpenProcess and is closed once.
+        unsafe { CloseHandle(process) };
+        if ok == 0 {
+            return None;
+        }
+        let image = String::from_utf16_lossy(&buf[..len as usize]);
+        super::is_credential_broker(&image, system_dir).then_some(pid)
+    }
+
+    /// `C:\Windows\System32`, from Windows rather than an environment
+    /// variable another program could set.
+    fn system_dir() -> String {
+        let mut buf = [0u16; 512];
+        // SAFETY: `buf` holds `buf.len()` u16s.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len > buf.len() {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len])
     }
 }
 
@@ -304,6 +362,17 @@ mod tests {
         assert!(hello_present(true, true));
         assert!(!hello_present(true, false), "key lost to a PIN reset");
         assert!(!hello_present(false, true));
+    }
+
+    #[test]
+    fn only_the_system_credential_broker_is_raised() {
+        let sys = r"C:\Windows\system32";
+        assert!(is_credential_broker(r"C:\Windows\System32\CredentialUIBroker.exe", sys));
+        assert!(is_credential_broker(r"c:\windows\system32\credentialuibroker.exe", sys));
+        assert!(!is_credential_broker(r"C:\Users\a\AppData\Local\Temp\CredentialUIBroker.exe", sys));
+        assert!(!is_credential_broker(r"C:\Windows\System32\notepad.exe", sys));
+        assert!(!is_credential_broker("", sys));
+        assert!(!is_credential_broker(r"C:\Windows\System32\CredentialUIBroker.exe", ""));
     }
 
     #[test]
