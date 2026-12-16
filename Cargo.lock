@@ -2838,6 +2838,7 @@ dependencies = [
  "tiny_http",
  "urlencoding",
  "uuid",
+ "windows",
  "windows-sys 0.60.2",
  "zeroize",
 ]

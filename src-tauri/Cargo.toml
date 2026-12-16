@@ -139,4 +139,12 @@ windows-sys = { version = "0.60", features = [
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Windows Hello (`hello_windows.rs`): KeyCredentialManager is a WinRT API.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Security_Credentials",
+    "Security_Cryptography",
+    "Storage_Streams",
 ] }

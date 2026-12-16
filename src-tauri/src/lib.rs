@@ -7,6 +7,8 @@ mod commands;
 mod device;
 pub mod gdrive;
 mod hello_blob;
+mod hello_windows;
+mod gated_unlock;
 mod icloud_macos;
 mod ipc_listener;
 mod keyring_store;

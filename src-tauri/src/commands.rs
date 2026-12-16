@@ -1274,6 +1274,20 @@ fn plan_reconcile(requires_keyfile: bool, has_keyring: bool, has_biometric: bool
     }
 }
 
+/// What a rewrite of the gated copy left behind.
+struct GatedStoreOutcome {
+    /// The old copy, which opens with the old password, has to go.
+    delete_old: bool,
+    /// The copy matches the vault.
+    current: bool,
+}
+
+/// A rewrite that failed (on Windows: the user cancelled Hello) leaves a copy
+/// of the old password, which is deleted.
+fn gated_store_outcome(stored: bool) -> GatedStoreOutcome {
+    GatedStoreOutcome { delete_old: !stored, current: stored }
+}
+
 /// Thin executor: read the live presence flags, plan, then dispatch. Every
 /// call is best-effort — the re-key already succeeded, so a Keychain error
 /// here must not surface as a password-change failure. Returns `false` when a
@@ -1287,7 +1301,7 @@ fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) -> bo
     // the secret, and a failure would ask the user to toggle a setting that
     // does not exist there.
     let keyring = if PLAIN_FAST_UNLOCK { crate::keyring_store::probe(path) } else { Presence::No };
-    let has_biometric = crate::biometric_macos::has_biometric(path);
+    let has_biometric = crate::gated_unlock::has(path);
     let ops = plan_reconcile(requires_keyfile, keyring == Presence::Yes, has_biometric, PLAIN_FAST_UNLOCK);
     // Nothing is stored for an unknown copy: that could turn on a fast unlock
     // the user never enabled.
@@ -1299,14 +1313,20 @@ fn reconcile_fast_unlock(path: &str, new_pw: &str, requires_keyfile: bool) -> bo
         current &= crate::keyring_store::delete(path).is_ok() || nothing_there;
     }
     if ops.delete_biometric {
-        // Fails by definition where there is no Touch ID.
-        current &= crate::biometric_macos::delete_biometric(path).is_ok() || !has_biometric;
+        // Fails by definition where there is no gate.
+        current &= crate::gated_unlock::delete(path).is_ok() || !has_biometric;
     }
     if ops.store_keyring {
         current &= crate::keyring_store::store(path, new_pw).is_ok();
     }
     if ops.store_biometric {
-        current &= crate::biometric_macos::store_biometric(path, new_pw).is_ok();
+        // Windows Hello asks the user here; a cancel must not leave the old
+        // password behind.
+        let outcome = gated_store_outcome(crate::gated_unlock::reseal(path, new_pw).is_ok());
+        if outcome.delete_old {
+            let _ = crate::gated_unlock::delete(path);
+        }
+        current &= outcome.current;
     }
     current
 }
@@ -6003,8 +6023,11 @@ pub fn dismiss_legacy_fast_unlock_notice(app: tauri::AppHandle, state: State<'_,
 /// Hardware + enrollment probe (never prompts) — lets Settings and
 /// the Lock screen decide whether to offer Touch ID at all.
 #[tauri::command]
-pub fn biometric_available() -> CmdResult<bool> {
-    Ok(crate::biometric_macos::is_biometric_available())
+pub async fn biometric_available() -> CmdResult<bool> {
+    // Off the main thread: Windows Hello answers through a WinRT async call.
+    tauri::async_runtime::spawn_blocking(crate::gated_unlock::is_available)
+        .await
+        .map_err(spawn_blocking_failed)
 }
 
 /// Whether the master password may be saved in the OS keyring without a
@@ -6034,7 +6057,7 @@ fn fast_unlock_keyfile_guard(requires_keyfile: bool) -> CmdResult<()> {
 /// entry. Secret boundary: the password goes only to the backend
 /// biometric store.
 #[tauri::command]
-pub fn biometric_enable(state: State<'_, AppState>, master_password: String) -> CmdResult<()> {
+pub async fn biometric_enable(state: State<'_, AppState>, master_password: String) -> CmdResult<()> {
     let (path, requires_keyfile) = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let id = resolve_vault_id(&reg, None)?;
@@ -6044,12 +6067,15 @@ pub fn biometric_enable(state: State<'_, AppState>, master_password: String) -> 
     };
     fast_unlock_keyfile_guard(requires_keyfile)?;
     let master_password = Zeroizing::new(master_password);
-    crate::biometric_macos::store_biometric(&path, &master_password)
+    // Windows Hello prompts here and blocks until the user answers.
+    tauri::async_runtime::spawn_blocking(move || crate::gated_unlock::store(&path, &master_password))
+        .await
+        .map_err(spawn_blocking_failed)?
 }
 
 /// Remove the open vault's Touch ID entry. Mirrors keychain_disable.
 #[tauri::command]
-pub fn biometric_disable(state: State<'_, AppState>) -> CmdResult<()> {
+pub async fn biometric_disable(state: State<'_, AppState>) -> CmdResult<()> {
     let path = {
         let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
         let id = resolve_vault_id(&reg, None)?;
@@ -6057,7 +6083,9 @@ pub fn biometric_disable(state: State<'_, AppState>) -> CmdResult<()> {
         let v = s.vault.as_ref().ok_or("no vault open")?;
         v.path.to_string_lossy().to_string()
     };
-    crate::biometric_macos::delete_biometric(&path)
+    tauri::async_runtime::spawn_blocking(move || crate::gated_unlock::delete(&path))
+        .await
+        .map_err(spawn_blocking_failed)?
 }
 
 /// Whether a Touch ID-gated master password exists for `path` — mirrors
@@ -6067,11 +6095,13 @@ pub fn biometric_disable(state: State<'_, AppState>) -> CmdResult<()> {
 /// contract) never prompts. A path the Rust side never handed out returns
 /// `Ok(false)` (not an Err), so the button simply hides.
 #[tauri::command]
-pub fn biometric_has(state: State<'_, AppState>, path: String) -> CmdResult<bool> {
+pub async fn biometric_has(state: State<'_, AppState>, path: String) -> CmdResult<bool> {
     if !crate::paths::is_allowed(&state.allowed_paths, &path) {
         return Ok(false);
     }
-    Ok(crate::biometric_macos::has_biometric(&path))
+    tauri::async_runtime::spawn_blocking(move || crate::gated_unlock::has(&path))
+        .await
+        .map_err(spawn_blocking_failed)
 }
 
 /// Fast-unlock via Touch ID: present the OS Touch ID sheet, read the stored
@@ -6102,7 +6132,7 @@ pub async fn touchid_unlock(
     let read_path = path.clone();
     let epoch = lock_epoch(&state)?;
     let mut v = tauri::async_runtime::spawn_blocking(move || -> Result<vault::OpenVault, String> {
-        let pw = Zeroizing::new(crate::biometric_macos::unlock_biometric(&read_path)?.into_bytes());
+        let pw = Zeroizing::new(crate::gated_unlock::unlock(&read_path)?.into_bytes());
         vault::open(&open_path, &pw, None).map_err(|e| e.to_string())
     })
     .await
@@ -8051,6 +8081,15 @@ mod tests {
         assert!(ops.delete_keyring, "a leftover plain copy is removed instead");
         let ops = plan_reconcile(false, false, false, false);
         assert!(!ops.store_keyring && !ops.delete_keyring);
+    }
+
+    #[test]
+    fn reconcile_hello_cancel_deletes_old_blob() {
+        let failed = super::gated_store_outcome(false);
+        assert!(failed.delete_old, "the old copy holds the old password");
+        assert!(!failed.current);
+        let stored = super::gated_store_outcome(true);
+        assert!(!stored.delete_old && stored.current);
     }
 
     #[test]
