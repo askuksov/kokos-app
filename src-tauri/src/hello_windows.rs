@@ -43,9 +43,11 @@ fn is_credential_broker(image: &str, system_dir: &str) -> bool {
 }
 
 /// Hello unlock is set up when both halves are there: the sealed blob and
-/// the key that opens it.
-fn hello_present(blob: bool, key: bool) -> bool {
-    blob && key
+/// the key that opens it. `key` is `None` where Windows Hello cannot be used
+/// in this session (Remote Desktop): Windows then does not show the key
+/// either, and the blob alone decides, so the setting can still be turned off.
+fn hello_present(blob: bool, key: Option<bool>) -> bool {
+    blob && key.unwrap_or(true)
 }
 
 /// Deletes the Hello key of a Credential Manager account, for the
@@ -125,7 +127,11 @@ mod imp {
     pub fn has(path: &str) -> bool {
         let acct = account(path);
         let blob = entry(&acct).and_then(|e| e.get_secret()).is_ok();
-        super::hello_present(blob, open_key(&key_name(&acct)).is_some())
+        if !blob {
+            return false;
+        }
+        let key = is_available().then(|| open_key(&key_name(&acct)).is_some());
+        super::hello_present(blob, key)
     }
 
     /// Creates the vault's Hello key (replacing an old one) and stores `pw`
@@ -359,9 +365,17 @@ mod tests {
 
     #[test]
     fn has_requires_key_and_blob() {
-        assert!(hello_present(true, true));
-        assert!(!hello_present(true, false), "key lost to a PIN reset");
-        assert!(!hello_present(false, true));
+        assert!(hello_present(true, Some(true)));
+        assert!(!hello_present(true, Some(false)), "key lost to a PIN reset");
+        assert!(!hello_present(false, Some(true)));
+    }
+
+    #[test]
+    fn key_is_not_judged_where_hello_is_out_of_reach() {
+        // Remote Desktop: Windows Hello cannot be asked, so the key cannot be
+        // seen either. The setting stays on, so it can be turned off there.
+        assert!(hello_present(true, None));
+        assert!(!hello_present(false, None));
     }
 
     #[test]
