@@ -17,6 +17,13 @@ body {
   overflow: hidden;
 }
 
+/* WebView2 on Windows adds its own reveal and clear buttons to inputs; the
+   app draws its own reveal toggle, so hide the built-in ones */
+input::-ms-reveal,
+input::-ms-clear {
+  display: none;
+}
+
 @font-face {
   font-family: "Geist";
   src: url("../assets/fonts/Geist[wght].woff2") format("woff2-variations");
