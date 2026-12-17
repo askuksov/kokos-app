@@ -20,6 +20,10 @@
 //! Non-macOS targets get a no-op/Err twin for every public fn so lib.rs
 //! call-sites stay cfg-free, mirroring `sleep_macos.rs`.
 
+// Outside macOS the gate is Windows Hello (`gated_unlock.rs`), so the twins
+// below are only reached by this module's tests.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 #[cfg(target_os = "macos")]
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
 #[cfg(target_os = "macos")]
