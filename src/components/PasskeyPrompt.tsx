@@ -5,7 +5,7 @@ import { nmhPasskeyReply } from "../ipc/commands";
 import { NMH_PASSKEY_CANCEL, NMH_PASSKEY_REQUEST } from "../lib/events";
 import { formatDateTimeSec } from "../lib/format";
 import { CountdownRing } from "./CountdownRing";
-import { vaultLabels } from "./NmhConfirm";
+import { isTopPrompt, vaultLabels } from "./NmhConfirm";
 import { useModalFocus } from "../hooks/useModalFocus";
 import "./NmhConfirm.css";
 
@@ -176,8 +176,8 @@ export function PasskeyPrompt() {
     if (!req) return;
     function onDocKeyDown(ev: KeyboardEvent) {
       if (trayIntroOpen()) return;
-      if (ev.key === "Escape") {
-        ev.stopPropagation();
+      if (ev.key === "Escape" && isTopPrompt(dialogRef.current)) {
+        ev.stopImmediatePropagation();
         deny(reqId);
       }
     }
@@ -223,6 +223,7 @@ export function PasskeyPrompt() {
                 <select
                   className="kv-nmh-vault-select"
                   value={vault}
+                  disabled={busy}
                   onChange={(ev) => {
                     setVault(ev.target.value);
                     setEntry(NEW_ENTRY);
@@ -248,7 +249,7 @@ export function PasskeyPrompt() {
             <label className="kv-nmh-vault">
               <span>{t("passkey.addTo")}</span>
               <span className="kv-nmh-vault-wrap">
-                <select className="kv-nmh-vault-select" value={entry} onChange={(ev) => setEntry(ev.target.value)}>
+                <select className="kv-nmh-vault-select" value={entry} disabled={busy} onChange={(ev) => setEntry(ev.target.value)}>
                   <option value={NEW_ENTRY}>{t("passkey.newEntry", { title: req.rp_name ?? req.rp_id })}</option>
                   {entries.map((e) => (
                     <option key={e.id} value={e.id}>
@@ -268,6 +269,7 @@ export function PasskeyPrompt() {
                     type="radio"
                     name={`passkey-${req.req_id}`}
                     checked={passkey === p.id && vault === p.vault_id}
+                    disabled={busy}
                     onChange={() => {
                       setPasskey(p.id);
                       setVault(p.vault_id);

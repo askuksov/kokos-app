@@ -729,6 +729,7 @@ pub fn dispatch(
         "passkey_create" => passkey::create(app, &req),
         "passkey_get" => passkey::get(app, &req),
         "passkey_probe" => passkey::probe(app, &req),
+        "passkey_cancel" => passkey::cancel(app, &req),
         _ => Response::err(
             &req.id,
             codes::UNKNOWN_ACTION,

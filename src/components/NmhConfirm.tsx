@@ -77,6 +77,17 @@ function trayIntroOpen(): boolean {
   return document.querySelector(".kv-tray-intro-scrim") != null;
 }
 
+/**
+ * Whether `dialog` is the extension prompt on top. They share a z-index, so the
+ * last one in the document covers the others; only it answers Escape. The
+ * handler then stops the event for good: closing the top prompt may uncover the
+ * next one before that one's own listener runs.
+ */
+export function isTopPrompt(dialog: HTMLElement | null): boolean {
+  const scrims = document.querySelectorAll(".kv-nmh-scrim");
+  return dialog != null && (scrims[scrims.length - 1]?.contains(dialog) ?? false);
+}
+
 export function NmhConfirm() {
   const t = useT();
   const [req, setReq] = useState<NmhConfirmRequest | null>(null);
@@ -189,8 +200,8 @@ export function NmhConfirm() {
       // The tray intro renders above this dialog and owns the keyboard while
       // it is open; both listen on document, so yield to it here.
       if (trayIntroOpen()) return;
-      if (ev.key === "Escape") {
-        ev.stopPropagation();
+      if (ev.key === "Escape" && isTopPrompt(dialogRef.current)) {
+        ev.stopImmediatePropagation();
         close(false);
       }
     }
