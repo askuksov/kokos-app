@@ -486,23 +486,32 @@ fn import_entry(
     let passkey_stored = if has_kpex {
         let stored = match kpex_passkey(e) {
             Some(p) => match crate::passkey::store::insert(tx, &entry_id, &p, now) {
-                Ok(id) => id.is_some(),
-                Err(VaultError::PasskeyInvalid) => false,
+                Ok(Some(_)) => Some(true),
+                // The vault already holds this passkey: nothing is lost by
+                // leaving its attributes out.
+                Ok(None) => Some(false),
+                Err(VaultError::PasskeyInvalid) => None,
                 Err(err) => return Err(err),
             },
-            None => false,
+            None => None,
         };
-        if stored {
-            rep.passkeys += 1;
-        } else {
-            rep.passkeys_skipped += 1;
+        match stored {
+            Some(true) => rep.passkeys += 1,
+            _ => rep.passkeys_skipped += 1,
         }
-        stored
+        stored.is_some()
     } else {
         false
     };
     for c in &e.custom {
-        if passkey_stored && c.name.starts_with(KPEX_PREFIX) {
+        let kpex = c.name.starts_with(KPEX_PREFIX);
+        if passkey_stored && kpex {
+            continue;
+        }
+        // A passkey Kokos cannot use stays as fields; its attributes are
+        // protected secrets whatever the file says, the private key above all.
+        if kpex {
+            insert_field(tx, &entry_id, None, &c.name, &c.value, true, "secret", &mut sort)?;
             continue;
         }
         let lname = c.name.to_lowercase();
@@ -728,9 +737,32 @@ mod tests {
         let rep = import(&conn, &one(vec![e], vec![]), 1_000).unwrap();
         assert_eq!((rep.passkeys, rep.passkeys_skipped), (0, 1));
         let kpex: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%' AND is_protected = 1 AND field_type = 'secret'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kpex, 5, "kept, and every attribute protected");
+    }
+
+    #[test]
+    fn a_keepassxc_passkey_already_in_the_vault_leaves_no_fields() {
+        let conn = db::create_fresh().unwrap();
+        let (key, _, _) = crate::passkey::new_es256();
+        let pem = pem_of(&key);
+        let forum = || {
+            let mut e = entry("Forum");
+            e.custom = kpex_fields(&pem, "AAECAwQFBgcICQoLDA0ODw");
+            e
+        };
+        import(&conn, &one(vec![forum()], vec![]), 1_000).unwrap();
+        let rep = import(&conn, &one(vec![forum()], vec![]), 2_000).unwrap();
+        assert_eq!((rep.passkeys, rep.passkeys_skipped), (0, 1));
+        let kpex: i64 = conn
             .query_row("SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(kpex, 5);
+        assert_eq!(kpex, 0);
     }
 
     #[test]
