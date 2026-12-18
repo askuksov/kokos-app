@@ -45,8 +45,8 @@ pub const CANCELLED: &str = "cancelled";
 
 /// Shows the passkey prompt in the WebView.
 pub const EV_REQUEST: &str = "nmh-passkey-request";
-/// Closes it (timed out, taken back by the extension, or every prompt
-/// cancelled by a lock).
+/// Closes it: the wait for its answer is over, or every prompt was cancelled
+/// (`req_id: null`).
 pub const EV_CANCEL: &str = "nmh-passkey-cancel";
 
 /// How long the prompt waits for the human. The relay waits 90 s in all,
@@ -256,7 +256,12 @@ impl<'a> Limits<'a> {
         if st.nmh.passkeys.is_cancelled(self.cancel_id) {
             return Err(fail(CANCELLED, "the page gave the request up"));
         }
-        if self.epoch.is_none() || st.nmh.passkeys.epoch() != self.epoch {
+        // Turning the integration off clears `enabled` first and moves the epoch
+        // after that; both are checked, so there is no gap between the two.
+        if !crate::ipc_listener::is_enabled::<super::Nmh>(app)
+            || self.epoch.is_none()
+            || st.nmh.passkeys.epoch() != self.epoch
+        {
             return Err(fail(codes::DENIED, "locked or turned off meanwhile"));
         }
         if Instant::now() > self.deadline {
@@ -567,18 +572,15 @@ fn ask(app: &tauri::AppHandle, limits: &Limits, mut prompt: Value) -> Result<Ans
     let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
 
     let answer = match rx.recv_timeout(wait) {
-        Ok(a) => {
-            if a.cancelled {
-                let _ = app.emit(EV_CANCEL, json!({ "req_id": req_id }));
-            }
-            a
-        }
+        Ok(a) => a,
         Err(_) => {
             st.nmh.passkeys.forget(&req_id);
-            let _ = app.emit(EV_CANCEL, json!({ "req_id": req_id }));
             Answer::default()
         }
     };
+    // Whatever ended the wait: a prompt denied by a lock before the window got
+    // it would otherwise open with nobody waiting for its answer.
+    let _ = app.emit(EV_CANCEL, json!({ "req_id": req_id }));
     // Decided on the main thread, when the hide runs: a newer prompt that took
     // this one's place keeps the window, and hands it back when it ends.
     let handle = app.clone();

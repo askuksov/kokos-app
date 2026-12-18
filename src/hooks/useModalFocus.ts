@@ -14,6 +14,17 @@ const FOCUSABLE = [
 // keyboard until it closes.
 const stack: HTMLElement[] = [];
 
+// The dialog that owns the keyboard: the last one opened. The extension prompts
+// share one z-index, so among them it is the one last in the document, which is
+// the one the user sees.
+function topDialog(): HTMLElement | undefined {
+  const last = stack[stack.length - 1];
+  if (!last?.closest(".kv-nmh-scrim")) return last;
+  return stack
+    .filter((el) => el.closest(".kv-nmh-scrim"))
+    .reduce((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? b : a));
+}
+
 // The last focus move: where it went and where it came from. A control with
 // autoFocus inside a dialog takes focus while React mounts it, before the
 // hook's effect runs, so the element to return to is read from here then.
@@ -94,7 +105,7 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, options: Modal
     }
 
     function onKeyDown(ev: KeyboardEvent) {
-      if (ev.key !== "Tab" || stack[stack.length - 1] !== node) return;
+      if (ev.key !== "Tab" || topDialog() !== node) return;
       if (blockedRef.current?.()) return;
       const stops = focusables(node!);
       if (stops.length === 0) {
@@ -123,7 +134,7 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, options: Modal
         if (target instanceof HTMLElement) lastInside = target;
         return;
       }
-      if (!holdFocus || stack[stack.length - 1] !== node || !node!.isConnected) return;
+      if (!holdFocus || topDialog() !== node || !node!.isConnected) return;
       if (blockedRef.current?.()) return;
       // Only layers outside this stack (tray intro, unlock prompt) keep focus;
       // a dialog lower in the stack (the editor behind a confirmation) does not.
