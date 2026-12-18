@@ -42,6 +42,7 @@ use std::io::{Read, Write};
 
 pub mod handlers;
 pub mod grants;
+pub mod passkey;
 pub mod manifest;
 pub mod snap;
 pub mod unlock;
@@ -84,6 +85,9 @@ pub struct NmhState {
     /// The open extension unlock request (`request_unlock`), if any;
     /// `nmh_unlock_reply` answers it.
     pub unlock: unlock::UnlockGate,
+    /// Open passkey prompts (`passkey_create` / `passkey_get`);
+    /// `nmh_passkey_reply` answers them.
+    pub passkeys: passkey::Prompts,
 }
 
 /// Reduces a stored Chrome whitelist entry or an incoming origin to a
@@ -595,7 +599,9 @@ pub fn invalidate_confirms(app: &tauri::AppHandle) {
     let st = app.state::<crate::state::AppState>();
     st.nmh.grants.clear();
     st.nmh.confirms.cancel_all();
+    st.nmh.passkeys.cancel_all();
     let _ = app.emit("nmh-confirm-cancel", serde_json::json!({ "req_id": null }));
+    let _ = app.emit(passkey::EV_CANCEL, serde_json::json!({ "req_id": null }));
 }
 
 /// Closes an open extension unlock dialog as cancelled (the window went to
@@ -720,6 +726,9 @@ pub fn dispatch(
         "login_password_matches" => handlers::login_password_matches(app, &req, scope),
         "generate_password" => handlers::generate_password(app, &req),
         "request_unlock" => handlers::request_unlock(app, &req),
+        "passkey_create" => passkey::create(app, &req),
+        "passkey_get" => passkey::get(app, &req),
+        "passkey_probe" => passkey::probe(app, &req),
         _ => Response::err(
             &req.id,
             codes::UNKNOWN_ACTION,

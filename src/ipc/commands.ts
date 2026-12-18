@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AttachmentBytes, AttachmentMeta, AuditEntry, ManagerImportReport, CopyResult, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, Generated, GeneratorSettings, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus } from "./types";
+import type { AttachmentBytes, AttachmentMeta, AuditEntry, ManagerImportReport, CopyResult, BrowserImportReport, Entry, EntryPatch, EntrySummary, FieldSeed, FieldTemplate, Folder, FolderNode, Generated, GeneratorSettings, HealthReport, HeaderInfo, HibpReport, HistoryEntry, ImportReport, NewEntry, RecentFile, RelationView, RestoreFile, SearchFilters, StatusInfo, SyncOutcome, SyncStatusInfo, Tag, TotpCode, TrashItem, View, AiStatus, AiIndexStatus, SemanticHit, FolderSuggestion, TagSuggestion, OrganizeProposal, OrganizeApplyGroup, ImportProposal, CommitProposal, TextImportReport, GenModelStatus, GenDownloadStatus, PasskeyInfo } from "./types";
 
 export const vaultStatus = (vaultId?: string) => invoke<StatusInfo>("vault_status", { vaultId });
 export const pickVaultPath = (mode: "open" | "save") =>
@@ -190,6 +190,9 @@ export const uploadAttachment = (entryId: string, path: string, vaultId?: string
   invoke<AttachmentMeta>("upload_attachment", { entryId, path, vaultId });
 export const downloadAttachment = (id: string, path: string, vaultId?: string) =>
   invoke<void>("download_attachment", { id, path, vaultId });
+export const listEntryPasskeys = (entryId: string, vaultId?: string) =>
+  invoke<PasskeyInfo[]>("list_entry_passkeys", { entryId, vaultId });
+export const deletePasskey = (id: string, vaultId?: string) => invoke<void>("delete_passkey", { id, vaultId });
 export const deleteAttachment = (id: string, vaultId?: string) =>
   invoke<void>("delete_attachment", { id, vaultId });
 export const readAttachmentBytes = (id: string, vaultId?: string) =>
@@ -339,6 +342,18 @@ export const nmhConfirmReply = (
   remember: boolean,
   vaultId: string | null = null,
 ) => invoke<void>("nmh_confirm_reply", { reqId, allowed, remember, vaultId });
+
+// A passkey prompt's answer. `choice` is the login to add the passkey to
+// (null = a new login) or the passkey to sign in with; `password` is sent
+// only when the vault must verify the user with it, and a wrong one rejects
+// with "wrong_password" while the prompt stays open.
+export const nmhPasskeyReply = (
+  reqId: string,
+  allowed: boolean,
+  vaultId: string | null = null,
+  choice: string | null = null,
+  password: string | null = null,
+) => invoke<void>("nmh_passkey_reply", { reqId, allowed, vaultId, choice, password });
 
 export const nmhUnlockReply = (reqId: string, unlocked: boolean) =>
   invoke<void>("nmh_unlock_reply", { reqId, unlocked });

@@ -139,6 +139,7 @@ pub struct EntrySummaryDto {
     pub is_favorite: bool,
     pub has_totp: bool,
     pub has_attachments: bool,
+    pub has_passkey: bool,
     pub updated_at: i64,
     pub folder_id: Option<String>,
     pub tags: Vec<TagRefDto>,
@@ -2077,6 +2078,7 @@ fn to_summary_dto(r: entries::EntrySummary) -> EntrySummaryDto {
         is_favorite: r.is_favorite,
         has_totp: r.has_totp,
         has_attachments: r.has_attachments,
+        has_passkey: r.has_passkey,
         updated_at: r.updated_at,
         folder_id: r.folder_id,
         tags: r.tags.into_iter().map(to_tag_ref_dto).collect(),
@@ -3798,6 +3800,75 @@ pub fn list_attachments(state: State<'_, AppState>, vault_id: Option<String>, en
     Ok(items.into_iter().map(to_attachment_meta_dto).collect())
 }
 
+/// A passkey as the entry view shows it: site, account and dates. No key, no
+/// credential id, no user handle.
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyDto {
+    pub id: String,
+    pub rp_id: String,
+    pub rp_name: Option<String>,
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[tauri::command]
+pub fn list_entry_passkeys(state: State<'_, AppState>, vault_id: Option<String>, entry_id: String) -> CmdResult<Vec<PasskeyDto>> {
+    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    let vid = resolve_vault_id(&reg, vault_id.as_deref())?;
+    let s = reg.get_mut(&vid).ok_or_else(|| "no_vault".to_string())?;
+    let v = s.vault.as_ref().ok_or(VaultError::NoVaultOpen.to_string())?;
+    let items = kokos_core::passkey::store::list_for_entry(&v.conn, &entry_id).map_err(|e| e.to_string())?;
+    Ok(items
+        .into_iter()
+        .map(|p| PasskeyDto {
+            id: p.id,
+            rp_id: p.rp_id,
+            rp_name: p.rp_name,
+            user_name: p.user_name,
+            user_display_name: p.user_display_name,
+            created_at: p.created_at,
+            last_used_at: p.last_used_at,
+        })
+        .collect())
+}
+
+/// Deletes one passkey for good (the UI asks first) and records it in the
+/// activity log with the site's rpId. The site still lists the passkey until
+/// the user removes it there too.
+#[tauri::command]
+pub async fn delete_passkey(state: State<'_, AppState>, vault_id: Option<String>, id: String) -> CmdResult<()> {
+    let (vid, mut v) = {
+        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        let vid = resolve_vault_id(&reg, vault_id.as_deref())?;
+        let v = reg
+            .get_mut(&vid)
+            .ok_or_else(|| "no_vault".to_string())?
+            .begin_borrow()
+            .ok_or(VaultError::NoVaultOpen.to_string())?;
+        (vid, v)
+    };
+    let (v, result) = tauri::async_runtime::spawn_blocking(move || {
+        let outcome = vault::save_or_restore(&mut v, |v| {
+            let rp_id = kokos_core::passkey::store::get(&v.conn, &id)?.map(|p| p.rp_id);
+            if kokos_core::passkey::store::delete(&v.conn, &id)? {
+                v.audit("passkey_deleted", rp_id.as_deref())?;
+            }
+            Ok(())
+        });
+        (v, outcome)
+    })
+    .await
+    .map_err(borrow_lost(&state, &vid))?;
+    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    reg.get_mut(&vid)
+        .ok_or_else(|| "no_vault".to_string())?
+        .end_borrow(v);
+    drop(reg);
+    result.map_err(|e| e.to_string())
+}
+
 /// Allowlist-gated like `get_vault_header_info` — see its doc comment: `path`
 /// arrives raw from the WebView's file-picker round-trip and must be one this
 /// app itself handed out (via `pick_any_file`) before it ever reaches
@@ -5165,6 +5236,52 @@ pub fn nmh_confirm_reply(
     state.nmh.confirms.reply(
         &req_id,
         crate::nmh::grants::ConfirmAnswer { allowed, remember, vault_id },
+    );
+    Ok(())
+}
+
+/// The webview's answer to an `nmh-passkey-request`. `vault_id` and `choice`
+/// are checked by the waiting handler against what the prompt offered. A
+/// `password` (sent when the site requires user verification and the vault
+/// has no Touch ID / Windows Hello) is checked HERE against `vault_id`, off the
+/// UI thread; a wrong one answers `wrong_password` and leaves the prompt
+/// pending, so the user can try again. Only a password that verified sets
+/// `password_verified`: the WebView cannot claim it.
+#[tauri::command]
+pub async fn nmh_passkey_reply(
+    state: State<'_, AppState>,
+    req_id: String,
+    allowed: bool,
+    vault_id: Option<String>,
+    choice: Option<String>,
+    password: Option<String>,
+) -> CmdResult<()> {
+    let password = password.map(Zeroizing::new);
+    let mut password_verified = false;
+    if let (true, Some(pw), Some(vid)) = (allowed, password.as_ref(), vault_id.as_deref()) {
+        if !state.nmh.passkeys.is_pending(&req_id) {
+            return Ok(());
+        }
+        let check = {
+            let reg = state.sessions.lock().map_err(|e| e.to_string())?;
+            reg.get(vid)
+                .and_then(|s| s.vault.as_ref())
+                .map(kokos_core::vault::PasswordCheck::of)
+                .ok_or_else(|| "vault is locked".to_string())?
+        };
+        let pw = Zeroizing::new(pw.as_bytes().to_vec());
+        let ok = tauri::async_runtime::spawn_blocking(move || check.verify(&pw))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            return Err("wrong_password".into());
+        }
+        password_verified = true;
+    }
+    state.nmh.passkeys.reply(
+        &req_id,
+        crate::nmh::passkey::Answer { allowed, vault_id, choice, password_verified },
     );
     Ok(())
 }
@@ -7472,6 +7589,7 @@ mod tests {
                 is_favorite: false,
                 has_totp: false,
                 has_attachments: false,
+                has_passkey: false,
                 updated_at: 1,
                 folder_id: None,
                 tags: vec![],

@@ -403,8 +403,13 @@ export function EntryList({ onNewEntry }: { onNewEntry: () => void }) {
                   </div>
                   <div className="kv-row-sub">{entry.username ?? "—"}</div>
                 </div>
-                {entry.has_totp || entry.has_attachments ? (
+                {entry.has_totp || entry.has_attachments || entry.has_passkey ? (
                   <div className="kv-row-indicators">
+                    {entry.has_passkey ? (
+                      <span className="kv-row-passkey" title={t("list.passkeyBadgeHint")}>
+                        {t("list.passkeyBadge")}
+                      </span>
+                    ) : null}
                     {entry.has_totp ? <Icon name="shield" /> : null}
                     {entry.has_attachments ? <Icon name="clip" /> : null}
                   </div>

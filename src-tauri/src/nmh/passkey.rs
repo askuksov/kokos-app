@@ -1,0 +1,924 @@
+//! Passkeys for the browser extension: `passkey_create` and `passkey_get`.
+//!
+//! The page origin is `payload.origin`, which the extension background sets
+//! from the browser's `sender.origin`; the page never chooses it. Everything
+//! that binds a signature to a site is checked here and in
+//! `kokos_core::passkey`: the rpId must belong to that origin,
+//! `clientDataJSON` is built from it, and cross-origin frames are refused.
+//!
+//! Nothing is signed without the human: every registration and every sign-in
+//! shows the passkey prompt (`nmh-passkey-request`) and waits for its answer.
+//! A sign-in with no matching passkey answers `no_credential` at once, with
+//! no prompt, so the extension can hand the request to the browser's own
+//! WebAuthn. `passkey_probe` answers the same question without signing
+//! anything, so the extension can decide what to offer before it asks.
+//!
+//! User verification (the UV flag): Touch ID or Windows Hello when the vault
+//! has it turned on (asked once the prompt is approved), else the vault
+//! password typed in the prompt when the site requires verification. A click
+//! alone is user presence only, UV = 0.
+
+use std::collections::HashMap;
+use std::sync::{mpsc, Mutex};
+
+use kokos_core::passkey::{self as pk, store, Caller, PasskeyError};
+use kokos_nmh::protocol::{codes, Request, Response};
+use serde_json::{json, Value};
+use tauri::{Emitter, Manager};
+use zeroize::Zeroizing;
+
+use super::handlers::{self, Access, VaultChoice, VaultState};
+
+/// No passkey for this site in any unlocked vault: the extension falls back.
+pub const NO_CREDENTIAL: &str = "no_credential";
+/// A request Kokos does not serve (no ES256, a security key asked for, a
+/// cross-origin frame, verification it cannot do): the extension falls back.
+pub const NOT_SUPPORTED: &str = "not_supported";
+/// `excludeCredentials` names a passkey this vault already holds.
+pub const INVALID_STATE: &str = "invalid_state";
+/// The rpId does not belong to the origin, or the origin is not https.
+pub const RP_ID_INVALID: &str = "rp_id_invalid";
+
+/// Shows the passkey prompt in the WebView.
+pub const EV_REQUEST: &str = "nmh-passkey-request";
+/// Closes it (timed out, or every prompt cancelled by a lock).
+pub const EV_CANCEL: &str = "nmh-passkey-cancel";
+
+/// How long the prompt waits for the human. The relay waits 90 s in all,
+/// which leaves room for Touch ID and the save after the answer.
+const PROMPT_TIMEOUT_SECS: u64 = 60;
+/// The relay gives up after 90 s. Past this point since the request came in,
+/// nothing is signed or stored: the page has (or is about to have) its
+/// timeout, so a passkey made now would never reach the site.
+const SIGN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(85);
+
+/// Most `excludeCredentials` / `allowCredentials` entries read.
+const MAX_IDS: usize = 64;
+/// Most logins or passkeys offered in one prompt.
+const MAX_SHOWN: usize = 50;
+
+/// The prompt's answer. `password_verified` is never taken from the WebView:
+/// only `commands::nmh_passkey_reply` sets it, after checking the password
+/// against `vault_id` itself.
+#[derive(Debug, Default)]
+pub struct Answer {
+    pub allowed: bool,
+    pub vault_id: Option<String>,
+    /// `passkey_create`: the login to add the passkey to (`None` = a new
+    /// login). `passkey_get`: the passkey to sign with.
+    pub choice: Option<String>,
+    pub password_verified: bool,
+}
+
+/// Pending passkey prompts, each answered once (see `grants::Registry`, the
+/// same pattern for the other confirmations). The mutex is a leaf: nothing
+/// else is locked while it is held.
+#[derive(Default)]
+pub struct Prompts {
+    pending: Mutex<HashMap<String, mpsc::Sender<Answer>>>,
+}
+
+impl Prompts {
+    fn open(&self) -> (String, mpsc::Receiver<Answer>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut p) = self.pending.lock() {
+            p.insert(id.clone(), tx);
+        }
+        (id, rx)
+    }
+
+    pub fn is_pending(&self, req_id: &str) -> bool {
+        self.pending.lock().map(|p| p.contains_key(req_id)).unwrap_or(false)
+    }
+
+    /// Answers a pending prompt; an unknown or already answered id is a no-op.
+    pub fn reply(&self, req_id: &str, answer: Answer) -> bool {
+        let tx = self.pending.lock().ok().and_then(|mut p| p.remove(req_id));
+        match tx {
+            Some(tx) => {
+                let _ = tx.send(answer);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn forget(&self, req_id: &str) {
+        if let Ok(mut p) = self.pending.lock() {
+            p.remove(req_id);
+        }
+    }
+
+    /// Denies every pending prompt (lock, close, integration turned off).
+    pub fn cancel_all(&self) {
+        let drained: Vec<mpsc::Sender<Answer>> =
+            self.pending.lock().map(|mut p| p.drain().map(|(_, tx)| tx).collect()).unwrap_or_default();
+        for tx in drained {
+            let _ = tx.send(Answer::default());
+        }
+    }
+}
+
+type Fail = (&'static str, String);
+
+fn fail(code: &'static str, msg: &str) -> Fail {
+    (code, msg.to_string())
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn b64_of(v: &Value, key: &str) -> Option<Vec<u8>> {
+    str_of(v, key).and_then(pk::from_b64u)
+}
+
+/// At most `max` bytes of `s`, cut on a character boundary.
+fn clamp(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn name_of(v: &Value, key: &str) -> String {
+    clamp(str_of(v, key).unwrap_or_default().trim(), store::MAX_NAME_LEN)
+}
+
+/// Credential ids of an `excludeCredentials` / `allowCredentials` list. An id
+/// that is not base64url, or is too long to be ours, can match nothing and is
+/// skipped; a list that is not an array of objects is a bad request.
+fn id_list(p: &Value, key: &str) -> Result<Vec<Vec<u8>>, Fail> {
+    let Some(list) = p.get(key) else { return Ok(Vec::new()) };
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = list.as_array().ok_or_else(|| fail(codes::BAD_REQUEST, &format!("{key} must be a list")))?;
+    Ok(arr
+        .iter()
+        .take(MAX_IDS)
+        .filter_map(|c| b64_of(c, "id"))
+        .filter(|id| !id.is_empty() && id.len() <= pk::MAX_CREDENTIAL_ID_LEN)
+        .collect())
+}
+
+/// The trusted origin and the checked, normalized rpId.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Site {
+    origin: String,
+    rp_id: String,
+}
+
+fn rp_error(e: PasskeyError) -> Fail {
+    match e {
+        PasskeyError::CrossOrigin => fail(NOT_SUPPORTED, "cross-origin frames are not supported"),
+        PasskeyError::BadChallenge => fail(codes::BAD_REQUEST, "challenge is empty or too long"),
+        PasskeyError::BadKey => fail(codes::INTERNAL, "stored passkey is damaged"),
+        PasskeyError::BadOrigin => fail(RP_ID_INVALID, "bad origin"),
+        PasskeyError::InsecureOrigin => fail(RP_ID_INVALID, "origin is not https"),
+        PasskeyError::NotSuffix => fail(RP_ID_INVALID, "rpId does not belong to the origin"),
+        PasskeyError::PublicSuffix => fail(RP_ID_INVALID, "rpId is a public suffix"),
+    }
+}
+
+fn site(p: &Value, rp_id: Option<&str>) -> Result<Site, Fail> {
+    let origin = str_of(p, "origin").ok_or_else(|| fail(codes::BAD_REQUEST, "origin missing"))?;
+    if p.get("crossOrigin").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(rp_error(PasskeyError::CrossOrigin));
+    }
+    let rp_id = match rp_id.filter(|r| !r.is_empty()) {
+        Some(r) => r.to_string(),
+        None => pk::default_rp_id(origin).map_err(rp_error)?,
+    };
+    let rp_id = pk::check_rp_id(origin, &rp_id).map_err(rp_error)?;
+    Ok(Site { origin: origin.to_string(), rp_id })
+}
+
+/// The site's `userVerification`. Unknown values count as the default,
+/// "preferred", as the spec asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UvPolicy {
+    Required,
+    Preferred,
+    Discouraged,
+}
+
+fn uv_policy(v: Option<&str>) -> UvPolicy {
+    match v {
+        Some("required") => UvPolicy::Required,
+        Some("discouraged") => UvPolicy::Discouraged,
+        _ => UvPolicy::Preferred,
+    }
+}
+
+/// How a vault verifies the user for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UvMode {
+    /// A click only: UV = 0.
+    None,
+    /// Touch ID / Windows Hello after the click: UV = 1.
+    Gate,
+    /// The vault password typed in the prompt: UV = 1.
+    Password,
+    /// Verification is required and this vault cannot do it (it needs a key
+    /// file, which the prompt does not take, and has no OS gate).
+    Unavailable,
+}
+
+/// A vault with Touch ID / Windows Hello uses it whenever the site does not
+/// discourage verification; without it, the password is asked only when the
+/// site requires verification.
+fn uv_mode(policy: UvPolicy, gate: bool, needs_keyfile: bool) -> UvMode {
+    match policy {
+        UvPolicy::Discouraged => UvMode::None,
+        _ if gate => UvMode::Gate,
+        UvPolicy::Preferred => UvMode::None,
+        UvPolicy::Required if needs_keyfile => UvMode::Unavailable,
+        UvPolicy::Required => UvMode::Password,
+    }
+}
+
+struct CreateArgs {
+    site: Site,
+    rp_name: String,
+    user_handle: Vec<u8>,
+    user_name: String,
+    user_display_name: String,
+    challenge: Vec<u8>,
+    exclude: Vec<Vec<u8>>,
+    uv: UvPolicy,
+}
+
+fn create_args(p: &Value) -> Result<CreateArgs, Fail> {
+    let rp = p.get("rp").cloned().unwrap_or(Value::Null);
+    let site = site(p, str_of(&rp, "id"))?;
+    let challenge = b64_of(p, "challenge").ok_or_else(|| fail(codes::BAD_REQUEST, "challenge missing"))?;
+    let user = p.get("user").cloned().unwrap_or(Value::Null);
+    let user_handle = b64_of(&user, "id")
+        .filter(|h| !h.is_empty() && h.len() <= store::MAX_USER_HANDLE_LEN)
+        .ok_or_else(|| fail(codes::BAD_REQUEST, "user.id missing or too long"))?;
+
+    // An empty list means the spec's default (ES256 and RS256).
+    let params = p.get("pubKeyCredParams").and_then(Value::as_array).cloned().unwrap_or_default();
+    let es256 = params.is_empty()
+        || params.iter().any(|c| {
+            c.get("alg").and_then(Value::as_i64) == Some(pk::COSE_ES256)
+                && str_of(c, "type").is_none_or(|t| t == "public-key")
+        });
+    if !es256 {
+        return Err(fail(NOT_SUPPORTED, "ES256 is not offered"));
+    }
+    let sel = p.get("authenticatorSelection").cloned().unwrap_or(Value::Null);
+    if str_of(&sel, "authenticatorAttachment") == Some("cross-platform") {
+        return Err(fail(NOT_SUPPORTED, "the site asks for a security key"));
+    }
+    let rp_name = match name_of(&rp, "name") {
+        n if n.is_empty() => site.rp_id.clone(),
+        n => n,
+    };
+    Ok(CreateArgs {
+        rp_name,
+        user_handle,
+        user_name: name_of(&user, "name"),
+        user_display_name: name_of(&user, "displayName"),
+        challenge,
+        exclude: id_list(p, "excludeCredentials")?,
+        uv: uv_policy(str_of(&sel, "userVerification")),
+        site,
+    })
+}
+
+struct GetArgs {
+    site: Site,
+    challenge: Vec<u8>,
+    allow: Vec<Vec<u8>>,
+    uv: UvPolicy,
+}
+
+fn get_args(p: &Value) -> Result<GetArgs, Fail> {
+    let challenge = b64_of(p, "challenge").ok_or_else(|| fail(codes::BAD_REQUEST, "challenge missing"))?;
+    lookup_args(p, challenge)
+}
+
+/// `get_args` without a challenge, for `passkey_probe`.
+fn lookup_args(p: &Value, challenge: Vec<u8>) -> Result<GetArgs, Fail> {
+    let site = site(p, str_of(p, "rpId"))?;
+    let allow = id_list(p, "allowCredentials")?;
+    // A non-empty allow list none of whose ids could be ours matches nothing.
+    let listed = p.get("allowCredentials").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    if listed && allow.is_empty() {
+        return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
+    }
+    Ok(GetArgs { site, challenge, allow, uv: uv_policy(str_of(p, "userVerification")) })
+}
+
+/// One open vault as the prompt offers it.
+#[derive(Debug, Clone, serde::Serialize)]
+struct VaultView {
+    id: String,
+    locked: bool,
+    uv: UvMode,
+}
+
+/// Every open vault (plus the tabs restored locked) with how it would verify
+/// the user. `Err` when none can be read: `locked` (or `no_vault`).
+fn vault_views(app: &tauri::AppHandle, policy: UvPolicy) -> Result<Vec<VaultView>, Fail> {
+    let st = app.state::<crate::state::AppState>();
+    let (states, keyfile): (Vec<(String, VaultState)>, Vec<bool>) = {
+        let mut reg = st.sessions.lock().map_err(|_| fail(codes::LOCKED, "vault session is unavailable"))?;
+        let states = handlers::vault_states(&mut reg);
+        let keyfile = states
+            .iter()
+            .map(|(id, _)| {
+                reg.get(id).and_then(|s| s.vault.as_ref()).is_some_and(|v| v.header.requires_keyfile())
+            })
+            .collect();
+        (states, keyfile)
+    };
+    let choices = handlers::save_choices(&states);
+    let restored = st.restored_locked.lock().map(|g| g.clone()).unwrap_or_default();
+    let choices = handlers::with_restored_locked(choices, &restored);
+    if choices.is_empty() {
+        return Err(fail(codes::NO_VAULT, "no vault is open"));
+    }
+    let gate_here = crate::gated_unlock::is_available();
+    let views: Vec<VaultView> = choices
+        .into_iter()
+        .map(|VaultChoice { id, locked }| {
+            // A vault out on loan is busy, not readable: offer it as locked.
+            let readable = !locked && states.iter().any(|(sid, s)| sid == &id && *s == VaultState::Open);
+            let needs_keyfile = states.iter().zip(&keyfile).any(|((sid, _), k)| sid == &id && *k);
+            let uv = if readable {
+                uv_mode(policy, gate_here && crate::gated_unlock::has(&id), needs_keyfile)
+            } else {
+                UvMode::Unavailable
+            };
+            VaultView { id, locked: !readable, uv }
+        })
+        .collect();
+    if views.iter().all(|v| v.locked) {
+        return Err(fail(codes::LOCKED, "vault is locked"));
+    }
+    if views.iter().all(|v| v.locked || v.uv == UvMode::Unavailable) {
+        return Err(fail(NOT_SUPPORTED, "user verification is not available"));
+    }
+    Ok(views)
+}
+
+/// The first vault the prompt preselects: readable and able to verify.
+fn default_vault(views: &[VaultView]) -> Option<&VaultView> {
+    views.iter().find(|v| !v.locked && v.uv != UvMode::Unavailable)
+}
+
+/// The vault an approved answer names, if the prompt offered it as usable.
+fn picked_vault<'a>(views: &'a [VaultView], answer: &Answer) -> Option<&'a VaultView> {
+    let id = answer.vault_id.as_deref()?;
+    views.iter().find(|v| v.id == id && !v.locked && v.uv != UvMode::Unavailable)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Shows the prompt and waits for the human. A window that was in the tray
+/// goes back there afterwards. Any failure to show it is a denial.
+fn ask(app: &tauri::AppHandle, mut prompt: Value) -> Answer {
+    let st = app.state::<crate::state::AppState>();
+    let (req_id, rx) = st.nmh.passkeys.open();
+    prompt["req_id"] = json!(req_id);
+    prompt["timeout_secs"] = json!(PROMPT_TIMEOUT_SECS);
+    prompt["expires_at_ms"] = json!(now_ms() + PROMPT_TIMEOUT_SECS * 1000);
+    let Some(w) = app.get_webview_window("main") else {
+        st.nmh.passkeys.forget(&req_id);
+        return Answer::default();
+    };
+    if app.emit(EV_REQUEST, prompt).is_err() {
+        st.nmh.passkeys.forget(&req_id);
+        return Answer::default();
+    }
+    let was_hidden = crate::tray::is_main_hidden(app);
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+
+    let answer = match rx.recv_timeout(std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS)) {
+        Ok(a) => a,
+        Err(_) => {
+            st.nmh.passkeys.forget(&req_id);
+            let _ = app.emit(EV_CANCEL, json!({ "req_id": req_id }));
+            Answer::default()
+        }
+    };
+    if was_hidden && crate::tray::can_hide_to_tray(app) {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || crate::tray::hide_window(&handle));
+    }
+    answer
+}
+
+/// Whether the user is verified for `view`'s vault after an approved prompt:
+/// `Some(uv)`, or `None` when verification failed or was cancelled.
+fn verify_user(view: &VaultView, answer: &Answer) -> Option<bool> {
+    match view.uv {
+        UvMode::None => Some(false),
+        UvMode::Password => answer.password_verified.then_some(true),
+        // The OS shows its own sheet; reading the gated copy is the check.
+        UvMode::Gate => crate::gated_unlock::unlock(&view.id).ok().map(|pw| {
+            drop(Zeroizing::new(pw));
+            true
+        }),
+        UvMode::Unavailable => None,
+    }
+}
+
+fn denied(app: &tauri::AppHandle, req: &Request, vault_id: Option<&str>, rp_id: &str) -> Response {
+    let detail = format!("{}@{rp_id}", req.action);
+    super::audit_denial(app, vault_id, &format!("confirm:{detail}"), &detail);
+    Response::err(&req.id, codes::DENIED, "the passkey request was not approved")
+}
+
+/// Borrows `vault_id`'s open vault for a write, runs `f`, and gives it back.
+fn with_vault<T>(
+    app: &tauri::AppHandle,
+    vault_id: &str,
+    f: impl FnOnce(&mut kokos_core::vault::OpenVault) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    let st = app.state::<crate::state::AppState>();
+    let mut v = {
+        let mut reg = st.sessions.lock().map_err(|_| fail(codes::INTERNAL, "vault session is unavailable"))?;
+        let s = reg.get_mut(vault_id).ok_or_else(|| fail(codes::NO_VAULT, "no vault is open"))?;
+        match handlers::classify_access(s) {
+            Access::Open => {}
+            Access::Locked => return Err(fail(codes::LOCKED, "vault is locked")),
+            Access::NoVault => return Err(fail(codes::NO_VAULT, "no vault is open")),
+        }
+        s.begin_borrow().ok_or_else(|| fail(codes::LOCKED, "vault is locked"))?
+    };
+    let out = f(&mut v);
+    match st.sessions.lock() {
+        Ok(mut reg) => match reg.get_mut(vault_id) {
+            Some(s) => s.end_borrow(v),
+            None => return Err(fail(codes::INTERNAL, "vault session is unavailable")),
+        },
+        Err(_) => return Err(fail(codes::INTERNAL, "vault session is unavailable")),
+    }
+    out
+}
+
+/// A login the passkey may be added to.
+#[derive(Debug, Clone, serde::Serialize)]
+struct EntryOption {
+    vault_id: String,
+    id: String,
+    title: String,
+    username: Option<String>,
+}
+
+/// `passkey_create`: registers a new passkey with a login, after the prompt.
+///
+/// Answers `invalid_state` at once when an unlocked vault already holds one
+/// of `excludeCredentials`. Otherwise the prompt offers the unlocked vaults
+/// and, in each, the logins saved for this site plus "new login" (titled with
+/// the site's name, the user name as Username, the origin as URL).
+pub fn create(app: &tauri::AppHandle, req: &Request) -> Response {
+    match create_inner(app, req) {
+        Ok(r) => r,
+        Err((code, msg)) => Response::err(&req.id, code, &msg),
+    }
+}
+
+fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
+    let started = std::time::Instant::now();
+    let args = create_args(&req.payload)?;
+    let views = vault_views(app, args.uv)?;
+    let rp_id = args.site.rp_id.clone();
+
+    let mut entries: Vec<EntryOption> = Vec::new();
+    {
+        let st = app.state::<crate::state::AppState>();
+        let reg = st.sessions.lock().map_err(|_| fail(codes::LOCKED, "vault session is unavailable"))?;
+        for view in views.iter().filter(|v| !v.locked) {
+            let Some(v) = reg.get(&view.id).and_then(|s| s.vault.as_ref()) else { continue };
+            if store::holds_any(&v.conn, &rp_id, &args.exclude).map_err(|_| fail(codes::INTERNAL, "failed to read the vault"))? {
+                return Err(fail(INVALID_STATE, "this passkey is already saved"));
+            }
+            let logins = kokos_core::logins::for_url(&v.conn, &args.site.origin, MAX_SHOWN)
+                .map_err(|_| fail(codes::INTERNAL, "failed to read the vault"))?;
+            for h in logins {
+                if entries.len() < MAX_SHOWN {
+                    entries.push(EntryOption { vault_id: view.id.clone(), id: h.id, title: h.title, username: h.username });
+                }
+            }
+        }
+    }
+    let default = default_vault(&views).ok_or_else(|| fail(NOT_SUPPORTED, "user verification is not available"))?;
+    // Preselect the login whose username is the one being registered.
+    let default_entry = entries
+        .iter()
+        .find(|e| {
+            !args.user_name.is_empty()
+                && e.vault_id == default.id
+                && e.username.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&args.user_name))
+        })
+        .map(|e| e.id.clone());
+
+    let answer = ask(
+        app,
+        json!({
+            "kind": "create",
+            "rp_id": rp_id,
+            "rp_name": args.rp_name,
+            "user_name": args.user_name,
+            "user_display_name": args.user_display_name,
+            "vaults": views,
+            "default_vault": default.id,
+            "entries": entries,
+            "default_entry": default_entry,
+        }),
+    );
+    let Some(view) = answer.allowed.then(|| picked_vault(&views, &answer)).flatten() else {
+        return Ok(denied(app, req, Some(&default.id), &rp_id));
+    };
+    if let Some(id) = answer.choice.as_deref() {
+        if !entries.iter().any(|e| e.id == id && e.vault_id == view.id) {
+            return Ok(denied(app, req, Some(&view.id), &rp_id));
+        }
+    }
+    let Some(uv) = verify_user(view, &answer) else {
+        return Ok(denied(app, req, Some(&view.id), &rp_id));
+    };
+    if started.elapsed() > SIGN_DEADLINE {
+        return Err(fail(codes::TIMEOUT, "the request took too long"));
+    }
+
+    let caller = Caller { origin: &args.site.origin, cross_origin: false };
+    let reg = pk::make_credential(caller, &rp_id, &args.challenge, uv).map_err(rp_error)?;
+    let now = kokos_core::db::now_unix();
+    let new_key = store::NewPasskey {
+        credential_id: reg.credential_id.clone(),
+        rp_id: rp_id.clone(),
+        rp_name: Some(args.rp_name.clone()),
+        user_handle: Some(args.user_handle.clone()),
+        user_name: Some(args.user_name.clone()).filter(|n| !n.is_empty()),
+        user_display_name: Some(args.user_display_name.clone()).filter(|n| !n.is_empty()),
+        algorithm: pk::COSE_ES256,
+        private_key: Zeroizing::new(reg.private_key.to_vec()),
+        discoverable: true,
+        created_at: None,
+    };
+    let choice = answer.choice.clone();
+    with_vault(app, &view.id, |v| {
+        kokos_core::vault::save_or_restore(v, |v| {
+            let entry_id = match &choice {
+                Some(id) => id.clone(),
+                None => {
+                    let title = clamp(&args.rp_name, 256);
+                    let fields = handlers::new_login_fields(&args.site.origin, &args.user_name, "");
+                    let entry = kokos_core::entries::NewEntry {
+                        title,
+                        folder_id: None,
+                        notes: None,
+                        entry_type: "login".into(),
+                        fields,
+                    };
+                    kokos_core::entries::create(&v.conn, entry, now)?.id
+                }
+            };
+            // A new registration for the same account replaces the old one,
+            // as an authenticator does (same rpId and user handle).
+            store::delete_same_account(&v.conn, &rp_id, &args.user_handle)?;
+            store::insert(&v.conn, &entry_id, &new_key, now)?
+                .ok_or(kokos_core::VaultError::PasskeyInvalid)
+        })
+        .map_err(|_| fail(codes::INTERNAL, "failed to save the passkey"))
+    })?;
+
+    handlers::audit_event_in(app, &view.id, "passkey_created", Some(&rp_id));
+    let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
+    Ok(Response::ok(
+        &req.id,
+        json!({
+            "credentialId": pk::b64u(&reg.credential_id),
+            "clientDataJSON": pk::b64u(reg.client_data_json.as_bytes()),
+            "attestationObject": pk::b64u(&reg.attestation_object),
+            "authenticatorData": pk::b64u(&reg.authenticator_data),
+            "publicKey": pk::b64u(&reg.public_key),
+            "publicKeyAlgorithm": pk::COSE_ES256,
+            "transports": ["hybrid", "internal"],
+            "userVerified": uv,
+        }),
+    ))
+}
+
+/// A passkey the prompt offers for a sign-in.
+#[derive(Debug, Clone, serde::Serialize)]
+struct PasskeyOption {
+    vault_id: String,
+    id: String,
+    user_name: Option<String>,
+    user_display_name: Option<String>,
+    entry_title: String,
+    last_used_at: Option<i64>,
+}
+
+/// `passkey_get`: signs the site's challenge with a stored passkey, after the
+/// prompt. No matching passkey in any unlocked vault answers `no_credential`
+/// without a prompt.
+pub fn get(app: &tauri::AppHandle, req: &Request) -> Response {
+    match get_inner(app, req) {
+        Ok(r) => r,
+        Err((code, msg)) => Response::err(&req.id, code, &msg),
+    }
+}
+
+/// `passkey_probe { origin, rpId?, allowCredentials?, userVerification?,
+/// purpose }`: whether an unlocked vault could answer, with no prompt and no
+/// signature. `purpose: "create"` only checks that a vault can take a new
+/// passkey; otherwise it answers `no_credential` when no passkey matches.
+/// `locked`, `no_vault` and `not_supported` mean the same as for the real
+/// request.
+pub fn probe(app: &tauri::AppHandle, req: &Request) -> Response {
+    let run = || -> Result<Response, Fail> {
+        let p = &req.payload;
+        if str_of(p, "purpose") == Some("create") {
+            let site = site(p, str_of(p, "rpId"))?;
+            vault_views(app, uv_policy(str_of(p, "userVerification")))?;
+            return Ok(Response::ok(&req.id, json!({ "rpId": site.rp_id })));
+        }
+        let args = lookup_args(p, Vec::new())?;
+        let views = vault_views(app, args.uv)?;
+        if matching_passkeys(app, &views, &args)?.is_empty() {
+            return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
+        }
+        Ok(Response::ok(&req.id, json!({ "rpId": args.site.rp_id })))
+    };
+    run().unwrap_or_else(|(code, msg)| Response::err(&req.id, code, &msg))
+}
+
+/// The passkeys for `args` in the vaults that can verify the user, at most
+/// `MAX_SHOWN`, in vault order.
+fn matching_passkeys(app: &tauri::AppHandle, views: &[VaultView], args: &GetArgs) -> Result<Vec<PasskeyOption>, Fail> {
+    let rp_id = &args.site.rp_id;
+    let mut found: Vec<PasskeyOption> = Vec::new();
+    {
+        let st = app.state::<crate::state::AppState>();
+        let reg = st.sessions.lock().map_err(|_| fail(codes::LOCKED, "vault session is unavailable"))?;
+        for view in views.iter().filter(|v| !v.locked && v.uv != UvMode::Unavailable) {
+            let Some(v) = reg.get(&view.id).and_then(|s| s.vault.as_ref()) else { continue };
+            let read = |e| fail(codes::INTERNAL, &format!("failed to read the vault: {e}"));
+            for m in store::matching(&v.conn, rp_id, &args.allow).map_err(read)? {
+                if found.len() >= MAX_SHOWN {
+                    break;
+                }
+                let entry_title: String = v
+                    .conn
+                    .query_row("SELECT title FROM entries WHERE id = ?1", [&m.entry_id], |r| r.get(0))
+                    .unwrap_or_default();
+                found.push(PasskeyOption {
+                    vault_id: view.id.clone(),
+                    id: m.id,
+                    user_name: m.user_name,
+                    user_display_name: m.user_display_name,
+                    entry_title,
+                    last_used_at: m.last_used_at,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
+    let started = std::time::Instant::now();
+    let args = get_args(&req.payload)?;
+    let views = vault_views(app, args.uv)?;
+    let rp_id = args.site.rp_id.clone();
+    let found = matching_passkeys(app, &views, &args)?;
+    let Some(first) = found.first() else {
+        return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
+    };
+    let default_vault = first.vault_id.clone();
+
+    let answer = ask(
+        app,
+        json!({
+            "kind": "get",
+            "rp_id": rp_id,
+            "vaults": views,
+            "default_vault": default_vault,
+            "passkeys": found,
+        }),
+    );
+    let picked = answer
+        .allowed
+        .then(|| picked_vault(&views, &answer))
+        .flatten()
+        .zip(answer.choice.as_deref())
+        .filter(|(view, id)| found.iter().any(|p| p.id == *id && p.vault_id == view.id));
+    let Some((view, passkey_id)) = picked else {
+        return Ok(denied(app, req, Some(&default_vault), &rp_id));
+    };
+    let Some(uv) = verify_user(view, &answer) else {
+        return Ok(denied(app, req, Some(&view.id), &rp_id));
+    };
+    if started.elapsed() > SIGN_DEADLINE {
+        return Err(fail(codes::TIMEOUT, "the request took too long"));
+    }
+
+    let caller = Caller { origin: &args.site.origin, cross_origin: false };
+    let (assertion, meta) = with_vault(app, &view.id, |v| {
+        let unreadable = |_| fail(codes::INTERNAL, "failed to read the vault");
+        let meta = store::get(&v.conn, passkey_id)
+            .map_err(unreadable)?
+            .filter(|m| m.rp_id == rp_id)
+            .ok_or_else(|| fail(NO_CREDENTIAL, "the passkey is gone"))?;
+        let key = store::private_key(&v.conn, passkey_id)
+            .map_err(unreadable)?
+            .ok_or_else(|| fail(NO_CREDENTIAL, "the passkey is gone"))?;
+        let assertion = pk::get_assertion(caller, &rp_id, &args.challenge, &key, uv).map_err(rp_error)?;
+        // The sign-in date is a convenience: a failed save does not undo it.
+        let now = kokos_core::db::now_unix();
+        let _ = kokos_core::vault::save_or_restore(v, |v| store::touch(&v.conn, passkey_id, now));
+        Ok((assertion, meta))
+    })?;
+
+    handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
+    let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
+    Ok(Response::ok(
+        &req.id,
+        json!({
+            "credentialId": pk::b64u(&meta.credential_id),
+            "clientDataJSON": pk::b64u(assertion.client_data_json.as_bytes()),
+            "authenticatorData": pk::b64u(&assertion.authenticator_data),
+            "signature": pk::b64u(&assertion.signature),
+            "userHandle": meta.user_handle.as_deref().map(pk::b64u),
+            "userVerified": uv,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(o: &str) -> Value {
+        json!({ "origin": o })
+    }
+
+    #[test]
+    fn site_defaults_the_rp_id_to_the_host_and_normalizes_it() {
+        let s = site(&origin("https://Login.Example.com"), None).unwrap();
+        assert_eq!(s.rp_id, "login.example.com");
+        let s = site(&origin("https://login.example.com"), Some("Example.COM")).unwrap();
+        assert_eq!(s.rp_id, "example.com");
+        assert_eq!(site(&origin("https://login.example.com"), Some("")).unwrap().rp_id, "login.example.com");
+    }
+
+    #[test]
+    fn site_refuses_foreign_insecure_and_cross_origin_requests() {
+        assert_eq!(site(&json!({}), None).unwrap_err().0, codes::BAD_REQUEST);
+        assert_eq!(site(&origin("https://example.com"), Some("evil.com")).unwrap_err().0, RP_ID_INVALID);
+        assert_eq!(site(&origin("http://example.com"), None).unwrap_err().0, RP_ID_INVALID);
+        assert_eq!(site(&origin("https://a.github.io"), Some("github.io")).unwrap_err().0, RP_ID_INVALID);
+        let cross = json!({ "origin": "https://example.com", "crossOrigin": true });
+        assert_eq!(site(&cross, None).unwrap_err().0, NOT_SUPPORTED);
+    }
+
+    fn create_payload() -> Value {
+        json!({
+            "origin": "https://example.com",
+            "rp": { "id": "example.com", "name": "Example" },
+            "user": { "id": "AQID", "name": "quokka@example.com", "displayName": "Quokka" },
+            "challenge": "MDEyMzQ1Njc4OWFiY2RlZg",
+            "pubKeyCredParams": [{ "type": "public-key", "alg": -8 }, { "type": "public-key", "alg": -7 }],
+            "excludeCredentials": [{ "type": "public-key", "id": "AAEC" }, { "id": "+++" }],
+            "authenticatorSelection": { "userVerification": "required" }
+        })
+    }
+
+    #[test]
+    fn create_args_reads_a_full_request() {
+        let a = create_args(&create_payload()).unwrap();
+        assert_eq!(a.site.rp_id, "example.com");
+        assert_eq!(a.rp_name, "Example");
+        assert_eq!(a.user_handle, vec![1, 2, 3]);
+        assert_eq!((a.user_name.as_str(), a.user_display_name.as_str()), ("quokka@example.com", "Quokka"));
+        assert_eq!(a.challenge, b"0123456789abcdef");
+        assert_eq!(a.exclude, vec![vec![0, 1, 2]], "an id that is not base64url is skipped");
+        assert_eq!(a.uv, UvPolicy::Required);
+    }
+
+    #[test]
+    fn create_args_falls_back_when_kokos_cannot_serve() {
+        let mut p = create_payload();
+        p["pubKeyCredParams"] = json!([{ "type": "public-key", "alg": -257 }]);
+        assert_eq!(create_args(&p).err().unwrap().0, NOT_SUPPORTED, "RS256 only");
+        let mut p = create_payload();
+        p["pubKeyCredParams"] = json!([]);
+        assert!(create_args(&p).is_ok(), "an empty list includes ES256");
+        let mut p = create_payload();
+        p["authenticatorSelection"] = json!({ "authenticatorAttachment": "cross-platform" });
+        assert_eq!(create_args(&p).err().unwrap().0, NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn create_args_needs_a_challenge_and_a_short_user_id() {
+        let mut p = create_payload();
+        p["challenge"] = json!(null);
+        assert_eq!(create_args(&p).err().unwrap().0, codes::BAD_REQUEST);
+        let mut p = create_payload();
+        p["user"]["id"] = json!(pk::b64u(&[7u8; 65]));
+        assert_eq!(create_args(&p).err().unwrap().0, codes::BAD_REQUEST);
+        let mut p = create_payload();
+        p["rp"] = json!({ "id": "example.com" });
+        assert_eq!(create_args(&p).unwrap().rp_name, "example.com", "no name: the rpId is shown");
+        let mut p = create_payload();
+        p["user"]["name"] = json!("x".repeat(5000));
+        assert_eq!(create_args(&p).unwrap().user_name.len(), store::MAX_NAME_LEN);
+    }
+
+    #[test]
+    fn get_args_reads_the_allow_list() {
+        let p = json!({
+            "origin": "https://example.com",
+            "challenge": "AQID",
+            "allowCredentials": [{ "type": "public-key", "id": "AAEC" }],
+            "userVerification": "discouraged"
+        });
+        let a = get_args(&p).unwrap();
+        assert_eq!((a.site.rp_id.as_str(), a.allow.clone(), a.uv), ("example.com", vec![vec![0, 1, 2]], UvPolicy::Discouraged));
+        let none_ours = json!({ "origin": "https://example.com", "challenge": "AQID", "allowCredentials": [{ "id": "!!" }] });
+        assert_eq!(get_args(&none_ours).err().unwrap().0, NO_CREDENTIAL);
+        let bad = json!({ "origin": "https://example.com", "challenge": "AQID", "allowCredentials": "x" });
+        assert_eq!(get_args(&bad).err().unwrap().0, codes::BAD_REQUEST);
+    }
+
+    #[test]
+    fn uv_mode_follows_policy_gate_and_key_file() {
+        use UvMode::*;
+        use UvPolicy::*;
+        assert_eq!(uv_mode(Discouraged, true, false), None);
+        assert_eq!(uv_mode(Preferred, true, false), Gate);
+        assert_eq!(uv_mode(Preferred, false, false), None);
+        assert_eq!(uv_mode(Required, true, true), Gate);
+        assert_eq!(uv_mode(Required, false, false), Password);
+        assert_eq!(uv_mode(Required, false, true), Unavailable);
+        assert_eq!(uv_policy(Some("bogus")), Preferred);
+        assert_eq!(uv_policy(Option::None), Preferred);
+    }
+
+    #[test]
+    fn verify_user_never_takes_the_password_on_trust() {
+        let view = |uv| VaultView { id: "v".into(), locked: false, uv };
+        let unverified = Answer { allowed: true, ..Default::default() };
+        let verified = Answer { allowed: true, password_verified: true, ..Default::default() };
+        assert_eq!(verify_user(&view(UvMode::None), &unverified), Some(false));
+        assert_eq!(verify_user(&view(UvMode::Password), &unverified), None);
+        assert_eq!(verify_user(&view(UvMode::Password), &verified), Some(true));
+        assert_eq!(verify_user(&view(UvMode::Unavailable), &verified), None);
+    }
+
+    #[test]
+    fn a_pick_must_be_an_offered_usable_vault() {
+        let views = vec![
+            VaultView { id: "a".into(), locked: false, uv: UvMode::None },
+            VaultView { id: "b".into(), locked: true, uv: UvMode::Unavailable },
+            VaultView { id: "c".into(), locked: false, uv: UvMode::Unavailable },
+        ];
+        let pick = |id: &str| Answer { allowed: true, vault_id: Some(id.into()), ..Default::default() };
+        assert_eq!(picked_vault(&views, &pick("a")).map(|v| v.id.as_str()), Some("a"));
+        assert!(picked_vault(&views, &pick("b")).is_none());
+        assert!(picked_vault(&views, &pick("c")).is_none());
+        assert!(picked_vault(&views, &pick("zzz")).is_none());
+        assert!(picked_vault(&views, &Answer { allowed: true, ..Default::default() }).is_none());
+        assert_eq!(default_vault(&views).map(|v| v.id.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn prompts_answer_once_and_cancel_all_denies() {
+        let p = Prompts::default();
+        let (id, rx) = p.open();
+        assert!(p.is_pending(&id));
+        assert!(p.reply(&id, Answer { allowed: true, ..Default::default() }));
+        assert!(!p.reply(&id, Answer::default()), "a second answer is a no-op");
+        assert!(rx.recv().unwrap().allowed);
+        let (_, rx) = p.open();
+        p.cancel_all();
+        assert!(!rx.recv().unwrap().allowed);
+    }
+
+    #[test]
+    fn clamp_cuts_on_a_char_boundary() {
+        assert_eq!(clamp("ab", 5), "ab");
+        assert_eq!(clamp("жжж", 5), "жж");
+    }
+}
