@@ -110,7 +110,8 @@ pub struct ExportPasskey {
     pub private_key: String,
     #[serde(default = "default_true")]
     pub discoverable: bool,
-    pub created_at: i64,
+    #[serde(default)]
+    pub created_at: Option<i64>,
     #[serde(default)]
     pub last_used_at: Option<i64>,
 }
@@ -358,7 +359,7 @@ fn read_passkeys(conn: &Connection, entry_id: &str) -> Result<Vec<ExportPasskey>
             algorithm: m.algorithm,
             private_key: b64u(&key),
             discoverable: m.discoverable,
-            created_at: m.created_at,
+            created_at: Some(m.created_at),
             last_used_at: m.last_used_at,
         })
         .collect())
@@ -383,7 +384,7 @@ fn import_passkeys(tx: &Connection, entry_id: &str, passkeys: &[ExportPasskey], 
                 algorithm: p.algorithm,
                 private_key: zeroize::Zeroizing::new(from_b64u(&p.private_key)?),
                 discoverable: p.discoverable,
-                created_at: Some(p.created_at),
+                created_at: p.created_at,
             })
         })();
         let stored = match decoded {
