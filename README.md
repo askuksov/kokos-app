@@ -41,6 +41,10 @@ interface. It runs on macOS, Linux and Windows.
   [Chrome Web Store](https://chromewebstore.google.com/detail/kokos/bomiboipfgkkpdpdgpnanimjkilabddb)
   or [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/kokos-password-manager/);
   source in [kokos-extension](https://github.com/askuksov/kokos-extension).
+- **Passkeys (beta, opt-in).** Save websites' passkeys in your vault and sign
+  in with them through the browser extension, with every use approved in the
+  app. Imported from Bitwarden and KeePassXC, kept in Kokos JSON exports. See
+  [docs/passkeys.md](docs/passkeys.md).
 - **AI assistant (opt-in, MCP).** Let Claude Desktop, Claude Code or another
   MCP client help sort entries into folders and tags. It never sees passwords,
   one-time codes or card data, and every change waits for your approval in the
