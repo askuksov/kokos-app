@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: 2026-11-11_
+_Last updated: 2026-12-18_
 
 Kokos Password Manager is a local-first password manager. Your vault is a single
 encrypted file on your own disk. There is no Kokos account, no Kokos server, and
@@ -113,10 +113,16 @@ What the extension reads, and where it goes:
 - **Logins from your vault.** Usernames, passwords and one-time codes come only
   from the Kokos app. By default the app asks you to confirm before it reveals a
   password or code to the extension.
+- **Passkey requests (only if you turn passkeys on).** On sites you enabled, the
+  extension passes a site's request to create or use a passkey (the site's
+  address, the account name the site gives and the site's one-time challenge)
+  to the Kokos app, which asks you to approve it. Only the signed answer comes
+  back; the passkey's private key never leaves the app.
 
 The extension stores two lists in the browser's local extension storage: the
-sites you enabled and the sites where you turned off save offers. It stores no
-password, username or other secret. Removing the extension removes both lists.
+sites you enabled and the sites where you turned off save offers, plus whether
+passkeys are on. It stores no password, username, passkey or other secret.
+Removing the extension removes them.
 
 Browser stores call this handling of authentication information and browsing
 activity, and the extension declares both. The data is used only to fill and

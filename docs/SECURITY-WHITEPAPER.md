@@ -1,6 +1,6 @@
 # Kokos Password Manager — Security Whitepaper
 
-_Last updated: 2026-12-13. Describes Kokos 0.4.0._
+_Last updated: 2026-12-18. Describes Kokos 0.5.0._
 
 This document explains how Kokos protects your vault: which keys exist, where
 they live, what is encrypted and with what, what can leave your device, and
@@ -54,6 +54,7 @@ treated as untrusted: every command it sends is checked again in Rust.
 | Vault encryption | XChaCha20-Poly1305 (AEAD) | 256-bit key, a fresh random 192-bit nonce on every save and every password change; a nonce is never reused or derived |
 | Breach check | SHA-1, k-anonymity | Only the first 5 hex characters of the hash leave the device (section 7) |
 | Search index sealing | XChaCha20-Poly1305 | Under a subkey derived from the vault key with a separate label |
+| Passkeys (beta) | ECDSA P-256 with SHA-256 (WebAuthn ES256) | One fresh key pair per passkey; the private key is stored in the encrypted vault and used only inside the app |
 
 Both the key derivation and the encryption are checked against independently
 generated reference vectors, so a silent change of algorithm or parameters
@@ -65,7 +66,8 @@ holds what the app needs before it can decrypt: a magic value, the format
 version, flags (for example "a key file is required"), the optional password
 hint, the Argon2id parameters, the salt and the nonce. It contains no secret
 material. Everything else — every entry, field, folder, tag, attachment,
-password history and the vault's activity log — is in the encrypted body.
+passkey, password history and the vault's activity log — is in the encrypted
+body.
 The [file format specification](FORMAT.md) describes every byte of the header,
 the key derivation, the encryption and the database inside, with test vectors,
 so a vault can be read and written without Kokos.
@@ -151,9 +153,23 @@ browser extension  →  native-messaging host  →  local socket or pipe  →  K
 - **Unlock.** If every vault is locked, the extension can ask the app to show
   its unlock dialog. You type the master password (or use Touch ID) in the app,
   never in the browser; the extension only learns that a vault is now readable.
+- **Passkeys (beta, off by default).** Turned on in the extension's
+  settings, Kokos can save a website's passkey and sign in with it, on the
+  sites you enabled. The page asks first in a small card whether to use Kokos
+  or another device; with Kokos, the app shows its own prompt, where you pick
+  the vault and the login and approve. Nothing is signed without that approval.
+  The website's address comes from the browser, not from the page, and the app
+  checks that the site may use the passkey (its own domain or a parent domain,
+  never a shared suffix like `co.uk` or `github.io`), so a phishing page cannot
+  get a signature for another site. When the site asks Kokos to verify you,
+  the app uses Touch ID or Windows Hello if the vault has it, otherwise your
+  vault password typed in the prompt. The private key never leaves the app:
+  the extension and the page receive only signatures. Cross-origin frames,
+  security-key requests and algorithms other than ES256 are left to the
+  browser's own passkeys.
 - **What the extension keeps.** Only non-secret preferences: the sites you
-  enabled, the sites where you turned off save offers or the icon, and your data
-  consent choice. No password, username or other secret is written to the
+  enabled, the sites where you turned off save offers or the icon, whether
+  passkeys are on, and your data consent choice. No password, username or other secret is written to the
   browser's storage.
 
 ## 6. Sync
@@ -311,6 +327,14 @@ information.
     registrable domain, so a login saved for `example.com` is also offered on
     `shop.example.com`. Shared hosting that gives users their own subdomains
     and is not on the public suffix list is treated as one site.
+18. **Passkeys are a beta.** They work in Chrome and Firefox on the sites you
+    enabled, in the top frame only, and not yet in the browser's passkey
+    autofill (conditional UI). Sites that only accept certified authenticators
+    (attestation, AAGUID allow lists) refuse Kokos. A passkey sits in the vault
+    file like a password: a portable JSON export holds its private key in the
+    clear, and every copy of the vault can sign in with it. Websites cannot tell
+    that a passkey was deleted in Kokos; remove it on the site too. Keep another
+    way to sign in to every site where you use a Kokos passkey.
 
 ## 11. Reporting a vulnerability
 

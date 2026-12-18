@@ -39,6 +39,7 @@ the project).
 | Argon2id-derived key | In memory only, while a vault is open (`OpenVault.key`, `kokos-core/src/vault.rs`) | `Zeroizing<[u8; 32]>` — wiped on drop/lock/close (`kokos-core/src/session.rs`); redacted in `Debug` (`OpenVault`'s hand-written `impl Debug`) |
 | Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext (SQLite keeps its temporary data in memory too); re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`). SQLite's heap blocks are zeroed before they are freed (`kokos-core/src/db/wipe_alloc.rs`); for the limits see "Memory remnants after lock" under "Accepted / deferred risks" |
 | Optional key file | User-supplied file on disk; only its SHA-256 digest is mixed into the KDF input (`kokos-core/src/keyfile.rs`) | The file's raw bytes are read into a `Zeroizing<Vec<u8>>` and never stored by Kokos |
+| Passkey private keys | Inside the encrypted vault (`entry_passkeys`, P-256 PKCS#8 DER), read only by `kokos-core/src/passkey/store.rs::private_key` | `Zeroizing` on every read; never sent to the WebView, the extension or an AI client; the extension receives signatures only (boundary 11) |
 | TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | Display uses `totp_code`, which returns only the current 6/8-digit code, the remaining seconds and the period. The seed itself crosses the Rust↔JS IPC boundary when the user enters or saves it, and on an explicit "Reveal to edit" through `reveal_field` (protected fields of an unlocked vault only; see "Frontend XSS surface" under "Accepted / deferred risks") |
 | Saved master password (fast unlock, macOS only) | macOS Keychain, service `Kokos` (`src-tauri/src/keyring_store.rs`) | OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7). Not offered on Windows and Linux, where the credential store has no per-app binding; copies saved there by older versions are deleted at startup (`src-tauri/src/legacy_fast_unlock.rs`) |
 | Google Drive refresh token | macOS Keychain / Windows Credential Manager / Linux Secret Service, service `Kokos`, account `gdrive:<vault path>` | macOS as above. Windows and Linux: readable by any process of the same user (accepted, see "Drive refresh token in the credential store" under "Accepted / deferred risks") |
@@ -519,6 +520,43 @@ it inherits the ACL of the user profile directory) checks.
 - Uninstall (`--uninstall-purge`) removes the `Kokos-Hello` credentials and
   their Windows Hello keys.
 
+### 11. Passkeys (WebAuthn through the browser extension, beta)
+
+Kokos can act as a passkey provider for websites, opt-in from the extension's
+settings (off by default). The path is page → MAIN-world hook → ISOLATED
+content script → extension background → `kokos-nmh` → app
+(`src-tauri/src/nmh/passkey.rs`, `kokos-core/src/passkey/`).
+
+- **The page owns the MAIN world.** The hook (`passkey-main.content.ts`)
+  replaces `navigator.credentials.create/get` on sites where Kokos is enabled
+  and passkeys are on, in the top frame only. Nothing in that world is
+  trusted, and neither is the MAIN ↔ ISOLATED channel (DOM events the page
+  can read and send). A page can only ask for its own origin.
+- **Origin binding.** The background sets the request's origin from the
+  browser-supplied `sender.origin` (or the origin of `sender.url`) and refuses
+  anything that is not the top frame of a tab, not https (localhost aside), not
+  an enabled site with its host permission, or arrives while passkeys are off
+  (`lib/passkey-bridge.ts`, fail closed on any error). The app checks again:
+  the rpId must be the origin's host or a registrable parent domain of it,
+  never a public suffix (`passkey::check_rp_id`, public suffix list), and
+  `clientDataJSON` is built by the app from the origin, not by the page.
+  Cross-origin frames and Related Origin Requests are refused; the browser's
+  own WebAuthn then runs. The generic extension bridge refuses passkey
+  actions, so they cannot bypass these checks.
+- **User consent.** Nothing is signed without the passkey prompt in the app:
+  every registration and every sign-in is approved there, one prompt at a
+  time per tab, with a 10-second refusal after a denial
+  (`nmh/passkey.rs::ask`). `passkey_probe` (no prompt) answers only whether a
+  vault could answer, so the extension knows whether to offer Kokos; it never
+  signs. The UV flag is set only after Touch ID / Windows Hello (when the vault
+  has it) or the vault password typed in the prompt and checked by the backend
+  (`vault::PasswordCheck`); the WebView cannot claim it. A click alone is user
+  presence (UP) only.
+- **Authenticator properties.** ES256 only, attestation `none`, signature
+  counter always 0, backup flags BE=1/BS=1 (the vault file is a synced copy).
+  A passkey on a trashed entry never signs. Passkeys never reach an AI client
+  (`mcp_view`: a `has_passkey` flag at most).
+
 ## Risks & mitigations
 
 | Risk | Boundary | Likelihood / impact | Mitigation | Status |
@@ -543,9 +581,27 @@ it inherits the ACL of the user profile directory) checks.
 | Vaults left unlocked in a background process | N/A (app lifecycle) | Medium / medium | Closing the window to the tray locks every vault by default (`lock_on_close`); idle auto-lock and lock-on-sleep keep running while the window is hidden, and a hidden window produces no input that would reset the idle timer | Accepted residual (when the user turns `lock_on_close` off) |
 | Extension raising the unlock dialog over and over (focus stealing / password-prompt fatigue) | NMH | Low / low (annoyance; the password is never typed outside the app) | User-action-only and enabled-site-only on the extension side; one dialog at a time and a 30 s refusal after Cancel in the app (`nmh/unlock.rs`) | Mitigated |
 | Guessing a stored password through the match check | NMH | Low / medium (one yes/no per guess, for the login of the site the guesses are typed on; a page script can drive it through scripted submits) | Anchored entry and unlocked vault required; app caps of 10 answers per minute overall and 3 per entry per 10 minutes, refusals audited; extension cap of 3 checks per site per 10 minutes with a fallback that looks the same to the page; not reachable from the extension's page-facing bridge | Accepted residual (rate-limited: ~430 guesses per login per day) |
+| Phishing site asking for another site's passkey | Passkeys | Medium / high | Origin from the browser, rpId checked against it with the public suffix list, `clientDataJSON` built by the app; top frame only; refused otherwise | Mitigated |
+| Silent signature by a page script (XSS on the relying party) | Passkeys | Low / high | Every create/get needs approval in the app prompt (outside the page, no clickjacking); one request per tab, cooldown after a denial; UV only after Touch ID / Windows Hello / vault password | Accepted residual (an approved request from an XSS-compromised page signs, as with any authenticator) |
 | UDS peer-auth gap | NMH | Low / low (same-user access already compromises the vault) | `getpeereid(2)` same-uid gate + rotating shared-secret token in `Hello`; both defense-in-depth over the `0600` socket — see below | Mitigated (defense-in-depth) |
 
 ## Accepted / deferred risks
+
+- **Passkey private keys in exports and copies (ACCEPTED):** the portable
+  JSON export carries passkey private keys in the clear, like passwords, and
+  the export warning says so. A passkey copied to another vault, or present in
+  several copies of a synced file, works from each of them; that is how synced
+  passkeys behave (counter 0, BE/BS set).
+- **Passkey prompt fatigue and the page-side chooser (ACCEPTED):** the "Kokos /
+  another device" card is drawn in the page (closed shadow DOM) so the tab
+  keeps its focus; a page can cover or imitate it, but only on its own origin,
+  and the real decision is the app prompt. An aborted page request can leave
+  the app prompt open until it times out (60 s); approving it then stores a
+  passkey the site never received.
+- **Conditional UI off on passkey sites (ACCEPTED, beta):** with passkeys on,
+  the hook reports conditional mediation as unavailable so sites use a modal
+  sign-in Kokos can answer; the browser's own passkey autofill is not offered
+  there until Kokos supports conditional UI.
 
 - **Windows Hello prompt raised by another program (ACCEPTED):** any process
   of the user can open the vault's Windows Hello key by name and ask for a
