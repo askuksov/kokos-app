@@ -97,8 +97,9 @@ pub(crate) fn usable_rp_id(p: &NewPasskey) -> Option<String> {
 /// Stores `p` with the live login `entry_id`. `Ok(None)` when a live entry of
 /// this vault already holds a passkey with the same rpId and credential id (an
 /// import seen twice, a copy brought back): nothing is written then. A holder
-/// in the Trash gives the passkey up instead, so the only usable copy never
-/// goes away with it.
+/// in the Trash gives the same passkey up instead, so the only usable copy never
+/// goes away with it; a different key under the same id stays untouched there,
+/// and the answer is `Ok(None)` too.
 ///
 /// `PasskeyInvalid` when the entry is not a live login, the algorithm is not
 /// ES256, the key does not parse, or an id or name is out of bounds;
@@ -115,9 +116,9 @@ pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Re
     }
     let rp_id = usable_rp_id(p).ok_or(VaultError::PasskeyInvalid)?;
     conn.execute(
-        "DELETE FROM entry_passkeys WHERE rp_id = ?1 AND credential_id = ?2
+        "DELETE FROM entry_passkeys WHERE rp_id = ?1 AND credential_id = ?2 AND private_key = ?3
            AND entry_id IN (SELECT id FROM entries WHERE COALESCE(is_deleted, 0) <> 0)",
-        params![rp_id, p.credential_id],
+        params![rp_id, p.credential_id, p.private_key.as_slice()],
     )?;
     let id = uuid::Uuid::new_v4().to_string();
     let n = conn.execute(
