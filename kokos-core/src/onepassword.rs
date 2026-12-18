@@ -58,6 +58,9 @@ impl OnepasswordFormat {
 pub struct OnepasswordExport {
     pub format: OnepasswordFormat,
     pub items: Vec<ImportItem>,
+    /// Items with a passkey. A 1Password export does not carry the passkey's
+    /// private key, so only the count is reported.
+    pub passkeys_not_imported: u32,
     /// Items in the file that have earlier passwords, which are not imported.
     pub histories_not_imported: u32,
 }
@@ -305,6 +308,11 @@ struct Details {
     /// The value of a Password (005) item.
     #[serde(default, deserialize_with = "lenient")]
     password: Option<String>,
+    /// A login's passkey (`details.passkey`): ids only, never the key, so it
+    /// is only counted.
+    #[serde(default)]
+    #[zeroize(skip)]
+    passkey: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -470,13 +478,16 @@ fn parse_json(text: &str, format: OnepasswordFormat, mut files: Option<Files<'_,
     }
     drop(budget);
 
-    let mut out = OnepasswordExport { format, items: Vec::new(), histories_not_imported: 0 };
+    let mut out = OnepasswordExport { format, items: Vec::new(), passkeys_not_imported: 0, histories_not_imported: 0 };
     for vault in export.accounts.iter().flat_map(|a| &a.vaults) {
         let folder = vault.attrs.as_ref().map(|a| s(&a.name)).unwrap_or("");
         for it in &vault.items {
             let details = it.details.as_ref();
             if details.and_then(|d| d.password_history.as_ref()).is_some_and(|h| h.0 > 0) {
                 out.histories_not_imported += 1;
+            }
+            if details.is_some_and(|d| d.passkey.is_some()) {
+                out.passkeys_not_imported += 1;
             }
             let item = json_item(it, folder, &mut files)?;
             out.items.push(item);
@@ -774,7 +785,7 @@ fn parse_csv(text: &str) -> Result<OnepasswordExport> {
         }
         items.push(b.finish("login", title, get(cols.notes), is_true(cols.favorite), "", '\0'));
     }
-    Ok(OnepasswordExport { format: OnepasswordFormat::Csv, items, histories_not_imported: 0 })
+    Ok(OnepasswordExport { format: OnepasswordFormat::Csv, items, passkeys_not_imported: 0, histories_not_imported: 0 })
 }
 
 // ---- import ----
@@ -783,6 +794,7 @@ fn parse_csv(text: &str) -> Result<OnepasswordExport> {
 pub fn import(conn: &Connection, export: &OnepasswordExport, now: i64) -> Result<ManagerImportReport> {
     let rep = ManagerImportReport {
         format: export.format.as_str().to_string(),
+        passkeys_not_imported: export.passkeys_not_imported,
         histories_not_imported: export.histories_not_imported,
         ..Default::default()
     };
@@ -980,6 +992,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(folder, "Shared");
+    }
+
+    #[test]
+    fn logins_with_a_passkey_are_counted_not_imported() {
+        let data = DATA.replacen(
+            r#""passwordHistory": [{"value": "old", "time": 1}]"#,
+            r#""passwordHistory": [{"value": "old", "time": 1}],
+                "passkey": {"credentialId": "AAEC", "rpId": "github.com", "userHandle": "AQID"}"#,
+            1,
+        );
+        assert_ne!(data, DATA, "the fixture has the login to extend");
+        let export = parse(data.as_bytes()).unwrap();
+        assert_eq!(export.passkeys_not_imported, 1);
+        let conn = db::create_fresh().unwrap();
+        let rep = import(&conn, &export, 1).unwrap();
+        assert_eq!((rep.passkeys_not_imported, rep.passkeys_imported), (1, 0));
+        assert_eq!(parse(DATA.as_bytes()).unwrap().passkeys_not_imported, 0);
     }
 
     #[test]

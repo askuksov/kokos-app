@@ -156,6 +156,41 @@ mod tests {
         .unwrap();
     }
 
+
+    /// A passkey-only login: the default empty Password field plus a passkey.
+    fn seed_passkey_only(conn: &Connection, id: &str) {
+        seed_entry(conn, id, "Passkey only", 0);
+        seed_secret(conn, &format!("{id}-pw"), id, "Password", Some("tpl_password"), "");
+        crate::passkey::store::insert(
+            conn,
+            id,
+            &crate::passkey::store::NewPasskey {
+                credential_id: id.as_bytes().to_vec(),
+                rp_id: "example.com".into(),
+                rp_name: None,
+                user_handle: None,
+                user_name: Some("quokka".into()),
+                user_display_name: None,
+                algorithm: crate::passkey::COSE_ES256,
+                private_key: crate::passkey::new_es256().0,
+                discoverable: true,
+                created_at: None,
+            },
+            1,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn passkey_only_logins_are_neither_weak_nor_reused() {
+        let conn = db::create_fresh().unwrap();
+        seed_passkey_only(&conn, "pk1");
+        seed_passkey_only(&conn, "pk2");
+        let r = scan(&conn).unwrap();
+        assert!(r.weak.is_empty(), "an empty password is not a weak one");
+        assert!(r.reused.is_empty(), "two empty passwords are not reuse");
+    }
+
     #[test]
     fn weak_includes_scores_0_and_1_excludes_2() {
         let conn = db::create_fresh().unwrap();

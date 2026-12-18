@@ -1,8 +1,8 @@
 # Kokos Vault File Format (`.kokos`)
 
-**Specification version:** 2
-**Covers:** container format version **3**, database schema version **10**
-**Last updated:** 2026-12-13 (Kokos 0.4.0)
+**Specification version:** 3
+**Covers:** container format version **3**, database schema version **11**
+**Last updated:** 2026-12-18 (Kokos 0.5.0)
 
 This document specifies the on-disk format of a `.kokos` vault file as Kokos
 writes and reads it. It is meant to be complete enough to parse, decrypt and
@@ -49,7 +49,7 @@ A `.kokos` file is one self-describing container:
 - The **payload**, once decrypted, is a complete **SQLite database image** (the
   byte image produced by `sqlite3_serialize`, beginning with
   `SQLite format 3\0`). All vault data lives in this one database: entries,
-  fields, folders, tags, attachments, password history, browser-extension
+  fields, folders, tags, attachments, passkeys, password history, browser-extension
   grants and the activity log.
 
 There are **two independent version numbers**. Do not conflate them:
@@ -57,7 +57,7 @@ There are **two independent version numbers**. Do not conflate them:
 | Version | What it describes | Current value | Where it is stored |
 |---|---|---|---|
 | Container format version | The binary layout of the header | `3` | Header, offset 8 (`u32` LE) |
-| Database schema version | The SQLite schema inside the payload | `10` | `metadata` row `schema_version` in the decrypted database |
+| Database schema version | The SQLite schema inside the payload | `11` | `metadata` row `schema_version` in the decrypted database |
 
 ---
 
@@ -287,7 +287,8 @@ supplies a key file.
 ### 6.1 What protects the data
 
 Every secret in a vault (passwords, TOTP seeds, card numbers, PINs, SSH private
-keys, notes, attachments and earlier values in the password history) is
+keys, passkey private keys, notes, attachments and earlier values in the
+password history) is
 protected by **one AEAD layer** over the whole SQLite image. There is no
 per-field encryption. Once that layer is removed, the whole database is
 readable.
@@ -333,7 +334,7 @@ The browser-extension grants (`nmh_grants`) and the activity log (`audit_log`)
 
 ---
 
-## 7. Decrypted payload: SQLite schema (version 10)
+## 7. Decrypted payload: SQLite schema (version 11)
 
 The decrypted payload is an ordinary SQLite 3 database that uses the **FTS5**
 extension. The image MUST be in rollback-journal mode (header bytes 18 and 19
@@ -341,13 +342,13 @@ equal to `1`), not WAL: Kokos loads it with `sqlite3_deserialize`, which cannot
 open a WAL database.
 
 **The DDL below is that of a vault Kokos created.** A vault migrated from an
-older version (§8) can carry `schema_version = 10` with different DDL: another
+older version (§8) can carry `schema_version = 11` with different DDL: another
 column order, and tables without some of the `FOREIGN KEY`, `ON DELETE` and
 `CHECK` clauses shown here. So:
 
 - address columns by name, never by position;
 - do not rely on cascades: when deleting an entry, delete its fields, history,
-  tags, attachments and relations yourself, and likewise for a folder's child
+  tags, attachments, passkeys and relations yourself, and likewise for a folder's child
   folders;
 - validate enumerated values yourself;
 - do not add columns to Kokos's tables.
@@ -479,6 +480,26 @@ CREATE TABLE nmh_grants (
     last_used_at INTEGER,
     PRIMARY KEY (origin, domain)
 );
+
+-- Passkeys (WebAuthn credentials) of login entries (§7.10). Schema 11.
+CREATE TABLE entry_passkeys (
+    id                TEXT PRIMARY KEY,
+    entry_id          TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    credential_id     BLOB NOT NULL,
+    rp_id             TEXT NOT NULL,
+    rp_name           TEXT,
+    user_handle       BLOB,
+    user_name         TEXT,
+    user_display_name TEXT,
+    algorithm         INTEGER NOT NULL,
+    private_key       BLOB NOT NULL,
+    sign_count        INTEGER NOT NULL DEFAULT 0,
+    discoverable      INTEGER NOT NULL DEFAULT 1,
+    prf_secret        BLOB,
+    created_at        INTEGER NOT NULL,
+    last_used_at      INTEGER,
+    UNIQUE (rp_id, credential_id)
+);
 ```
 
 Indexes:
@@ -494,6 +515,8 @@ CREATE INDEX idx_entry_tags_tag      ON entry_tags(tag_id);
 CREATE INDEX idx_attachments_entry   ON attachments(entry_id);
 CREATE INDEX idx_relations_source    ON entry_relations(source_id);
 CREATE INDEX idx_relations_target    ON entry_relations(target_id);
+CREATE INDEX idx_entry_passkeys_rp    ON entry_passkeys(rp_id);
+CREATE INDEX idx_entry_passkeys_entry ON entry_passkeys(entry_id);
 ```
 
 Kokos creates every object with `IF NOT EXISTS`; the exact statements are in
@@ -575,7 +598,7 @@ Values are text. A writer MUST keep rows it does not understand.
 
 | Key | Meaning | Value at creation |
 |---|---|---|
-| `schema_version` | Database schema version, a decimal integer (§8) | `"10"` |
+| `schema_version` | Database schema version, a decimal integer (§8) | `"11"` |
 | `db_name` | Vault display name | `"My Vault"` |
 | `db_description` | Free-text description | `""` |
 | `trash_auto_delete_days` | At every open, delete trashed entries whose `deleted_at` is more than N days old; `0` or an unreadable value = never | `"0"` |
@@ -620,7 +643,8 @@ keeps the **500** newest rows. Kokos writes, among others: `unlock`, `lock`,
 `keychain_enabled`, `keychain_disabled`, `sync_connected`, `sync_disconnected`,
 `imported`, `exported`, `entries_copied_in`, `entries_copied_out`, a family of
 `extension_*` events for the browser extension (connections, grants, filled
-secrets, saved logins) and a family of `mcp_*` events for AI clients. `detail`
+secrets, saved logins), `passkey_created` and `passkey_used` (the detail is the
+site's rpId) and a family of `mcp_*` events for AI clients. `detail`
 is optional free text and never contains a secret. Other implementations MAY
 add events.
 
@@ -647,6 +671,39 @@ and remove fields freely, so a reader MUST NOT depend on this layout.
 
 An SSH private key is protected `text`, not `secret`, because it is not a
 password: the strength meter and the health check leave it alone.
+
+### 7.10 Passkeys
+
+Each `entry_passkeys` row is one WebAuthn credential (a passkey) that Kokos
+can use to sign in to a website. It belongs to one entry, which MUST be a
+`login`; an entry can hold several. A login that has only a passkey keeps its
+default fields with an empty password.
+
+| Column | Meaning |
+|---|---|
+| `credential_id` | The credential id as raw bytes, 1 to 1023 bytes |
+| `rp_id` | The relying party id: a domain in lowercase ASCII (an internationalized name in its `xn--` form), no scheme, port or trailing dot |
+| `rp_name` | The site's display name, as the site gave it at registration |
+| `user_handle` | The site's user id (`user.id`) as raw bytes, at most 64 bytes |
+| `user_name`, `user_display_name` | The account name and display name, as the site gave them |
+| `algorithm` | COSE algorithm id. Kokos writes and uses only `-7` (ES256: ECDSA on P-256 with SHA-256) and MUST skip a row with any other value |
+| `private_key` | The private key, a DER-encoded PKCS#8 `PrivateKeyInfo` (the format Bitwarden and KeePassXC export) |
+| `sign_count` | Always `0`; Kokos never increases it (see below) |
+| `discoverable` | `1` if the passkey may be offered without the site naming it (a username-less sign-in), `0` otherwise |
+| `prf_secret` | Reserved for the WebAuthn PRF extension; `NULL` |
+| `created_at`, `last_used_at` | Unix seconds of creation and of the last sign-in (`NULL` if never used) |
+
+- `(rp_id, credential_id)` is unique within a vault. Copying a passkey into
+  another vault keeps both values, so the same passkey then works from both
+  files; this is intended.
+- A passkey of a trashed entry (`is_deleted = 1`) MUST NOT be used to sign;
+  restoring the entry brings it back.
+- `private_key` is as sensitive as a password. Like every other value it is
+  plain inside the decrypted database (§6.1).
+- *Informative.* Kokos answers as a synced passkey would: signature counter
+  `0` and the backup flags BE and BS set, because the same file can sit on
+  several devices. Its attestation format is `none` and its AAGUID is
+  `6470bb45-cf1c-4242-80d0-91a94da2d70e`.
 
 ---
 
@@ -678,14 +735,14 @@ implementations:
 - tables that need no rebuild keep their old DDL (§7).
 
 **A vault already at the current version is neither checked nor repaired.** A
-writer MUST NOT set `schema_version` to `10` unless every table in §7.1 exists
+writer MUST NOT set `schema_version` to `11` unless every table in §7.1 exists
 with at least those columns, the seed rows of §7.4 exist and `device_id` is
 valid.
 
 *Informative.* The app writes the vault right after every unlock: it adds an
 `unlock` row to the activity log and saves with a fresh nonce, without changing
 `sync_revision` or `last_modified`. A migrated vault is therefore written at
-schema 10, and its pre-migration copy taken, as soon as it is unlocked.
+schema 11, and its pre-migration copy taken, as soon as it is unlocked.
 
 Schema milestones:
 
@@ -697,6 +754,7 @@ Schema milestones:
 | 8 | `entries.entry_type` column with its `CHECK` (`login`, `card`, `secure_note`, `wifi`) |
 | 9 | `phone` added to `field_type` on `entry_fields` and `field_templates` |
 | 10 | `ssh_key` added to `entries.entry_type` |
+| 11 | `entry_passkeys` table and its two indexes; no other table changes |
 
 Versions 1 to 4 are early layouts (the `audit_log` and `entry_field_history`
 tables appeared among them); the migration handles them too. A table
@@ -759,13 +817,14 @@ removes it once the new file is in place.
 Linux, creates the temporary file with permissions `0600` there, and keeps the
 vault's existing permissions.
 
-### 9.3 Primitives in Kokos 0.4.0 (*informative*)
+### 9.3 Primitives in Kokos 0.5.0 (*informative*)
 
 | Primitive | Implementation |
 |---|---|
 | Argon2id | `argon2` 0.5.3 (RustCrypto) |
 | XChaCha20-Poly1305 | `chacha20poly1305` 0.10.1 (RustCrypto) |
 | SHA-256 | `sha2` 0.10.9 (RustCrypto) |
+| ECDSA P-256 (passkeys) | `p256` 0.14.0 (RustCrypto) |
 | SQLite | bundled SQLite 3.54.1 with FTS5, through `rusqlite` 0.43.0 (`serialize` feature) |
 
 ---
@@ -848,5 +907,6 @@ A reader MUST honour both version fields and the rules in §3.6, §4.2 and §8.
 
 | Document version | Date | Covers |
 |---|---|---|
+| 3 | 2026-12-18 | Container 3, schema 11: passkeys (§7.10). |
 | 2 | 2026-12-13 | Container 3, schema 10. First version published in this repository. |
 | 1 | — | Container 3, schema 8 (not published). |

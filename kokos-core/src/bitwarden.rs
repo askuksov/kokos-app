@@ -15,7 +15,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Result, VaultError};
 use crate::entries::{SSH_FINGERPRINT, SSH_PRIVATE_KEY, SSH_PUBLIC_KEY};
-use crate::item_import::{card_expiry, clean_uris, title_for, ImportItem, ItemBuilder, MAX_ITEM_FIELDS};
+use crate::item_import::{
+    card_expiry, clean_uris, iso8601_secs, lenient, title_for, CappedVec, ImportItem, ImportPasskey, ItemBuilder,
+    MAX_ITEM_FIELDS,
+};
 pub use crate::item_import::ManagerImportReport as BitwardenImportReport;
 
 /// Largest export accepted. JSON is verbose, so the cap is above the browser
@@ -46,8 +49,8 @@ pub struct BitwardenExport {
     pub items: Vec<ImportItem>,
     /// Items of a type Kokos has no mapping for.
     pub skipped_unsupported: u32,
-    /// Logins in the file that have a passkey: a passkey cannot be imported,
-    /// whatever happens to the rest of the login. A CSV export has none.
+    /// Passkeys in the file Kokos cannot use: not ECDSA P-256, damaged, or
+    /// past the per-login cap. A CSV export has none.
     pub passkeys_not_imported: u32,
     /// Items in the file that have earlier passwords, which are not imported.
     pub histories_not_imported: u32,
@@ -265,10 +268,84 @@ struct JsonLogin {
     password: Option<String>,
     #[serde(default)]
     totp: Option<String>,
-    /// Only counted; the key material is never read.
     #[serde(default, rename = "fido2Credentials")]
-    #[zeroize(skip)]
-    passkeys: Option<Vec<IgnoredAny>>,
+    passkeys: Option<CappedVec<JsonPasskey, MAX_LOGIN_PASSKEYS>>,
+}
+
+/// Most passkeys read from one login; the rest are counted as not imported.
+const MAX_LOGIN_PASSKEYS: usize = 16;
+
+/// One `fido2Credentials` element. Every value may come as a string, number
+/// or boolean (`counter` and `discoverable` are strings in real exports).
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+struct JsonPasskey {
+    #[serde(default, deserialize_with = "lenient")]
+    credential_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    key_type: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    key_algorithm: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    key_curve: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    key_value: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    rp_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    rp_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    user_handle: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    user_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    user_display_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    discoverable: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    creation_date: Option<String>,
+}
+
+/// Bitwarden writes a credential id as a GUID (its 16 bytes), or as
+/// `b64.` + base64url for one that is not a GUID; plain base64url is taken too.
+fn credential_id_bytes(id: &str) -> Option<Vec<u8>> {
+    let id = id.trim();
+    if let Some(rest) = id.strip_prefix("b64.") {
+        return crate::passkey::from_b64u(rest);
+    }
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    let guid_shape = id.len() == 36 && id.chars().filter(|c| *c == '-').count() == 4;
+    if guid_shape && hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (0..32).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect();
+    }
+    crate::passkey::from_b64u(id)
+}
+
+/// base64url, or standard base64 (with or without padding).
+fn b64_any(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    crate::passkey::from_b64u(s).or_else(|| crate::passkey::from_b64u(&s.replace('+', "-").replace('/', "_")))
+}
+
+/// The passkey, if Kokos can use it: an ECDSA P-256 key with an id and a site.
+fn json_passkey(p: &JsonPasskey) -> Option<ImportPasskey> {
+    let is = |v: &Option<String>, want: &str| v.as_deref().is_none_or(|x| x.trim().eq_ignore_ascii_case(want));
+    if !is(&p.key_type, "public-key") || !is(&p.key_algorithm, "ECDSA") || !is(&p.key_curve, "P-256") {
+        return None;
+    }
+    let rp_id = p.rp_id.as_deref().map(str::trim).filter(|r| !r.is_empty())?.to_string();
+    let name = |v: &Option<String>| v.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    Some(ImportPasskey {
+        credential_id: credential_id_bytes(p.credential_id.as_deref()?)?,
+        private_key: b64_any(p.key_value.as_deref()?)?,
+        rp_name: name(&p.rp_name),
+        user_handle: p.user_handle.as_deref().and_then(b64_any).filter(|h| !h.is_empty()),
+        user_name: name(&p.user_name),
+        user_display_name: name(&p.user_display_name),
+        discoverable: !p.discoverable.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("false")),
+        created_at: p.creation_date.as_deref().and_then(iso8601_secs),
+        rp_id,
+    })
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -380,11 +457,15 @@ fn parse_json(text: &str) -> Result<BitwardenExport> {
             None => skipped_unsupported += 1,
         }
     }
-    let passkeys_not_imported = json_items
+    // Passkeys Kokos cannot use (another algorithm, a damaged entry) and those
+    // past the per-login cap. Ones that decode but fail to store are counted
+    // by the import.
+    let passkeys_not_imported: usize = json_items
         .iter()
         .filter(|it| it.kind == Some(1))
-        .filter(|it| it.login.as_ref().and_then(|l| l.passkeys.as_ref()).is_some_and(|p| !p.is_empty()))
-        .count();
+        .filter_map(|it| it.login.as_ref().and_then(|l| l.passkeys.as_ref()))
+        .map(|p| p.list.iter().filter(|x| json_passkey(x).is_none()).count() + p.over as usize)
+        .sum();
     let histories_not_imported = json_items
         .iter()
         .filter(|it| it.password_history.as_ref().is_some_and(|h| !h.is_empty()))
@@ -423,6 +504,9 @@ fn json_item(it: &JsonItem, folder: &str) -> Option<ImportItem> {
                 &uris,
                 login.map(|l| s(&l.totp)).unwrap_or(""),
             );
+            if let Some(list) = login.and_then(|l| l.passkeys.as_ref()) {
+                b.passkeys.extend(list.list.iter().filter_map(json_passkey));
+            }
             ("login", title, notes)
         }
         // Secure note: the body goes into the note field, like a new note.
@@ -727,6 +811,62 @@ mod tests {
         assert_eq!(export.format, BitwardenFormat::Json);
         assert_eq!(export.items.len(), 5);
         assert_eq!(export.skipped_unsupported, 1);
+    }
+
+    fn passkey_json(cred: &str, key: &[u8], extra: &str) -> String {
+        format!(
+            r#"{{"credentialId": "{cred}", "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+                "keyValue": "{}", "rpId": "shop.example", "userHandle": "AQID", "userName": "quokka",
+                "counter": "0", "rpName": "Shop", "userDisplayName": "Quokka", "discoverable": "true",
+                "creationDate": "2026-03-01T12:00:00.000Z"{extra}}}"#,
+            crate::passkey::b64u(key)
+        )
+    }
+
+    #[test]
+    fn passkeys_are_imported_with_their_login() {
+        let (key, _, _) = crate::passkey::new_es256();
+        let good = passkey_json("6f1c9ad2-0000-4000-8000-00000000abcd", &key, "");
+        let b64 = passkey_json("b64.AAECAwQ", &key, "");
+        let eddsa = passkey_json("AAAA", &key, "").replace(r#""keyAlgorithm": "ECDSA""#, r#""keyAlgorithm": "EdDSA""#);
+        let json = format!(
+            r#"{{"encrypted": false, "items": [
+                {{"type": 1, "name": "Shop", "login": {{"username": "quokka", "uris": [{{"uri": "https://shop.example"}}],
+                  "fido2Credentials": [{good}, {b64}, {eddsa}]}}}}]}}"#
+        );
+        let export = parse(json.as_bytes()).unwrap();
+        assert_eq!(export.passkeys_not_imported, 1, "EdDSA is not imported");
+        let conn = crate::db::create_fresh().unwrap();
+        let rep = import(&conn, &export, 1).unwrap();
+        assert_eq!((rep.entries, rep.passkeys_imported, rep.passkeys_not_imported), (1, 2, 1));
+        let stored = crate::passkey::store::list_for_rp(&conn, "shop.example").unwrap();
+        let mut ids: Vec<Vec<u8>> = stored.iter().map(|p| p.credential_id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, vec![vec![0, 1, 2, 3, 4], vec![0x6f, 0x1c, 0x9a, 0xd2, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0xab, 0xcd]]);
+        let m = stored.iter().find(|p| p.credential_id.len() == 16).unwrap();
+        assert_eq!(m.created_at, 1_772_366_400, "2026-03-01T12:00:00Z");
+        assert_eq!(m.user_handle.as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(m.rp_name.as_deref(), Some("Shop"));
+        assert_eq!(crate::passkey::store::private_key(&conn, &m.id).unwrap().unwrap().as_slice(), key.as_slice());
+
+        // The same export again: the passkeys are here, the login is a duplicate.
+        let again = import(&conn, &parse(json.as_bytes()).unwrap(), 2).unwrap();
+        assert_eq!((again.entries, again.skipped_duplicates, again.passkeys_imported), (0, 1, 0));
+    }
+
+    #[test]
+    fn a_reimport_brings_the_passkeys_of_logins_already_imported_without_them() {
+        let (key, _, _) = crate::passkey::new_es256();
+        let with = format!(
+            r#"{{"encrypted": false, "items": [{{"type": 1, "name": "Shop", "login": {{"username": "quokka",
+              "password": "pw", "uris": [{{"uri": "https://shop.example"}}], "fido2Credentials": [{}]}}}}]}}"#,
+            passkey_json("b64.AAEC", &key, "")
+        );
+        let without = with.replace(&format!("[{}]", passkey_json("b64.AAEC", &key, "")), "[]");
+        let conn = crate::db::create_fresh().unwrap();
+        assert_eq!(import(&conn, &parse(without.as_bytes()).unwrap(), 1).unwrap().entries, 1);
+        let rep = import(&conn, &parse(with.as_bytes()).unwrap(), 2).unwrap();
+        assert_eq!((rep.entries, rep.passkeys_imported), (1, 1), "a second entry, with the passkey");
     }
 
     #[test]

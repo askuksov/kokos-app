@@ -15,7 +15,7 @@
 /// host needs no conversion and is only lowercased. `None` when the name has
 /// no valid ASCII form; the URL deny list keeps characters that map to `@`,
 /// `:` or `/` (full-width ones) from slipping past the authority parsing.
-fn ascii_host(host: &str) -> Option<String> {
+pub(crate) fn ascii_host(host: &str) -> Option<String> {
     if host.is_ascii() {
         return Some(host.to_ascii_lowercase());
     }

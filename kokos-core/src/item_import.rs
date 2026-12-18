@@ -3,6 +3,11 @@
 //! those items with duplicate detection, nested folders, tags, attachments
 //! and a count report. Each manager's module only parses its UNTRUSTED file into items.
 //!
+//! A login's passkeys are stored with it (`passkey::store`). A login that
+//! brings a passkey the vault does not hold yet is never skipped as a
+//! duplicate, so importing an export again after an upgrade brings its
+//! passkeys in, a second entry being better than a lost passkey.
+//!
 //! Duplicates are skipped so re-importing the same export adds nothing:
 //! - any item matches on its full content (type, title, notes, every non-empty
 //!   field in order, and its attached files by name and size) against every
@@ -67,6 +72,22 @@ pub(crate) struct ImportAttachment {
     pub(crate) data: Vec<u8>,
 }
 
+/// A login's passkey as the parser decoded it (ES256, PKCS#8 DER key).
+#[derive(Zeroize)]
+pub(crate) struct ImportPasskey {
+    pub(crate) credential_id: Vec<u8>,
+    pub(crate) rp_id: String,
+    pub(crate) rp_name: Option<String>,
+    pub(crate) user_handle: Option<Vec<u8>>,
+    pub(crate) user_name: Option<String>,
+    pub(crate) user_display_name: Option<String>,
+    pub(crate) private_key: Vec<u8>,
+    #[zeroize(skip)]
+    pub(crate) discoverable: bool,
+    #[zeroize(skip)]
+    pub(crate) created_at: Option<i64>,
+}
+
 /// One export item mapped onto a vault entry. Every value is wiped when the
 /// item drops.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -90,6 +111,8 @@ pub struct ImportItem {
     /// Files the export names that cannot be attached: over the size limit or
     /// not in the file.
     pub(crate) attachments_skipped: u32,
+    /// A login's passkeys.
+    pub(crate) passkeys: Vec<ImportPasskey>,
 }
 
 /// Count report of an import from another password manager. Counters a
@@ -101,6 +124,10 @@ pub struct ManagerImportReport {
     pub skipped_duplicates: u32,
     pub skipped_empty: u32,
     pub skipped_unsupported: u32,
+    /// Passkeys stored with imported logins.
+    pub passkeys_imported: u32,
+    /// Passkeys in the file that could not be imported: a format that does
+    /// not export the key, another algorithm than ES256, a damaged key.
     pub passkeys_not_imported: u32,
     pub histories_not_imported: u32,
     /// Fields, URIs and tags left out because their item has too many.
@@ -120,11 +147,19 @@ pub(crate) struct ItemBuilder {
     pub(crate) dropped: u32,
     pub(crate) attachments: Vec<ImportAttachment>,
     pub(crate) attachments_skipped: u32,
+    pub(crate) passkeys: Vec<ImportPasskey>,
 }
 
 impl ItemBuilder {
     pub(crate) fn new() -> Self {
-        Self { fields: Vec::new(), tags: Vec::new(), dropped: 0, attachments: Vec::new(), attachments_skipped: 0 }
+        Self {
+            fields: Vec::new(),
+            tags: Vec::new(),
+            dropped: 0,
+            attachments: Vec::new(),
+            attachments_skipped: 0,
+            passkeys: Vec::new(),
+        }
     }
 
     pub(crate) fn push(&mut self, template_id: Option<&'static str>, name: &str, value: &str, protected: bool, field_type: &'static str) {
@@ -241,8 +276,54 @@ impl ItemBuilder {
             dropped: self.dropped,
             attachments: self.attachments,
             attachments_skipped: self.attachments_skipped,
+            passkeys: self.passkeys,
         }
     }
+}
+
+/// Seconds since the epoch of an ISO 8601 UTC time as exports write it
+/// (`2026-03-01T12:34:56Z`, fractions and a `+hh:mm` offset allowed). `None`
+/// for anything else.
+pub(crate) fn iso8601_secs(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let num = |a: usize, b: usize| -> Option<i64> {
+        let t = s.get(a..b)?;
+        t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok()).flatten()
+    };
+    if s.len() < 19 || s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    if !matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+        return None;
+    }
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &frac[digits..];
+    }
+    let offset = match rest {
+        "" | "Z" | "z" => 0,
+        o if o.len() == 6 && matches!(&o[..1], "+" | "-") && &o[3..4] == ":" => {
+            let h: i64 = o[1..3].parse().ok()?;
+            let m: i64 = o[4..6].parse().ok()?;
+            let v = h * 3600 + m * 60;
+            if &o[..1] == "-" { -v } else { v }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
 /// The item's name, else the host of its first URI, else the URI itself.
@@ -656,7 +737,23 @@ fn is_empty_item(item: &ImportItem) -> bool {
     } else {
         item.fields.is_empty()
     };
-    item.notes.is_empty() && item.attachments.is_empty() && no_fields
+    item.notes.is_empty() && item.attachments.is_empty() && item.passkeys.is_empty() && no_fields
+}
+
+/// Whether the item brings a passkey this vault does not hold yet.
+fn brings_new_passkey(tx: &Connection, item: &ImportItem) -> Result<bool> {
+    for p in &item.passkeys {
+        let Some(rp_id) = crate::passkey::normalize_rp_id(&p.rp_id) else { continue };
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entry_passkeys WHERE rp_id = ?1 AND credential_id = ?2)",
+            params![rp_id, p.credential_id],
+            |r| r.get(0),
+        )?;
+        if !held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The folder an item goes to: `[a, b]` becomes `b` inside `a`, each level
@@ -722,7 +819,8 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
         let (plain, full) = item_content_keys(item);
         // A duplicate's files that could not be read stayed behind as well.
         let left_behind = item.attachments_skipped;
-        if content_seen.contains(&full) {
+        let new_passkey = item.entry_type == "login" && brings_new_passkey(&tx, item)?;
+        if content_seen.contains(&full) && !new_passkey {
             rep.skipped_duplicates += 1;
             rep.attachments_skipped = rep.attachments_skipped.saturating_add(left_behind);
             continue;
@@ -733,7 +831,7 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
             let details = item_details(item);
             // The login check does not see files: an item that brings some is
             // imported, a second entry being better than a lost file.
-            if item.attachments.is_empty() && logins.covers(&keys, &details) {
+            if item.attachments.is_empty() && !new_passkey && logins.covers(&keys, &details) {
                 rep.skipped_duplicates += 1;
                 rep.attachments_skipped = rep.attachments_skipped.saturating_add(left_behind);
                 continue;
@@ -791,6 +889,31 @@ fn insert_item(
             params![entry_id, tag_id],
         )?;
     }
+    for p in &item.passkeys {
+        if item.entry_type != "login" {
+            rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(1);
+            continue;
+        }
+        let new = crate::passkey::store::NewPasskey {
+            credential_id: p.credential_id.clone(),
+            rp_id: p.rp_id.clone(),
+            rp_name: p.rp_name.clone(),
+            user_handle: p.user_handle.clone(),
+            user_name: p.user_name.clone(),
+            user_display_name: p.user_display_name.clone(),
+            algorithm: crate::passkey::COSE_ES256,
+            private_key: Zeroizing::new(p.private_key.clone()),
+            discoverable: p.discoverable,
+            created_at: p.created_at,
+        };
+        match crate::passkey::store::insert(tx, &entry_id, &new, now) {
+            Ok(Some(_)) => rep.passkeys_imported = rep.passkeys_imported.saturating_add(1),
+            // The vault already holds it (an earlier item of this file).
+            Ok(None) => {}
+            Err(VaultError::PasskeyInvalid) => rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(1),
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
@@ -822,6 +945,18 @@ mod tests {
         assert_eq!(segs.last().unwrap(), "x/x/x/x");
         assert_eq!(folder_segments(" / a // b ", '/'), vec!["a", "b"]);
         assert_eq!(folder_segments("a/b\\c", '\\'), vec!["a/b", "c"]);
+    }
+
+    #[test]
+    fn iso8601_reads_export_dates() {
+        assert_eq!(iso8601_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso8601_secs("2026-03-01T12:00:00.123Z"), Some(1_772_366_400));
+        assert_eq!(iso8601_secs("2026-03-01T14:00:00+02:00"), Some(1_772_366_400));
+        assert_eq!(iso8601_secs("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(iso8601_secs("2026-03-01"), None);
+        assert_eq!(iso8601_secs("2026-13-01T00:00:00Z"), None);
+        assert_eq!(iso8601_secs("2026-03-01T12:00:00 GMT"), None);
+        assert_eq!(iso8601_secs("yesterday"), None);
     }
 
     #[test]
