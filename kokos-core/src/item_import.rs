@@ -286,6 +286,10 @@ impl ItemBuilder {
 /// for anything else.
 pub(crate) fn iso8601_secs(s: &str) -> Option<i64> {
     let s = s.trim();
+    // Byte offsets below are only safe on ASCII; a real date is ASCII.
+    if !s.is_ascii() {
+        return None;
+    }
     let num = |a: usize, b: usize| -> Option<i64> {
         let t = s.get(a..b)?;
         t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok()).flatten()
@@ -309,8 +313,11 @@ pub(crate) fn iso8601_secs(s: &str) -> Option<i64> {
     let offset = match rest {
         "" | "Z" | "z" => 0,
         o if o.len() == 6 && matches!(&o[..1], "+" | "-") && &o[3..4] == ":" => {
-            let h: i64 = o[1..3].parse().ok()?;
-            let m: i64 = o[4..6].parse().ok()?;
+            let digits = |t: &str| t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse::<i64>().ok()).flatten();
+            let (h, m) = (digits(&o[1..3])?, digits(&o[4..6])?);
+            if h > 23 || m > 59 {
+                return None;
+            }
             let v = h * 3600 + m * 60;
             if &o[..1] == "-" { -v } else { v }
         }
@@ -957,6 +964,10 @@ mod tests {
         assert_eq!(iso8601_secs("2026-13-01T00:00:00Z"), None);
         assert_eq!(iso8601_secs("2026-03-01T12:00:00 GMT"), None);
         assert_eq!(iso8601_secs("yesterday"), None);
+        assert_eq!(iso8601_secs("2026-03-01T12:00:00+ж:00"), None, "non-ASCII never panics");
+        assert_eq!(iso8601_secs("2026-03-01T12:00:0ж"), None);
+        assert_eq!(iso8601_secs("2026-03-01T12:00:00+99:00"), None);
+        assert_eq!(iso8601_secs("2026-03-01T12:00:00+-1:00"), None);
     }
 
     #[test]
