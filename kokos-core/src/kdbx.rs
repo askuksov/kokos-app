@@ -488,8 +488,8 @@ fn import_entry(
             Some(p) => match crate::passkey::store::insert(tx, &entry_id, &p, now) {
                 Ok(Some(_)) => Some(true),
                 // Leaving the attributes out loses nothing only when a live
-                // entry holds this very key; a trashed copy or another key
-                // under the same id keeps them as protected fields.
+                // entry holds this very key; another key under the same id
+                // keeps them as protected fields.
                 Ok(None) if crate::passkey::store::holds_same(tx, &p.rp_id, &p.credential_id, &p.private_key)? => {
                     Some(false)
                 }
@@ -513,9 +513,11 @@ fn import_entry(
             continue;
         }
         // A passkey Kokos cannot use stays as fields; its attributes are
-        // protected secrets whatever the file says, the private key above all.
+        // protected whatever the file says, the private key above all. Typed as
+        // text, not secret: they are not passwords, so the health scan and the
+        // breach check must never read them.
         if kpex {
-            insert_field(tx, &entry_id, None, &c.name, &c.value, true, "secret", &mut sort)?;
+            insert_field(tx, &entry_id, None, &c.name, &c.value, true, "text", &mut sort)?;
             continue;
         }
         let lname = c.name.to_lowercase();
@@ -742,12 +744,13 @@ mod tests {
         assert_eq!((rep.passkeys, rep.passkeys_skipped), (0, 1));
         let kpex: i64 = conn
             .query_row(
-                "SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%' AND is_protected = 1 AND field_type = 'secret'",
+                "SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%' AND is_protected = 1 AND field_type = 'text'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(kpex, 5, "kept, and every attribute protected");
+        assert!(crate::hibp::scan_queries(&conn).unwrap().iter().all(|q| q.entry_id.is_empty()), "never sent to the breach check");
     }
 
     #[test]
@@ -768,10 +771,10 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(kpex(&conn), 5);
-        // Same key, but the holder is in the Trash: kept as well.
+        // The holder is in the Trash: the new entry takes the passkey.
         conn.execute("UPDATE entries SET is_deleted = 1", []).unwrap();
-        import(&conn, &one(vec![forum(&key)], vec![]), 3_000).unwrap();
-        assert_eq!(kpex(&conn), 10);
+        let rep = import(&conn, &one(vec![forum(&key)], vec![]), 3_000).unwrap();
+        assert_eq!((rep.passkeys, kpex(&conn)), (1, 5));
     }
 
     #[test]

@@ -852,6 +852,29 @@ mod tests {
         // The same export again: the passkeys are here, the login is a duplicate.
         let again = import(&conn, &parse(json.as_bytes()).unwrap(), 2).unwrap();
         assert_eq!((again.entries, again.skipped_duplicates, again.passkeys_imported), (0, 1, 0));
+
+        // The holder goes to the Trash: the same export brings them back.
+        conn.execute("UPDATE entries SET is_deleted = 1", []).unwrap();
+        let back = import(&conn, &parse(json.as_bytes()).unwrap(), 3).unwrap();
+        assert_eq!((back.entries, back.passkeys_imported), (1, 2));
+    }
+
+    #[test]
+    fn an_unusable_passkey_of_a_duplicate_login_is_counted() {
+        let (key, _, _) = crate::passkey::new_es256();
+        let json = format!(
+            r#"{{"encrypted": false, "items": [{{"type": 1, "name": "Shop", "login": {{"username": "quokka",
+              "password": "pw", "uris": [{{"uri": "https://shop.example"}}], "fido2Credentials": [{}]}}}}]}}"#,
+            passkey_json("b64.AAEC", &key, "").replace("\"rpId\": \"shop.example\"", "\"rpId\": \"https://shop.example\"")
+        );
+        assert!(json.contains("\"rpId\": \"https://shop.example\""));
+        let conn = crate::db::create_fresh().unwrap();
+        let counts = |now| {
+            let rep = import(&conn, &parse(json.as_bytes()).unwrap(), now).unwrap();
+            (rep.entries, rep.skipped_duplicates, rep.passkeys_not_imported)
+        };
+        assert_eq!(counts(1), (1, 0, 1));
+        assert_eq!(counts(2), (0, 1, 1), "counted again, no second entry");
     }
 
     #[test]

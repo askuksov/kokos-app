@@ -302,7 +302,18 @@ pub(crate) fn iso8601_secs(s: &str) -> Option<i64> {
     }
     let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+    if s.as_bytes().get(13) != Some(&b':') || s.as_bytes().get(16) != Some(&b':') {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
     let mut rest = &s[19..];
@@ -747,12 +758,44 @@ fn is_empty_item(item: &ImportItem) -> bool {
     item.notes.is_empty() && item.attachments.is_empty() && item.passkeys.is_empty() && no_fields
 }
 
-/// Whether the item brings a passkey this vault does not hold yet.
+fn new_passkey(p: &ImportPasskey) -> crate::passkey::store::NewPasskey {
+    crate::passkey::store::NewPasskey {
+        credential_id: p.credential_id.clone(),
+        rp_id: p.rp_id.clone(),
+        rp_name: p.rp_name.clone(),
+        user_handle: p.user_handle.clone(),
+        user_name: p.user_name.clone(),
+        user_display_name: p.user_display_name.clone(),
+        algorithm: crate::passkey::COSE_ES256,
+        private_key: Zeroizing::new(p.private_key.clone()),
+        discoverable: p.discoverable,
+        created_at: p.created_at,
+    }
+}
+
+/// How many passkeys of a skipped duplicate are not in the vault: ones Kokos
+/// cannot use, or whose id a live entry holds with another key.
+fn passkeys_left_behind(tx: &Connection, item: &ImportItem) -> Result<u32> {
+    let mut n = 0;
+    for p in &item.passkeys {
+        let held = item.entry_type == "login"
+            && match crate::passkey::store::usable_rp_id(&new_passkey(p)) {
+                Some(rp_id) => crate::passkey::store::holds_same(tx, &rp_id, &p.credential_id, &p.private_key)?,
+                None => false,
+            };
+        n += u32::from(!held);
+    }
+    Ok(n)
+}
+
+/// Whether the item brings a passkey Kokos can use that no live entry of this
+/// vault holds yet.
 fn brings_new_passkey(tx: &Connection, item: &ImportItem) -> Result<bool> {
     for p in &item.passkeys {
-        let Some(rp_id) = crate::passkey::normalize_rp_id(&p.rp_id) else { continue };
+        let Some(rp_id) = crate::passkey::store::usable_rp_id(&new_passkey(p)) else { continue };
         let held: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM entry_passkeys WHERE rp_id = ?1 AND credential_id = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM entry_passkeys p JOIN entries e ON e.id = p.entry_id
+                           WHERE p.rp_id = ?1 AND p.credential_id = ?2 AND COALESCE(e.is_deleted, 0) = 0)",
             params![rp_id, p.credential_id],
             |r| r.get(0),
         )?;
@@ -826,9 +869,10 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
         let (plain, full) = item_content_keys(item);
         // A duplicate's files that could not be read stayed behind as well.
         let left_behind = item.attachments_skipped;
-        let new_passkey = item.entry_type == "login" && brings_new_passkey(&tx, item)?;
-        if content_seen.contains(&full) && !new_passkey {
+        let has_new_passkey = item.entry_type == "login" && brings_new_passkey(&tx, item)?;
+        if content_seen.contains(&full) && !has_new_passkey {
             rep.skipped_duplicates += 1;
+            rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(passkeys_left_behind(&tx, item)?);
             rep.attachments_skipped = rep.attachments_skipped.saturating_add(left_behind);
             continue;
         }
@@ -838,8 +882,9 @@ pub(crate) fn import(conn: &Connection, items: &[ImportItem], mut rep: ManagerIm
             let details = item_details(item);
             // The login check does not see files: an item that brings some is
             // imported, a second entry being better than a lost file.
-            if item.attachments.is_empty() && !new_passkey && logins.covers(&keys, &details) {
+            if item.attachments.is_empty() && !has_new_passkey && logins.covers(&keys, &details) {
                 rep.skipped_duplicates += 1;
+                rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(passkeys_left_behind(&tx, item)?);
                 rep.attachments_skipped = rep.attachments_skipped.saturating_add(left_behind);
                 continue;
             }
@@ -901,22 +946,15 @@ fn insert_item(
             rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(1);
             continue;
         }
-        let new = crate::passkey::store::NewPasskey {
-            credential_id: p.credential_id.clone(),
-            rp_id: p.rp_id.clone(),
-            rp_name: p.rp_name.clone(),
-            user_handle: p.user_handle.clone(),
-            user_name: p.user_name.clone(),
-            user_display_name: p.user_display_name.clone(),
-            algorithm: crate::passkey::COSE_ES256,
-            private_key: Zeroizing::new(p.private_key.clone()),
-            discoverable: p.discoverable,
-            created_at: p.created_at,
-        };
-        match crate::passkey::store::insert(tx, &entry_id, &new, now) {
+        match crate::passkey::store::insert(tx, &entry_id, &new_passkey(p), now) {
             Ok(Some(_)) => rep.passkeys_imported = rep.passkeys_imported.saturating_add(1),
-            // The vault already holds it (an earlier item of this file).
-            Ok(None) => {}
+            // The vault already holds it (an earlier item of this file), or
+            // another key under its id.
+            Ok(None) => {
+                if !crate::passkey::store::holds_same(tx, &p.rp_id, &p.credential_id, &p.private_key)? {
+                    rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(1);
+                }
+            }
             Err(VaultError::PasskeyInvalid) => rep.passkeys_not_imported = rep.passkeys_not_imported.saturating_add(1),
             Err(e) => return Err(e),
         }
@@ -962,6 +1000,10 @@ mod tests {
         assert_eq!(iso8601_secs("2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(iso8601_secs("2026-03-01"), None);
         assert_eq!(iso8601_secs("2026-13-01T00:00:00Z"), None);
+        assert_eq!(iso8601_secs("2026-02-31T00:00:00Z"), None);
+        assert_eq!(iso8601_secs("2025-02-29T00:00:00Z"), None);
+        assert_eq!(iso8601_secs("2026-04-31T00:00:00Z"), None);
+        assert_eq!(iso8601_secs("1970-01-01T00x00y00Z"), None);
         assert_eq!(iso8601_secs("2026-03-01T12:00:00 GMT"), None);
         assert_eq!(iso8601_secs("yesterday"), None);
         assert_eq!(iso8601_secs("2026-03-01T12:00:00+ж:00"), None, "non-ASCII never panics");
