@@ -116,8 +116,10 @@ What the extension reads, and where it goes:
 - **Passkey requests (only if you turn passkeys on).** On sites you enabled, the
   extension passes a site's request to create or use a passkey (the site's
   address, the account name the site gives and the site's one-time challenge)
-  to the Kokos app, which asks you to approve it. Only the signed answer comes
-  back; the passkey's private key never leaves the app.
+  to the Kokos app, which asks you to approve it. Before you approve, the app
+  only tells the extension whether it can answer: whether it is unlocked and
+  whether it has a passkey for that site. After you approve, the signed answer
+  comes back; the passkey's private key never leaves the app.
 
 The extension stores two lists in the browser's local extension storage: the
 sites you enabled and the sites where you turned off save offers, plus whether

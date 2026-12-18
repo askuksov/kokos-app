@@ -1,4 +1,5 @@
-//! Passkeys for the browser extension: `passkey_create` and `passkey_get`.
+//! Passkeys for the browser extension: `passkey_create` and `passkey_get`,
+//! plus `passkey_cancel`, which takes one of them back.
 //!
 //! The page origin is `payload.origin`, which the extension background sets
 //! from the browser's `sender.origin`; the page never chooses it. Everything
@@ -18,8 +19,9 @@
 //! password typed in the prompt when the site requires verification. A click
 //! alone is user presence only, UV = 0.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 use kokos_core::passkey::{self as pk, store, Caller, PasskeyError};
 use kokos_nmh::protocol::{codes, Request, Response};
@@ -38,10 +40,13 @@ pub const NOT_SUPPORTED: &str = "not_supported";
 pub const INVALID_STATE: &str = "invalid_state";
 /// The rpId does not belong to the origin, or the origin is not https.
 pub const RP_ID_INVALID: &str = "rp_id_invalid";
+/// The extension took the request back (`passkey_cancel`).
+pub const CANCELLED: &str = "cancelled";
 
 /// Shows the passkey prompt in the WebView.
 pub const EV_REQUEST: &str = "nmh-passkey-request";
-/// Closes it (timed out, or every prompt cancelled by a lock).
+/// Closes it (timed out, taken back by the extension, or every prompt
+/// cancelled by a lock).
 pub const EV_CANCEL: &str = "nmh-passkey-cancel";
 
 /// How long the prompt waits for the human. The relay waits 90 s in all,
@@ -50,10 +55,17 @@ const PROMPT_TIMEOUT_SECS: u64 = 60;
 /// The relay gives up after 90 s. Past this point since the request came in,
 /// nothing is signed or stored: the page has (or is about to have) its
 /// timeout, so a passkey made now would never reach the site.
-const SIGN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(85);
+/// The extension's own `deadline_ms` can only bring it forward: a request that
+/// waited behind another one on its connection has less time left.
+const SIGN_DEADLINE: Duration = Duration::from_secs(85);
+/// With less time than this left, the prompt is not shown at all.
+const MIN_PROMPT: Duration = Duration::from_secs(5);
 
-/// Most `excludeCredentials` / `allowCredentials` entries read.
-const MAX_IDS: usize = 64;
+/// Most cancelled ids remembered (see `Prompts::cancel`).
+const MAX_CANCELLED: usize = 64;
+/// Longest `cancel_id` read; the extension sends a UUID.
+const MAX_CANCEL_ID_LEN: usize = 64;
+
 /// Most logins or passkeys offered in one prompt.
 const MAX_SHOWN: usize = 50;
 
@@ -68,6 +80,26 @@ pub struct Answer {
     /// login). `passkey_get`: the passkey to sign with.
     pub choice: Option<String>,
     pub password_verified: bool,
+    /// The extension took the request back: not a denial by the user.
+    pub cancelled: bool,
+}
+
+struct Pending {
+    tx: mpsc::Sender<Answer>,
+    cancel_id: Option<String>,
+}
+
+#[derive(Default)]
+struct PromptsInner {
+    pending: HashMap<String, Pending>,
+    /// The latest cancelled ids, oldest first.
+    cancelled: VecDeque<String>,
+    /// Goes up with every `cancel_all`: a request approved before a lock or
+    /// before the integration was turned off must not sign after it.
+    epoch: u64,
+    /// The window came from the tray for a prompt and goes back there once no
+    /// prompt is open.
+    from_tray: bool,
 }
 
 /// Pending passkey prompts, each answered once (see `grants::Registry`, the
@@ -75,29 +107,72 @@ pub struct Answer {
 /// else is locked while it is held.
 #[derive(Default)]
 pub struct Prompts {
-    pending: Mutex<HashMap<String, mpsc::Sender<Answer>>>,
+    inner: Mutex<PromptsInner>,
 }
 
 impl Prompts {
-    fn open(&self) -> (String, mpsc::Receiver<Answer>) {
+    fn open(&self, cancel_id: Option<&str>) -> (String, mpsc::Receiver<Answer>) {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = mpsc::channel();
-        if let Ok(mut p) = self.pending.lock() {
-            p.insert(id.clone(), tx);
+        if let Ok(mut p) = self.inner.lock() {
+            p.pending.insert(id.clone(), Pending { tx, cancel_id: cancel_id.map(String::from) });
         }
         (id, rx)
     }
 
     pub fn is_pending(&self, req_id: &str) -> bool {
-        self.pending.lock().map(|p| p.contains_key(req_id)).unwrap_or(false)
+        self.inner.lock().map(|p| p.pending.contains_key(req_id)).unwrap_or(false)
+    }
+
+    /// Takes back the request the extension named `cancel_id`. The id is
+    /// remembered too: the request may still wait behind another one on its
+    /// connection, or be past its prompt (Touch ID), so it is checked again
+    /// with `is_cancelled` before the prompt and before anything is signed.
+    fn cancel(&self, cancel_id: &str) {
+        let Ok(mut p) = self.inner.lock() else { return };
+        if !p.cancelled.iter().any(|c| c == cancel_id) {
+            if p.cancelled.len() >= MAX_CANCELLED {
+                p.cancelled.pop_front();
+            }
+            p.cancelled.push_back(cancel_id.to_string());
+        }
+        p.pending.retain(|_, w| {
+            let hit = w.cancel_id.as_deref() == Some(cancel_id);
+            if hit {
+                let _ = w.tx.send(Answer { cancelled: true, ..Default::default() });
+            }
+            !hit
+        });
+    }
+
+    fn is_cancelled(&self, cancel_id: Option<&str>) -> bool {
+        let Some(id) = cancel_id else { return false };
+        // A poisoned registry cannot tell: treated as cancelled, nothing signs.
+        self.inner.lock().map_or(true, |p| p.cancelled.iter().any(|c| c == id))
+    }
+
+    fn epoch(&self) -> Option<u64> {
+        self.inner.lock().ok().map(|p| p.epoch)
+    }
+
+    fn set_from_tray(&self) {
+        if let Ok(mut p) = self.inner.lock() {
+            p.from_tray = true;
+        }
+    }
+
+    /// Whether the window goes back to the tray now; true once per
+    /// `set_from_tray`, and only while no prompt is open.
+    fn take_from_tray(&self) -> bool {
+        self.inner.lock().is_ok_and(|mut p| p.pending.is_empty() && std::mem::take(&mut p.from_tray))
     }
 
     /// Answers a pending prompt; an unknown or already answered id is a no-op.
     pub fn reply(&self, req_id: &str, answer: Answer) -> bool {
-        let tx = self.pending.lock().ok().and_then(|mut p| p.remove(req_id));
-        match tx {
-            Some(tx) => {
-                let _ = tx.send(answer);
+        let waiting = self.inner.lock().ok().and_then(|mut p| p.pending.remove(req_id));
+        match waiting {
+            Some(w) => {
+                let _ = w.tx.send(answer);
                 true
             }
             None => false,
@@ -105,15 +180,22 @@ impl Prompts {
     }
 
     fn forget(&self, req_id: &str) {
-        if let Ok(mut p) = self.pending.lock() {
-            p.remove(req_id);
+        if let Ok(mut p) = self.inner.lock() {
+            p.pending.remove(req_id);
         }
     }
 
-    /// Denies every pending prompt (lock, close, integration turned off).
+    /// Denies every pending prompt (lock, close, integration turned off), and
+    /// every request already approved but not signed yet (`Limits::check`).
     pub fn cancel_all(&self) {
-        let drained: Vec<mpsc::Sender<Answer>> =
-            self.pending.lock().map(|mut p| p.drain().map(|(_, tx)| tx).collect()).unwrap_or_default();
+        let drained: Vec<mpsc::Sender<Answer>> = self
+            .inner
+            .lock()
+            .map(|mut p| {
+                p.epoch += 1;
+                p.pending.drain().map(|(_, w)| w.tx).collect()
+            })
+            .unwrap_or_default();
         for tx in drained {
             let _ = tx.send(Answer::default());
         }
@@ -124,6 +206,64 @@ type Fail = (&'static str, String);
 
 fn fail(code: &'static str, msg: &str) -> Fail {
     (code, msg.to_string())
+}
+
+/// A failure once the user has approved the request. The codes that send the
+/// request to the browser's own WebAuthn (the vault locked meanwhile, the
+/// passkey deleted) would open a second dialog for something already approved:
+/// the request ends instead.
+fn after_approval((code, msg): Fail) -> Fail {
+    match code {
+        codes::LOCKED | codes::NO_VAULT | NO_CREDENTIAL => (codes::INTERNAL, msg),
+        _ => (code, msg),
+    }
+}
+
+/// The id a later `passkey_cancel` names this request by.
+fn cancel_id(p: &Value) -> Option<&str> {
+    str_of(p, "cancel_id").filter(|c| !c.is_empty() && c.len() <= MAX_CANCEL_ID_LEN)
+}
+
+/// How long a request read at `now_ms` may take: `SIGN_DEADLINE`, or what is
+/// left of the extension's `deadline_ms` (unix milliseconds, same clock).
+fn time_left(p: &Value, now_ms: u64) -> Duration {
+    match p.get("deadline_ms").and_then(Value::as_u64) {
+        Some(d) => Duration::from_millis(d.saturating_sub(now_ms)).min(SIGN_DEADLINE),
+        None => SIGN_DEADLINE,
+    }
+}
+
+/// Until when one request may be signed, and what takes it back.
+struct Limits<'a> {
+    deadline: Instant,
+    cancel_id: Option<&'a str>,
+    epoch: Option<u64>,
+}
+
+impl<'a> Limits<'a> {
+    fn of(app: &tauri::AppHandle, p: &'a Value) -> Self {
+        Limits {
+            deadline: Instant::now() + time_left(p, now_ms()),
+            cancel_id: cancel_id(p),
+            epoch: app.state::<crate::state::AppState>().nmh.passkeys.epoch(),
+        }
+    }
+
+    /// Checked after the user is verified, with the vault in hand, right
+    /// before anything is signed or stored.
+    fn check(&self, app: &tauri::AppHandle) -> Result<(), Fail> {
+        let st = app.state::<crate::state::AppState>();
+        if st.nmh.passkeys.is_cancelled(self.cancel_id) {
+            return Err(fail(CANCELLED, "the page gave the request up"));
+        }
+        if self.epoch.is_none() || st.nmh.passkeys.epoch() != self.epoch {
+            return Err(fail(codes::DENIED, "locked or turned off meanwhile"));
+        }
+        if Instant::now() > self.deadline {
+            return Err(fail(codes::TIMEOUT, "the request took too long"));
+        }
+        Ok(())
+    }
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -152,7 +292,9 @@ fn name_of(v: &Value, key: &str) -> String {
 
 /// Credential ids of an `excludeCredentials` / `allowCredentials` list. An id
 /// that is not base64url, or is too long to be ours, can match nothing and is
-/// skipped; a list that is not an array of objects is a bad request.
+/// skipped; a list that is not an array of objects is a bad request. The whole
+/// list is read (the frame size bounds it): a passkey past a cut-off would be
+/// missed.
 fn id_list(p: &Value, key: &str) -> Result<Vec<Vec<u8>>, Fail> {
     let Some(list) = p.get(key) else { return Ok(Vec::new()) };
     if list.is_null() {
@@ -161,7 +303,6 @@ fn id_list(p: &Value, key: &str) -> Result<Vec<Vec<u8>>, Fail> {
     let arr = list.as_array().ok_or_else(|| fail(codes::BAD_REQUEST, &format!("{key} must be a list")))?;
     Ok(arr
         .iter()
-        .take(MAX_IDS)
         .filter_map(|c| b64_of(c, "id"))
         .filter(|id| !id.is_empty() && id.len() <= pk::MAX_CREDENTIAL_ID_LEN)
         .collect())
@@ -390,39 +531,78 @@ fn now_ms() -> u64 {
 }
 
 /// Shows the prompt and waits for the human. A window that was in the tray
-/// goes back there afterwards. Any failure to show it is a denial.
-fn ask(app: &tauri::AppHandle, mut prompt: Value) -> Answer {
+/// goes back there afterwards. Any failure to show it is a denial; a request
+/// taken back, or with no time left, is an error.
+fn ask(app: &tauri::AppHandle, limits: &Limits, mut prompt: Value) -> Result<Answer, Fail> {
     let st = app.state::<crate::state::AppState>();
-    let (req_id, rx) = st.nmh.passkeys.open();
+    let wait = limits
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(PROMPT_TIMEOUT_SECS));
+    if wait < MIN_PROMPT {
+        return Err(fail(codes::TIMEOUT, "the request waited too long"));
+    }
+    // Opened before the check: a cancel that comes in between finds it.
+    let (req_id, rx) = st.nmh.passkeys.open(limits.cancel_id);
+    if st.nmh.passkeys.is_cancelled(limits.cancel_id) {
+        st.nmh.passkeys.forget(&req_id);
+        return Err(fail(CANCELLED, "the page gave the request up"));
+    }
     prompt["req_id"] = json!(req_id);
-    prompt["timeout_secs"] = json!(PROMPT_TIMEOUT_SECS);
-    prompt["expires_at_ms"] = json!(now_ms() + PROMPT_TIMEOUT_SECS * 1000);
+    prompt["timeout_secs"] = json!(wait.as_secs());
+    prompt["expires_at_ms"] = json!(now_ms() + wait.as_millis() as u64);
     let Some(w) = app.get_webview_window("main") else {
         st.nmh.passkeys.forget(&req_id);
-        return Answer::default();
+        return Ok(Answer::default());
     };
     if app.emit(EV_REQUEST, prompt).is_err() {
         st.nmh.passkeys.forget(&req_id);
-        return Answer::default();
+        return Ok(Answer::default());
     }
-    let was_hidden = crate::tray::is_main_hidden(app);
+    if crate::tray::is_main_hidden(app) {
+        st.nmh.passkeys.set_from_tray();
+    }
     let _ = w.show();
     let _ = w.set_focus();
     let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
 
-    let answer = match rx.recv_timeout(std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS)) {
-        Ok(a) => a,
+    let answer = match rx.recv_timeout(wait) {
+        Ok(a) => {
+            if a.cancelled {
+                let _ = app.emit(EV_CANCEL, json!({ "req_id": req_id }));
+            }
+            a
+        }
         Err(_) => {
             st.nmh.passkeys.forget(&req_id);
             let _ = app.emit(EV_CANCEL, json!({ "req_id": req_id }));
             Answer::default()
         }
     };
-    if was_hidden && crate::tray::can_hide_to_tray(app) {
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || crate::tray::hide_window(&handle));
+    // Decided on the main thread, when the hide runs: a newer prompt that took
+    // this one's place keeps the window, and hands it back when it ends.
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = handle.state::<crate::state::AppState>();
+        if st.nmh.passkeys.take_from_tray() && crate::tray::can_hide_to_tray(&handle) {
+            crate::tray::hide_window(&handle);
+        }
+    });
+    if answer.cancelled {
+        return Err(fail(CANCELLED, "the page gave the request up"));
     }
-    answer
+    Ok(answer)
+}
+
+/// `passkey_cancel { cancel_id }`: the page no longer waits for the request
+/// sent with this `cancel_id`. Comes on a connection of its own, since the
+/// request's one is busy waiting for the answer. Can only stop a request.
+pub fn cancel(app: &tauri::AppHandle, req: &Request) -> Response {
+    let Some(id) = cancel_id(&req.payload) else {
+        return Response::err(&req.id, codes::BAD_REQUEST, "cancel_id missing or too long");
+    };
+    app.state::<crate::state::AppState>().nmh.passkeys.cancel(id);
+    Response::ok(&req.id, json!({}))
 }
 
 /// Whether the user is verified for `view`'s vault after an approved prompt:
@@ -497,7 +677,7 @@ pub fn create(app: &tauri::AppHandle, req: &Request) -> Response {
 }
 
 fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
-    let started = std::time::Instant::now();
+    let limits = Limits::of(app, &req.payload);
     let args = create_args(&req.payload)?;
     let views = vault_views(app, args.uv)?;
     let rp_id = args.site.rp_id.clone();
@@ -533,6 +713,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
 
     let answer = ask(
         app,
+        &limits,
         json!({
             "kind": "create",
             "rp_id": rp_id,
@@ -544,7 +725,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
             "entries": entries,
             "default_entry": default_entry,
         }),
-    );
+    )?;
     let Some(view) = answer.allowed.then(|| picked_vault(&views, &answer)).flatten() else {
         return Ok(denied(app, req, Some(&default.id), &rp_id));
     };
@@ -556,9 +737,6 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
     let Some(uv) = verify_user(view, &answer) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
-    if started.elapsed() > SIGN_DEADLINE {
-        return Err(fail(codes::TIMEOUT, "the request took too long"));
-    }
 
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
     let reg = pk::make_credential(caller, &rp_id, &args.challenge, uv).map_err(rp_error)?;
@@ -577,6 +755,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
     };
     let choice = answer.choice.clone();
     with_vault(app, &view.id, |v| {
+        limits.check(app)?;
         kokos_core::vault::save_or_restore(v, |v| {
             let entry_id = match &choice {
                 Some(id) => id.clone(),
@@ -605,7 +784,8 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
                 .ok_or(kokos_core::VaultError::PasskeyInvalid)
         })
         .map_err(|_| fail(codes::INTERNAL, "failed to save the passkey"))
-    })?;
+    })
+    .map_err(after_approval)?;
 
     handlers::audit_event_in(app, &view.id, "passkey_created", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
@@ -703,7 +883,7 @@ fn matching_passkeys(app: &tauri::AppHandle, views: &[VaultView], args: &GetArgs
 }
 
 fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
-    let started = std::time::Instant::now();
+    let limits = Limits::of(app, &req.payload);
     let args = get_args(&req.payload)?;
     let views = vault_views(app, args.uv)?;
     let rp_id = args.site.rp_id.clone();
@@ -715,6 +895,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
 
     let answer = ask(
         app,
+        &limits,
         json!({
             "kind": "get",
             "rp_id": rp_id,
@@ -722,7 +903,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
             "default_vault": default_vault,
             "passkeys": found,
         }),
-    );
+    )?;
     let picked = answer
         .allowed
         .then(|| picked_vault(&views, &answer))
@@ -735,12 +916,10 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
     let Some(uv) = verify_user(view, &answer) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
-    if started.elapsed() > SIGN_DEADLINE {
-        return Err(fail(codes::TIMEOUT, "the request took too long"));
-    }
 
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
     let (assertion, meta) = with_vault(app, &view.id, |v| {
+        limits.check(app)?;
         let unreadable = |_| fail(codes::INTERNAL, "failed to read the vault");
         let meta = store::get(&v.conn, passkey_id)
             .map_err(unreadable)?
@@ -754,7 +933,8 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
         let now = kokos_core::db::now_unix();
         let _ = kokos_core::vault::save_or_restore(v, |v| store::touch(&v.conn, passkey_id, now));
         Ok((assertion, meta))
-    })?;
+    })
+    .map_err(after_approval)?;
 
     handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
@@ -863,6 +1043,9 @@ mod tests {
         assert_eq!((a.site.rp_id.as_str(), a.allow.clone(), a.uv), ("example.com", vec![vec![0, 1, 2]], UvPolicy::Discouraged));
         let none_ours = json!({ "origin": "https://example.com", "challenge": "AQID", "allowCredentials": [{ "id": "!!" }] });
         assert_eq!(get_args(&none_ours).err().unwrap().0, NO_CREDENTIAL);
+        let ids: Vec<Value> = (0..200u8).map(|i| json!({ "id": pk::b64u(&[i, 1]) })).collect();
+        let long = json!({ "origin": "https://example.com", "challenge": "AQID", "allowCredentials": ids });
+        assert_eq!(get_args(&long).unwrap().allow.len(), 200, "the whole list is read");
         let bad = json!({ "origin": "https://example.com", "challenge": "AQID", "allowCredentials": "x" });
         assert_eq!(get_args(&bad).err().unwrap().0, codes::BAD_REQUEST);
     }
@@ -911,14 +1094,89 @@ mod tests {
     #[test]
     fn prompts_answer_once_and_cancel_all_denies() {
         let p = Prompts::default();
-        let (id, rx) = p.open();
+        let (id, rx) = p.open(None);
         assert!(p.is_pending(&id));
         assert!(p.reply(&id, Answer { allowed: true, ..Default::default() }));
         assert!(!p.reply(&id, Answer::default()), "a second answer is a no-op");
         assert!(rx.recv().unwrap().allowed);
-        let (_, rx) = p.open();
+        let (_, rx) = p.open(None);
         p.cancel_all();
-        assert!(!rx.recv().unwrap().allowed);
+        let a = rx.recv().unwrap();
+        assert!(!a.allowed && !a.cancelled);
+    }
+
+    #[test]
+    fn cancel_ends_its_own_prompt_only_and_is_remembered() {
+        let p = Prompts::default();
+        let (a, rx_a) = p.open(Some("a"));
+        let (b, rx_b) = p.open(Some("b"));
+        let (none, _rx) = p.open(None);
+        p.cancel("a");
+        let got = rx_a.recv().unwrap();
+        assert!(got.cancelled && !got.allowed);
+        assert!(!p.is_pending(&a) && p.is_pending(&b) && p.is_pending(&none));
+        assert!(!p.reply(&a, Answer { allowed: true, ..Default::default() }), "a late approval is a no-op");
+        assert!(rx_b.try_recv().is_err());
+        // Cancelled while queued or after the approval: still known.
+        assert!(p.is_cancelled(Some("a")));
+        assert!(!p.is_cancelled(Some("b")) && !p.is_cancelled(None));
+        for i in 0..MAX_CANCELLED {
+            p.cancel(&format!("x{i}"));
+        }
+        assert!(!p.is_cancelled(Some("a")), "only the latest ids are kept");
+        assert_eq!(p.inner.lock().unwrap().cancelled.len(), MAX_CANCELLED);
+    }
+
+    #[test]
+    fn cancel_all_also_ends_requests_already_approved() {
+        let p = Prompts::default();
+        let before = p.epoch();
+        let (id, _rx) = p.open(None);
+        assert!(p.reply(&id, Answer { allowed: true, ..Default::default() }));
+        assert_eq!(p.epoch(), before, "an answer changes nothing");
+        p.cancel_all();
+        assert_ne!(p.epoch(), before);
+    }
+
+    #[test]
+    fn the_window_goes_back_to_the_tray_after_the_last_prompt() {
+        let p = Prompts::default();
+        assert!(!p.take_from_tray());
+        let (a, _ra) = p.open(None);
+        p.set_from_tray();
+        let (b, _rb) = p.open(None);
+        p.forget(&a);
+        assert!(!p.take_from_tray(), "the newer prompt is still open");
+        p.forget(&b);
+        assert!(p.take_from_tray());
+        assert!(!p.take_from_tray(), "once");
+    }
+
+    #[test]
+    fn the_extension_deadline_only_shortens_the_wait() {
+        let now = 1_000_000;
+        assert_eq!(time_left(&json!({}), now), SIGN_DEADLINE);
+        assert_eq!(time_left(&json!({ "deadline_ms": now + 20_000 }), now), Duration::from_secs(20));
+        assert_eq!(time_left(&json!({ "deadline_ms": now + 999_000 }), now), SIGN_DEADLINE);
+        assert_eq!(time_left(&json!({ "deadline_ms": now - 1 }), now), Duration::ZERO);
+        assert_eq!(time_left(&json!({ "deadline_ms": "soon" }), now), SIGN_DEADLINE);
+    }
+
+    #[test]
+    fn cancel_id_must_be_present_and_short() {
+        assert_eq!(cancel_id(&json!({ "cancel_id": "abc" })), Some("abc"));
+        for bad in [json!({}), json!({ "cancel_id": "" }), json!({ "cancel_id": 5 }), json!({ "cancel_id": "x".repeat(65) })] {
+            assert_eq!(cancel_id(&bad), None);
+        }
+    }
+
+    #[test]
+    fn an_approved_request_never_falls_back_to_the_browser() {
+        for code in [codes::LOCKED, codes::NO_VAULT, NO_CREDENTIAL] {
+            assert_eq!(after_approval(fail(code, "x")).0, codes::INTERNAL);
+        }
+        assert_eq!(after_approval(fail(codes::INTERNAL, "x")).0, codes::INTERNAL);
+        assert_eq!(after_approval(fail(RP_ID_INVALID, "x")).0, RP_ID_INVALID);
     }
 
     #[test]

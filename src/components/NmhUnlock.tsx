@@ -6,7 +6,7 @@ import { nmhUnlockReply } from "../ipc/commands";
 import { NMH_UNLOCK_REQUEST, NMH_UNLOCK_CANCEL, VAULT_UNLOCKED } from "../lib/events";
 import { CountdownRing } from "./CountdownRing";
 import { UnlockForm } from "./UnlockForm";
-import { vaultLabels } from "./NmhConfirm";
+import { isTopPrompt, vaultLabels } from "./NmhConfirm";
 import "../screens/Lock.css";
 import "./NmhConfirm.css";
 
@@ -120,7 +120,8 @@ export function NmhUnlock() {
       // The tray intro renders above this dialog and owns the keyboard.
       if (document.querySelector(".kv-tray-intro-scrim")) return;
       if (ev.key === "Escape") {
-        ev.stopPropagation();
+        if (!isTopPrompt(dialogRef.current)) return;
+        ev.stopImmediatePropagation();
         close(false);
         return;
       }

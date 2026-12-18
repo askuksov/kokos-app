@@ -5281,7 +5281,7 @@ pub async fn nmh_passkey_reply(
     }
     state.nmh.passkeys.reply(
         &req_id,
-        crate::nmh::passkey::Answer { allowed, vault_id, choice, password_verified },
+        crate::nmh::passkey::Answer { allowed, vault_id, choice, password_verified, cancelled: false },
     );
     Ok(())
 }
