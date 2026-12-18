@@ -281,9 +281,15 @@ fn a_trashed_holder_gives_the_passkey_up() {
     let conn = crate::db::create_fresh().unwrap();
     seed_login(&conn, "e1");
     seed_login(&conn, "e2");
-    store::insert(&conn, "e1", &new_passkey("example.com", b"same"), 1).unwrap().unwrap();
+    let p = new_passkey("example.com", b"same");
+    store::insert(&conn, "e1", &p, 1).unwrap().unwrap();
     conn.execute("UPDATE entries SET is_deleted = 1 WHERE id = 'e1'", []).unwrap();
-    assert!(store::insert(&conn, "e2", &new_passkey("example.com", b"same"), 2).unwrap().is_some());
+    // Another key under the same id never destroys the trashed one.
+    let mut other = new_passkey("example.com", b"same");
+    other.private_key = crate::passkey::new_es256().0;
+    assert!(store::insert(&conn, "e2", &other, 2).unwrap().is_none());
+    assert_eq!(store::list_for_entry(&conn, "e1").unwrap().len(), 1);
+    assert!(store::insert(&conn, "e2", &p, 2).unwrap().is_some());
     assert!(store::list_for_entry(&conn, "e1").unwrap().is_empty());
     assert_eq!(store::list_for_rp(&conn, "example.com").unwrap().len(), 1);
 }

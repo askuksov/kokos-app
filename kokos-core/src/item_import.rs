@@ -788,15 +788,16 @@ fn passkeys_left_behind(tx: &Connection, item: &ImportItem) -> Result<u32> {
     Ok(n)
 }
 
-/// Whether the item brings a passkey Kokos can use that no live entry of this
-/// vault holds yet.
+/// Whether the item brings a passkey Kokos can use and would store: its id is
+/// free, or only a trashed entry holds this very key.
 fn brings_new_passkey(tx: &Connection, item: &ImportItem) -> Result<bool> {
     for p in &item.passkeys {
         let Some(rp_id) = crate::passkey::store::usable_rp_id(&new_passkey(p)) else { continue };
         let held: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM entry_passkeys p JOIN entries e ON e.id = p.entry_id
-                           WHERE p.rp_id = ?1 AND p.credential_id = ?2 AND COALESCE(e.is_deleted, 0) = 0)",
-            params![rp_id, p.credential_id],
+                           WHERE p.rp_id = ?1 AND p.credential_id = ?2
+                             AND (COALESCE(e.is_deleted, 0) = 0 OR p.private_key <> ?3))",
+            params![rp_id, p.credential_id, p.private_key.as_slice()],
             |r| r.get(0),
         )?;
         if !held {
