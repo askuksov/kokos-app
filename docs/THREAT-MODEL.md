@@ -546,7 +546,10 @@ content script → extension background → `kokos-nmh` → app
 - **User consent.** Nothing is signed without the passkey prompt in the app:
   every registration and every sign-in is approved there, one prompt at a
   time per tab, with a 10-second refusal after a denial
-  (`nmh/passkey.rs::ask`). `passkey_probe` (no prompt) answers only whether a
+  (`nmh/passkey.rs::ask`). When the page aborts a request, navigates away or
+  its tab closes, the extension takes the request back (`passkey_cancel`, on a
+  connection of its own): the prompt closes and nothing is signed or stored.
+  A cancel can only stop a request, never approve one. `passkey_probe` (no prompt) answers only whether a
   vault could answer, so the extension knows whether to offer Kokos; it never
   signs. The UV flag is set only after Touch ID / Windows Hello (when the vault
   has it) or the vault password typed in the prompt and checked by the backend
@@ -595,9 +598,10 @@ content script → extension background → `kokos-nmh` → app
 - **Passkey prompt fatigue and the page-side chooser (ACCEPTED):** the "Kokos /
   another device" card is drawn in the page (closed shadow DOM) so the tab
   keeps its focus; a page can cover or imitate it, but only on its own origin,
-  and the real decision is the app prompt. An aborted page request can leave
-  the app prompt open until it times out (60 s); approving it then stores a
-  passkey the site never received.
+  and the real decision is the app prompt. If the browser or the extension
+  stops while the prompt is open, nothing takes the request back: the prompt
+  stays until it times out (60 s), and approving it then stores a passkey the
+  site never received.
 - **A site can learn whether Kokos holds a passkey for it (ACCEPTED):**
   before showing the "Kokos / another device" card, the extension asks the
   app, without a prompt, whether any passkey exists for the page's rpId
