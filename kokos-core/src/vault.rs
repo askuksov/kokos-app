@@ -487,6 +487,44 @@ pub fn verify_password(v: &OpenVault, password: &[u8], keyfile: Option<&Path>) -
     Ok(equal)
 }
 
+/// What `verify_password` needs, copied out of an open vault so the check
+/// (Argon2, seconds) can run after the vault is given back: a caller holding
+/// a shared session lock must not hold it that long.
+pub struct PasswordCheck {
+    salt: [u8; crypto::SALT_LEN],
+    kdf: Argon2Params,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    requires_keyfile: bool,
+}
+
+impl PasswordCheck {
+    pub fn of(v: &OpenVault) -> Self {
+        PasswordCheck {
+            salt: v.header.salt,
+            kdf: v.header.kdf,
+            key: Zeroizing::new(*v.key),
+            requires_keyfile: v.header.requires_keyfile(),
+        }
+    }
+
+    /// Whether the vault also needs its key file, which this check does not
+    /// take: a password alone never verifies such a vault.
+    pub fn requires_keyfile(&self) -> bool {
+        self.requires_keyfile
+    }
+
+    /// `verify_password` for a password-only vault; always false for one that
+    /// needs a key file.
+    pub fn verify(&self, password: &[u8]) -> Result<bool> {
+        if self.requires_keyfile {
+            return Ok(false);
+        }
+        let material = key_material(password, None)?;
+        let candidate = crypto::derive_key(&material, &self.salt, self.kdf)?;
+        Ok(candidate.iter().zip(self.key.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0)
+    }
+}
+
 /// Persist an already-open vault WITHOUT recording a modification: unlike
 /// `save`, it does NOT bump `metadata.last_modified` or `sync_revision`, so a
 /// plain open (which only appends an "unlock" audit row) never makes this
@@ -957,6 +995,35 @@ mod tests {
         assert!(!again.migrated && again.migrated_from.is_none() && again.migration_backup_path().is_none());
     }
 
+    /// A vault saved by 0.4.0 (schema 10) is migrated to 11 on open and keeps
+    /// a `.bak-schema10` copy of the file as it was.
+    #[test]
+    fn a_schema_10_vault_keeps_a_bak_schema10_copy() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.kokos");
+        let mut v = create(&p, b"pw", "", FAST, None).unwrap();
+        v.conn.execute_batch("DROP TABLE entry_passkeys;").unwrap();
+        v.conn.execute("UPDATE metadata SET value = '10' WHERE key = 'schema_version'", []).unwrap();
+        save(&mut v).unwrap();
+        drop(v);
+        let original_hash = Sha256::digest(std::fs::read(&p).unwrap());
+
+        let mut v = open(&p, b"pw", None).unwrap();
+        assert_eq!(v.migrated_from, Some(10));
+        let bak = v.migration_backup_path().unwrap();
+        assert_eq!(bak, dir.path().join("old.kokos.bak-schema10"));
+        save(&mut v).unwrap();
+        assert_eq!(Sha256::digest(std::fs::read(&bak).unwrap()), original_hash);
+        drop(v);
+
+        let again = open(&p, b"pw", None).unwrap();
+        assert!(!again.migrated);
+        let n: i64 = again.conn.query_row("SELECT COUNT(*) FROM entry_passkeys", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
     #[test]
     fn nested_dry_run_discounts_rolled_back_rows_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1093,6 +1160,17 @@ mod tests {
         crate::audit::append(&v.conn, "key_rotated", None).unwrap();
         change_password(&mut v, b"pw2", None, KeyfileAction::Keep).unwrap();
         assert!(!v.has_unsaved_changes(), "change_password writes the whole database");
+    }
+
+    #[test]
+    fn password_check_verifies_without_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = create(&dir.path().join("pc.kokos"), b"right", "", FAST, None).unwrap();
+        let check = PasswordCheck::of(&v);
+        drop(v);
+        assert!(!check.requires_keyfile());
+        assert!(check.verify(b"right").unwrap());
+        assert!(!check.verify(b"wrong").unwrap());
     }
 
     #[test]

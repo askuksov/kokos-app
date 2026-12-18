@@ -8,7 +8,9 @@
 //!
 //! What travels: title, type, notes, favorite flag, every field (template
 //! mapped by id+name, else by name, else dropped to NULL), tags (matched by
-//! name in the target), custom icon (a new icon row) and attachments. What
+//! name in the target), custom icon (a new icon row), attachments and
+//! passkeys (the same credential then works from both vaults, as a synced
+//! passkey does; one the target already holds is not written twice). What
 //! does not: ids, timestamps, field history and relations between entries.
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +35,8 @@ pub struct BundledEntry {
     /// User tags only: the reserved favorite tag is carried by `is_favorite`.
     pub tags: Vec<BundledTag>,
     pub attachments: Vec<BundledAttachment>,
+    /// Passkeys with their private keys (zeroized on drop), creation date kept.
+    pub passkeys: Vec<crate::passkey::store::NewPasskey>,
     /// The entry takes part in at least one relation (either end). Relations
     /// are never copied; this only lets the caller tell the user.
     pub has_relations: bool,
@@ -176,6 +180,11 @@ fn read_entry(conn: &Connection, id: &str) -> Result<BundledEntry> {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    let passkeys = crate::passkey::store::full_for_entry(conn, id)?
+        .into_iter()
+        .map(|(meta, key)| crate::passkey::store::NewPasskey::from_stored(&meta, key))
+        .collect();
+
     let has_relations: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM entry_relations WHERE source_id = ?1 OR target_id = ?1)",
         [id],
@@ -191,12 +200,13 @@ fn read_entry(conn: &Connection, id: &str) -> Result<BundledEntry> {
         fields,
         tags,
         attachments,
+        passkeys,
         has_relations,
     })
 }
 
-/// Bytes the bundle adds to the target's database image: attachment and icon
-/// blobs plus the text of entries, fields and tags, everything `snapshot`
+/// Bytes the bundle adds to the target's database image: attachment, icon
+/// and passkey blobs plus the text of entries, fields and tags, everything `snapshot`
 /// loads for each of them (a template's name once per field). Text counts twice, as the
 /// full-text index stores titles, notes and some values again; row overhead
 /// is covered by the budget's headroom.
@@ -218,8 +228,21 @@ pub fn bundle_size(bundle: &EntryBundle) -> i64 {
                 })
                 .sum();
             let tags: usize = e.tags.iter().map(|t| t.name.len() + len(&t.color)).sum();
+            let passkeys: usize = e
+                .passkeys
+                .iter()
+                .map(|p| {
+                    p.private_key.len()
+                        + p.credential_id.len()
+                        + p.rp_id.len()
+                        + len(&p.rp_name)
+                        + p.user_handle.as_ref().map_or(0, Vec::len)
+                        + len(&p.user_name)
+                        + len(&p.user_display_name)
+                })
+                .sum();
             let text = e.title.len() + e.notes.as_ref().map_or(0, |n| n.len()) + fields + tags;
-            (att + icon) as i64 + 2 * text as i64
+            (att + icon + passkeys) as i64 + 2 * text as i64
         })
         .fold(0i64, i64::saturating_add)
 }
@@ -232,6 +255,12 @@ fn selection_size(conn: &Connection, ids: &[String]) -> Result<i64> {
         "SELECT (SELECT COALESCE(SUM(octet_length(a.data) + octet_length(a.filename)
                                      + COALESCE(octet_length(a.mime_type), 0)), 0)
                  FROM attachments a WHERE a.entry_id = e.id)
+              + (SELECT COALESCE(SUM(octet_length(p.private_key) + octet_length(p.credential_id)
+                                     + octet_length(p.rp_id) + COALESCE(octet_length(p.rp_name), 0)
+                                     + COALESCE(octet_length(p.user_handle), 0)
+                                     + COALESCE(octet_length(p.user_name), 0)
+                                     + COALESCE(octet_length(p.user_display_name), 0)), 0)
+                 FROM entry_passkeys p WHERE p.entry_id = e.id)
               + COALESCE((SELECT octet_length(i.data) + COALESCE(octet_length(i.name), 0)
                                  + COALESCE(octet_length(i.mime_type), 0)
                           FROM icons i WHERE i.id = e.icon_id), 0)
@@ -418,6 +447,14 @@ fn insert_entry(
             ],
         )?;
     }
+
+    // Only a login holds passkeys; `entry_type` is copied as is, so this is
+    // the login the source had.
+    if entry_type == "login" {
+        for p in &e.passkeys {
+            crate::passkey::store::insert(tx, &entry_id, p, now)?;
+        }
+    }
     Ok(entry_id)
 }
 
@@ -550,6 +587,58 @@ mod tests {
             )
             .unwrap();
         stmt.query_map([entry_id], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn passkey(rp_id: &str, cred: &[u8], created_at: i64) -> crate::passkey::store::NewPasskey {
+        crate::passkey::store::NewPasskey {
+            credential_id: cred.to_vec(),
+            rp_id: rp_id.into(),
+            rp_name: Some("Example".into()),
+            user_handle: Some(vec![9, 9]),
+            user_name: Some("me@example.com".into()),
+            user_display_name: None,
+            algorithm: crate::passkey::COSE_ES256,
+            private_key: crate::passkey::new_es256().0,
+            discoverable: true,
+            created_at: Some(created_at),
+        }
+    }
+
+    #[test]
+    fn copies_passkeys_with_their_keys_once_per_vault() {
+        use crate::passkey::store;
+        let (src, dst) = vaults();
+        let id = seed_login(&src, "Example", None);
+        let pk_id = store::insert(&src, &id, &passkey("example.com", b"cred-1", 42), NOW).unwrap().unwrap();
+        let src_key = store::private_key(&src, &pk_id).unwrap().unwrap();
+
+        let bundle = snapshot(&src, &[id.clone()]).unwrap();
+        assert!(bundle_size(&bundle) >= src_key.len() as i64);
+        let first = import_bundle(&dst, &bundle, None, NOW).unwrap().copied[0].clone();
+        let copied = store::list_for_entry(&dst, &first).unwrap();
+        assert_eq!(copied.len(), 1);
+        let m = &copied[0];
+        assert_eq!((m.rp_id.as_str(), m.credential_id.as_slice(), m.created_at), ("example.com", &b"cred-1"[..], 42));
+        assert_eq!(m.user_handle.as_deref(), Some(&[9u8, 9][..]));
+        assert_eq!(store::private_key(&dst, &m.id).unwrap().unwrap(), src_key, "the same key signs from both vaults");
+
+        // A second copy into the same vault keeps the entry but not a second
+        // row for the same credential.
+        let second = import_bundle(&dst, &bundle, None, NOW).unwrap().copied[0].clone();
+        assert!(store::list_for_entry(&dst, &second).unwrap().is_empty());
+        assert_eq!(store::list_for_rp(&dst, "example.com").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn copy_size_counts_passkeys() {
+        let (src, _dst) = vaults();
+        let id = seed_login(&src, "Example", None);
+        let without = selection_size(&src, &[id.clone()]).unwrap();
+        crate::passkey::store::insert(&src, &id, &passkey("example.com", b"cred-1", 1), NOW).unwrap();
+        let with = selection_size(&src, &[id.clone()]).unwrap();
+        let bundle = snapshot(&src, &[id]).unwrap();
+        assert!(with > without);
+        assert_eq!(with, bundle_size(&bundle), "measured and loaded sizes agree");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Portable JSON export/import. Mid-fidelity: entries + custom fields +
-//! folders + tags + custom templates + relations + password history. NO
-//! attachments (those live only in the encrypted .kokos). Export reads the
+//! folders + tags + custom templates + relations + password history +
+//! passkeys (version 2, with their private keys in the clear, like the
+//! passwords). NO attachments (those live only in the encrypted .kokos). Export reads the
 //! in-memory DB directly -- when the vault is unlocked `entry_fields.value`
 //! is plaintext, so no crypto/reveal step is involved. Import is additive:
 //! it ALWAYS mints new entry ids and never overwrites existing rows.
@@ -11,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VaultError};
 
 pub const EXPORT_FORMAT: &str = "kokos-export";
-pub const EXPORT_VERSION: u32 = 1;
+/// 2 added `passkeys` to entries (Kokos 0.5.0). Version 1 bundles still import.
+pub const EXPORT_VERSION: u32 = 2;
 pub const FIDELITY: &str = "mid";
 
 /// Built-in template ids — never exported (present in every vault). Single
@@ -73,6 +75,9 @@ pub struct ExportEntry {
     pub fields: Vec<ExportField>,
     pub tags: Vec<String>,
     pub history: Vec<ExportHistory>,
+    /// Logins only; absent before version 2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passkeys: Vec<ExportPasskey>,
 }
 fn default_entry_type() -> String {
     "login".into()
@@ -85,6 +90,46 @@ pub struct ExportField {
     pub is_protected: bool,
     pub field_type: String,
     pub sort_order: i32,
+}
+/// One passkey. Binary values are base64url without padding; `private_key` is
+/// the PKCS#8 DER key, as secret as a password (wiped on drop, never in
+/// `Debug`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExportPasskey {
+    pub credential_id: String,
+    pub rp_id: String,
+    #[serde(default)]
+    pub rp_name: Option<String>,
+    #[serde(default)]
+    pub user_handle: Option<String>,
+    #[serde(default)]
+    pub user_name: Option<String>,
+    #[serde(default)]
+    pub user_display_name: Option<String>,
+    pub algorithm: i64,
+    pub private_key: String,
+    #[serde(default = "default_true")]
+    pub discoverable: bool,
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+}
+impl Drop for ExportPasskey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.private_key);
+    }
+}
+impl std::fmt::Debug for ExportPasskey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportPasskey")
+            .field("rp_id", &self.rp_id)
+            .field("credential_id", &self.credential_id)
+            .field("private_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+fn default_true() -> bool {
+    true
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportHistory {
@@ -109,6 +154,13 @@ pub struct ImportReport {
     pub relations: u32,
     pub skipped_relations: u32,
     pub skipped_attachments: u32,
+    /// Passkeys stored with imported logins.
+    #[serde(default)]
+    pub passkeys: u32,
+    /// Passkeys left out: already in this vault, not ES256, a damaged key, or
+    /// not on a login.
+    #[serde(default)]
+    pub passkeys_skipped: u32,
 }
 
 pub fn to_json(b: &ExportBundle) -> Result<String> {
@@ -204,6 +256,7 @@ pub fn export(
             let fields = read_fields(conn, &id)?;
             let entry_tags = read_entry_tag_ids(conn, &id)?;
             let history = read_history(conn, &id)?;
+            let passkeys = read_passkeys(conn, &id)?;
             entries.push(ExportEntry {
                 id,
                 folder_id,
@@ -216,6 +269,7 @@ pub fn export(
                 fields,
                 tags: entry_tags,
                 history,
+                passkeys,
             });
         }
     }
@@ -288,6 +342,69 @@ pub fn export(
             relations,
         },
     })
+}
+
+fn read_passkeys(conn: &Connection, entry_id: &str) -> Result<Vec<ExportPasskey>> {
+    use crate::passkey::b64u;
+    Ok(crate::passkey::store::full_for_entry(conn, entry_id)?
+        .into_iter()
+        .map(|(m, key)| ExportPasskey {
+            credential_id: b64u(&m.credential_id),
+            rp_id: m.rp_id,
+            rp_name: m.rp_name,
+            user_handle: m.user_handle.as_deref().map(b64u),
+            user_name: m.user_name,
+            user_display_name: m.user_display_name,
+            algorithm: m.algorithm,
+            private_key: b64u(&key),
+            discoverable: m.discoverable,
+            created_at: m.created_at,
+            last_used_at: m.last_used_at,
+        })
+        .collect())
+}
+
+/// Stores a bundle's passkeys with the new login `entry_id`, counting what
+/// was stored and what was left out. Only a storage failure is an error.
+fn import_passkeys(tx: &Connection, entry_id: &str, passkeys: &[ExportPasskey], now: i64, rep: &mut ImportReport) -> Result<()> {
+    use crate::passkey::{from_b64u, store};
+    for p in passkeys {
+        let decoded = (|| {
+            Some(store::NewPasskey {
+                credential_id: from_b64u(&p.credential_id)?,
+                rp_id: p.rp_id.clone(),
+                rp_name: p.rp_name.clone(),
+                user_handle: match &p.user_handle {
+                    Some(h) => Some(from_b64u(h)?),
+                    None => None,
+                },
+                user_name: p.user_name.clone(),
+                user_display_name: p.user_display_name.clone(),
+                algorithm: p.algorithm,
+                private_key: zeroize::Zeroizing::new(from_b64u(&p.private_key)?),
+                discoverable: p.discoverable,
+                created_at: Some(p.created_at),
+            })
+        })();
+        let stored = match decoded {
+            Some(new) => match store::insert(tx, entry_id, &new, now) {
+                Ok(id) => id,
+                Err(VaultError::PasskeyInvalid) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        match stored {
+            Some(id) => {
+                if let Some(at) = p.last_used_at {
+                    store::touch(tx, &id, at)?;
+                }
+                rep.passkeys += 1;
+            }
+            None => rep.passkeys_skipped += 1,
+        }
+    }
+    Ok(())
 }
 
 fn read_fields(conn: &Connection, entry_id: &str) -> Result<Vec<ExportField>> {
@@ -542,6 +659,11 @@ pub fn import(conn: &Connection, b: &ExportBundle, now: i64) -> Result<ImportRep
                 "INSERT INTO entry_field_history (id, entry_id, field_name, value, changed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![uuid::Uuid::new_v4().to_string(), new_entry, h.field_name, h.value, h.changed_at],
             )?;
+        }
+        if entry_type == "login" {
+            import_passkeys(&tx, &new_entry, &e.passkeys, now, &mut rep)?;
+        } else {
+            rep.passkeys_skipped += u32::try_from(e.passkeys.len()).unwrap_or(u32::MAX);
         }
         entry_map.insert(e.id.clone(), new_entry);
         rep.entries += 1;
@@ -902,6 +1024,7 @@ mod tests {
                     }],
                     tags: vec![],
                     history: vec![],
+                    passkeys: vec![],
                 }],
                 relations: vec![],
             },
@@ -941,6 +1064,7 @@ mod tests {
             fields: vec![field("Card number", "4111111111111111"), field("Cardholder name", "Jane Doe")],
             tags: vec![],
             history: vec![],
+            passkeys: vec![],
         };
         let bundle = ExportBundle {
             format: "kokos-export".into(),
@@ -1003,6 +1127,7 @@ mod tests {
                     }],
                     tags: vec![],
                     history: vec![],
+                    passkeys: vec![],
                 }],
                 relations: vec![],
             },
@@ -1050,6 +1175,7 @@ mod tests {
                     fields: vec![],
                     tags: vec![],
                     history: vec![],
+                    passkeys: vec![],
                 }],
                 relations: vec![],
             },
@@ -1265,6 +1391,7 @@ mod tests {
             fields: vec![],
             tags,
             history: vec![],
+            passkeys: vec![],
         }
     }
 
@@ -1439,5 +1566,107 @@ mod tests {
             )
             .unwrap();
         assert_eq!(anchor, format!("F{}", MAX_FOLDER_DEPTH - 1));
+    }
+
+    fn login_with_passkey(conn: &rusqlite::Connection, cred: &[u8]) -> (String, String) {
+        let e = crate::entries::create(
+            conn,
+            crate::entries::NewEntry {
+                title: "Example".into(),
+                folder_id: None,
+                notes: None,
+                entry_type: "login".into(),
+                fields: vec![],
+            },
+            10,
+        )
+        .unwrap();
+        let pk = crate::passkey::store::insert(
+            conn,
+            &e.id,
+            &crate::passkey::store::NewPasskey {
+                credential_id: cred.to_vec(),
+                rp_id: "example.com".into(),
+                rp_name: Some("Example".into()),
+                user_handle: Some(vec![4, 5, 6]),
+                user_name: Some("quokka".into()),
+                user_display_name: None,
+                algorithm: crate::passkey::COSE_ES256,
+                private_key: crate::passkey::new_es256().0,
+                discoverable: true,
+                created_at: Some(20),
+            },
+            20,
+        )
+        .unwrap()
+        .unwrap();
+        crate::passkey::store::touch(conn, &pk, 30).unwrap();
+        (e.id, pk)
+    }
+
+    #[test]
+    fn passkeys_round_trip_through_a_version_2_bundle() {
+        let src = db::create_fresh().unwrap();
+        let (_, pk) = login_with_passkey(&src, b"cred-1");
+        let key = crate::passkey::store::private_key(&src, &pk).unwrap().unwrap();
+        let b = export(&src, None, "0.5.0", 1).unwrap();
+        assert_eq!(b.version, 2);
+        let json = to_json(&b).unwrap();
+        assert!(json.contains("\"passkeys\""));
+
+        let dst = db::create_fresh().unwrap();
+        let rep = import(&dst, &parse(&json).unwrap(), 2).unwrap();
+        assert_eq!((rep.passkeys, rep.passkeys_skipped), (1, 0));
+        let got = crate::passkey::store::list_for_rp(&dst, "example.com").unwrap();
+        assert_eq!(got.len(), 1);
+        let m = &got[0];
+        assert_eq!((m.credential_id.as_slice(), m.created_at, m.last_used_at), (&b"cred-1"[..], 20, Some(30)));
+        assert_eq!(m.user_handle.as_deref(), Some(&[4u8, 5, 6][..]));
+        assert_eq!(crate::passkey::store::private_key(&dst, &m.id).unwrap().unwrap(), key);
+
+        // The same bundle again: the entry comes in, its passkey is already here.
+        let again = import(&dst, &parse(&json).unwrap(), 3).unwrap();
+        assert_eq!((again.passkeys, again.passkeys_skipped), (0, 1));
+    }
+
+    #[test]
+    fn entries_without_passkeys_carry_no_passkeys_key() {
+        let src = db::create_fresh().unwrap();
+        seed(&src);
+        let json = to_json(&export(&src, None, "0.5.0", 1).unwrap()).unwrap();
+        assert!(!json.contains("\"passkeys\""));
+    }
+
+    #[test]
+    fn bad_passkeys_are_skipped_not_fatal() {
+        let src = db::create_fresh().unwrap();
+        login_with_passkey(&src, b"cred-1");
+        let mut b = export(&src, None, "0.5.0", 1).unwrap();
+        let good = b.data.entries[0].passkeys[0].clone();
+        let mut bad_key = good.clone();
+        bad_key.credential_id = "AAAA".into();
+        bad_key.private_key = "AQID".into();
+        let mut eddsa = good.clone();
+        eddsa.credential_id = "BBBB".into();
+        eddsa.algorithm = -8;
+        let mut not_b64 = good.clone();
+        not_b64.credential_id = "!!".into();
+        b.data.entries[0].passkeys = vec![bad_key, eddsa, not_b64];
+        let mut note = b.data.entries[0].clone();
+        note.id = "note".into();
+        note.entry_type = "secure_note".into();
+        note.passkeys = vec![good];
+        b.data.entries.push(note);
+        let dst = db::create_fresh().unwrap();
+        let rep = import(&dst, &b, 2).unwrap();
+        assert_eq!((rep.entries, rep.passkeys, rep.passkeys_skipped), (2, 0, 4));
+    }
+
+    #[test]
+    fn a_future_bundle_version_is_refused() {
+        let src = db::create_fresh().unwrap();
+        let mut b = export(&src, None, "0.5.0", 1).unwrap();
+        b.version = EXPORT_VERSION + 1;
+        assert!(matches!(parse(&to_json(&b).unwrap()), Err(VaultError::ImportUnsupported)));
     }
 }

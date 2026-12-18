@@ -4,7 +4,7 @@
 //! implementation writes `INSERT INTO entries_fts (id, ...)`, so renaming
 //! it to `entry_id` would silently break its search.
 
-pub const SCHEMA_VERSION: &str = "10";
+pub const SCHEMA_VERSION: &str = "11";
 
 pub const TARGET_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS folders (
@@ -114,6 +114,27 @@ CREATE TABLE IF NOT EXISTS nmh_grants (
   last_used_at INTEGER,
   PRIMARY KEY (origin, domain)
 );
+
+CREATE TABLE IF NOT EXISTS entry_passkeys (
+  id                TEXT PRIMARY KEY,
+  entry_id          TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  credential_id     BLOB NOT NULL,
+  rp_id             TEXT NOT NULL,
+  rp_name           TEXT,
+  user_handle       BLOB,
+  user_name         TEXT,
+  user_display_name TEXT,
+  algorithm         INTEGER NOT NULL,
+  private_key       BLOB NOT NULL,
+  sign_count        INTEGER NOT NULL DEFAULT 0,
+  discoverable      INTEGER NOT NULL DEFAULT 1,
+  prf_secret        BLOB,
+  created_at        INTEGER NOT NULL,
+  last_used_at      INTEGER,
+  UNIQUE (rp_id, credential_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entry_passkeys_rp ON entry_passkeys(rp_id);
+CREATE INDEX IF NOT EXISTS idx_entry_passkeys_entry ON entry_passkeys(entry_id);
 "#;
 
 pub const FTS_SCHEMA: &str = r#"
