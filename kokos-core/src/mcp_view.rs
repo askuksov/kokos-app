@@ -172,6 +172,10 @@ pub struct McpEntry {
     pub notes: Option<String>,
     pub fields: Vec<McpField>,
     pub has_attachments: bool,
+    /// The entry holds a passkey. Only this flag: no rpId, user, credential
+    /// id or key ever leaves through this channel. `to_mcp_entry` leaves it
+    /// false; the caller, which has the connection, sets it.
+    pub has_passkey: bool,
     /// A note, login, URL or field value was longer than `MAX_TEXT_CHARS`
     /// and was cut.
     pub truncated: bool,
@@ -326,6 +330,7 @@ pub fn to_mcp_entry(e: &Entry, has_attachments: bool, flags: VaultFlags, p: &Pse
         notes,
         fields,
         has_attachments,
+        has_passkey: false,
         truncated,
     }
 }
@@ -602,6 +607,39 @@ mod tests {
         assert_eq!(strip_url("not a url at all"), "");
         assert_eq!(strip_url("javascript:alert(1)"), "");
         assert_eq!(strip_url(""), "");
+    }
+
+    #[test]
+    fn passkeys_never_reach_the_ai() {
+        let conn = db::create_fresh().unwrap();
+        let e = login(&conn, "Example", "quokka", "pw", "https://example.com");
+        crate::passkey::store::insert(
+            &conn,
+            &e.id,
+            &crate::passkey::store::NewPasskey {
+                credential_id: b"CRED-ID-MARKER".to_vec(),
+                rp_id: "rp-marker.example".into(),
+                rp_name: Some("RP-NAME-MARKER".into()),
+                user_handle: Some(b"HANDLE-MARKER".to_vec()),
+                user_name: Some("USER-MARKER".into()),
+                user_display_name: Some("DISPLAY-MARKER".into()),
+                algorithm: crate::passkey::COSE_ES256,
+                private_key: crate::passkey::new_es256().0,
+                discoverable: true,
+                created_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        let e = entries::get(&conn, &e.id).unwrap().unwrap();
+        let all = VaultFlags { enabled: true, share_notes: true, share_logins: true };
+        let dto = to_mcp_entry(&e, false, all, &key(1));
+        assert!(!dto.has_passkey, "only the caller sets the flag");
+        let json = serde_json::to_string(&dto).unwrap();
+        for marker in ["MARKER", "rp-marker", "CRED", "HANDLE"] {
+            assert!(!json.contains(marker), "{marker} leaked: {json}");
+        }
+        assert!(json.contains("\"has_passkey\":false"));
     }
 
     #[test]

@@ -21,6 +21,9 @@ rusqlite = { version = "0.43", features = ["bundled", "serialize"] }
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
 psl = "2"
+# Passkeys: ES256 (COSE -7) keys in PKCS#8 DER, base64url for WebAuthn wire data.
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+base64 = "0.22"
 idna = "=1.1.0"
 keepass = "0.8.7"
 csv = "1"

@@ -365,6 +365,44 @@ fn ensure_tag(tx: &Connection, name: &str, rep: &mut ImportReport) -> Result<Opt
     Ok(Some(id))
 }
 
+/// KeePassXC's passkey attributes (`KPEX_PASSKEY_*`).
+const KPEX_PREFIX: &str = "KPEX_PASSKEY_";
+
+/// The base64 body of a PEM block, decoded.
+fn pem_der(pem: &str) -> Option<Vec<u8>> {
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    crate::passkey::from_b64u(&body.replace('+', "-").replace('/', "_"))
+}
+
+/// A KeePassXC passkey from an entry's attributes, if it is one Kokos can use.
+fn kpex_passkey(e: &KdbxEntry) -> Option<crate::passkey::store::NewPasskey> {
+    let attr = |name: &str| {
+        e.custom
+            .iter()
+            .find(|c| c.name == format!("{KPEX_PREFIX}{name}"))
+            .map(|c| c.value.trim())
+            .filter(|v| !v.is_empty())
+    };
+    let b64 = |v: &str| crate::passkey::from_b64u(&v.replace('+', "-").replace('/', "_"));
+    let key = pem_der(attr("PRIVATE_KEY_PEM")?)?;
+    Some(crate::passkey::store::NewPasskey {
+        credential_id: b64(attr("CREDENTIAL_ID")?)?,
+        rp_id: attr("RELYING_PARTY")?.to_string(),
+        rp_name: None,
+        user_handle: attr("USER_HANDLE").and_then(b64).filter(|h| !h.is_empty()),
+        user_name: attr("USERNAME").map(str::to_string),
+        user_display_name: None,
+        algorithm: crate::passkey::COSE_ES256,
+        private_key: zeroize::Zeroizing::new(key),
+        discoverable: true,
+        created_at: None,
+    })
+}
+
 fn import_entry(
     tx: &Connection,
     e: &KdbxEntry,
@@ -441,7 +479,32 @@ fn import_entry(
             )?;
         }
     }
+    // A passkey KeePassXC keeps in attributes goes to the passkey table; its
+    // attributes then stay out of the fields. One Kokos cannot use (EdDSA, a
+    // damaged key) keeps them as fields, so nothing is lost.
+    let has_kpex = e.custom.iter().any(|c| c.name.starts_with(KPEX_PREFIX));
+    let passkey_stored = if has_kpex {
+        let stored = match kpex_passkey(e) {
+            Some(p) => match crate::passkey::store::insert(tx, &entry_id, &p, now) {
+                Ok(id) => id.is_some(),
+                Err(VaultError::PasskeyInvalid) => false,
+                Err(err) => return Err(err),
+            },
+            None => false,
+        };
+        if stored {
+            rep.passkeys += 1;
+        } else {
+            rep.passkeys_skipped += 1;
+        }
+        stored
+    } else {
+        false
+    };
     for c in &e.custom {
+        if passkey_stored && c.name.starts_with(KPEX_PREFIX) {
+            continue;
+        }
         let lname = c.name.to_lowercase();
         if lname == "email" || lname == "e-mail" {
             insert_field(
@@ -611,6 +674,63 @@ mod tests {
         assert_eq!(ft, "otp");
         assert!(val.starts_with("otpauth://totp/"));
         assert!(crate::totp::parse(&val).is_ok());
+    }
+
+    fn kpex_fields(key_pem: &str, cred: &str) -> Vec<KdbxField> {
+        let f = |name: &str, value: &str, protected: bool| KdbxField {
+            name: format!("KPEX_PASSKEY_{name}"),
+            value: value.into(),
+            protected,
+        };
+        vec![
+            f("CREDENTIAL_ID", cred, false),
+            f("PRIVATE_KEY_PEM", key_pem, true),
+            f("RELYING_PARTY", "forum.example", false),
+            f("USERNAME", "quokka", false),
+            f("USER_HANDLE", "AQID", false),
+        ]
+    }
+
+    fn pem_of(der: &[u8]) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", lines.join("\n"))
+    }
+
+    #[test]
+    fn keepassxc_passkey_goes_to_the_passkey_table() {
+        let conn = db::create_fresh().unwrap();
+        let (key, _, _) = crate::passkey::new_es256();
+        let mut e = entry("Forum");
+        e.custom = kpex_fields(&pem_of(&key), "AAECAwQFBgcICQoLDA0ODw");
+        e.custom.push(KdbxField { name: "Recovery".into(), value: "note".into(), protected: false });
+        let rep = import(&conn, &one(vec![e], vec![]), 1_000).unwrap();
+        assert_eq!((rep.passkeys, rep.passkeys_skipped), (1, 0));
+        let stored = crate::passkey::store::list_for_rp(&conn, "forum.example").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].credential_id, (0u8..16).collect::<Vec<u8>>());
+        assert_eq!(stored[0].user_name.as_deref(), Some("quokka"));
+        assert_eq!(crate::passkey::store::private_key(&conn, &stored[0].id).unwrap().unwrap().as_slice(), key.as_slice());
+        let kpex: i64 = conn
+            .query_row("SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kpex, 0, "the attributes do not stay as fields");
+        let other: i64 = conn.query_row("SELECT count(*) FROM entry_fields WHERE name = 'Recovery'", [], |r| r.get(0)).unwrap();
+        assert_eq!(other, 1);
+    }
+
+    #[test]
+    fn an_unusable_keepassxc_passkey_stays_as_fields() {
+        let conn = db::create_fresh().unwrap();
+        let mut e = entry("Forum");
+        e.custom = kpex_fields("-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----", "AAEC");
+        let rep = import(&conn, &one(vec![e], vec![]), 1_000).unwrap();
+        assert_eq!((rep.passkeys, rep.passkeys_skipped), (0, 1));
+        let kpex: i64 = conn
+            .query_row("SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kpex, 5);
     }
 
     #[test]

@@ -277,14 +277,14 @@ fn fresh_db_rejects_bad_entry_field_type_at_db() {
 #[test]
 fn refuses_a_future_schema_version_without_stamping_it_down() {
     let c = kokos_core::db::create_fresh().unwrap();
-    c.execute("UPDATE metadata SET value = '11' WHERE key = 'schema_version'", []).unwrap();
+    c.execute("UPDATE metadata SET value = '12' WHERE key = 'schema_version'", []).unwrap();
 
     let err = migrate(&c).unwrap_err();
-    assert!(matches!(err, kokos_core::VaultError::UnsupportedVersion { found: 11 }));
+    assert!(matches!(err, kokos_core::VaultError::UnsupportedVersion { found: 12 }));
 
     let v: String =
         c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "11", "a refused future-version migration must not touch the stored version");
+    assert_eq!(v, "12", "a refused future-version migration must not touch the stored version");
 }
 
 #[test]
@@ -569,12 +569,91 @@ fn migrating_the_legacy_image_also_reaches_the_v10_check() {
         [],
     )
     .unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_passkeys"), 0, "and gains the v11 table");
+}
+
+/// Turns a fresh (current) database back into a schema-10 one: no
+/// `entry_passkeys` table, version "10".
+fn downgrade_to_v10(c: &rusqlite::Connection) {
+    c.execute_batch("DROP TABLE entry_passkeys;").unwrap();
+    c.execute("UPDATE metadata SET value = '10' WHERE key = 'schema_version'", []).unwrap();
+}
+
+fn object_count(c: &rusqlite::Connection, kind: &str, name: &str) -> i64 {
+    c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = ?1 AND name = ?2", [kind, name], |r| r.get(0))
+        .unwrap()
 }
 
 #[test]
-fn a_v10_vault_opens_without_a_rebuild() {
+fn migrating_v10_adds_entry_passkeys_and_leaves_entries_alone() {
+    let c = kokos_core::db::create_fresh().unwrap();
+    c.execute_batch(
+        "INSERT INTO entries (id, folder_id, title, entry_type, notes, created_at, updated_at) VALUES
+             ('e_login', 'root', 'Mailbox', 'login', 'notes', 10, 11),
+             ('e_ssh', 'root', 'Deploy key', 'ssh_key', NULL, 12, 13);
+         INSERT INTO entry_fields (id, entry_id, template_id, name, value, is_protected, field_type, sort_order)
+             VALUES ('f1', 'e_login', 'tpl_username', 'Username', 'quokka', 0, 'text', 0);",
+    )
+    .unwrap();
+    downgrade_to_v10(&c);
+    assert_eq!(object_count(&c, "table", "entry_passkeys"), 0, "pre-state must lack the table");
+    let entries_before = entries_sql(&c);
+    let rowids = |c: &rusqlite::Connection| -> Vec<(i64, String)> {
+        c.prepare("SELECT rowid, id FROM entries ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let rows_before = rowids(&c);
+
+    assert!(migrate(&c).unwrap());
+
+    assert_eq!(object_count(&c, "table", "entry_passkeys"), 1);
+    assert_eq!(object_count(&c, "index", "idx_entry_passkeys_rp"), 1);
+    assert_eq!(object_count(&c, "index", "idx_entry_passkeys_entry"), 1);
+    assert_eq!(entries_sql(&c), entries_before, "entries is not rebuilt");
+    assert_eq!(rowids(&c), rows_before, "rows keep their rowids");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_fields"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'Mailbox'"), 1);
+    let v: String = c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, "11");
+
+    // The table is usable and cascades with its entry.
+    c.execute(
+        "INSERT INTO entry_passkeys (id, entry_id, credential_id, rp_id, algorithm, private_key, created_at)
+         VALUES ('p1', 'e_login', X'0102', 'example.com', -7, X'00', 20)",
+        [],
+    )
+    .unwrap();
+    let dup = c.execute(
+        "INSERT INTO entry_passkeys (id, entry_id, credential_id, rp_id, algorithm, private_key, created_at)
+         VALUES ('p2', 'e_ssh', X'0102', 'example.com', -7, X'00', 21)",
+        [],
+    );
+    assert!(dup.is_err(), "(rp_id, credential_id) is unique");
+    c.execute("DELETE FROM entries WHERE id = 'e_login'", []).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_passkeys"), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
+fn migrating_v10_twice_is_a_no_op_the_second_time() {
+    let c = kokos_core::db::create_fresh().unwrap();
+    downgrade_to_v10(&c);
+    assert!(migrate(&c).unwrap());
+    let changes = c.total_changes();
+    assert!(!migrate(&c).unwrap());
+    assert_eq!(c.total_changes(), changes);
+}
+
+#[test]
+fn a_current_vault_opens_without_a_migration() {
     let c = kokos_core::db::create_fresh().unwrap();
     assert!(entries_sql(&c).contains("'ssh_key'"), "a fresh vault is born with the v10 CHECK");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entry_passkeys'"), 1,
+        "and with the v11 passkeys table");
     c.execute(
         "INSERT INTO entries (id, folder_id, title, entry_type, created_at, updated_at)
          VALUES ('e1', 'root', 'Deploy key', 'ssh_key', 1, 1)",

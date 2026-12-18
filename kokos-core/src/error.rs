@@ -117,6 +117,11 @@ pub enum VaultError {
     #[error("copy_too_large")]
     CopyTooLarge,
 
+    /// A passkey that cannot be stored: the entry is not a live login, the
+    /// algorithm is not supported, or the key does not parse.
+    #[error("passkey_invalid")]
+    PasskeyInvalid,
+
     #[error("relation not found")]
     RelationNotFound,
     #[error("this relation already exists")]

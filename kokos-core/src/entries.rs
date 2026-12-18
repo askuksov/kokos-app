@@ -63,6 +63,8 @@ pub struct EntrySummary {
     pub is_favorite: bool,
     pub has_totp: bool,
     pub has_attachments: bool,
+    /// The entry holds a passkey (`entry_passkeys`).
+    pub has_passkey: bool,
     pub updated_at: i64,
     pub tags: Vec<TagRef>,
     pub password_field_id: Option<String>,
@@ -254,7 +256,8 @@ pub(crate) const SUMMARY_COLS: &str = concat!("e.id, e.title, e.is_favorite, e.u
          AND (ef.template_id IS NULL OR ef.template_id <> 'tpl_totp')
          AND (ef.field_type = 'secret' OR ef.is_protected = 1)
          AND (e.entry_type <> 'ssh_key' OR (ef.template_id IS NULL AND ef.name = 'Passphrase'))
-       ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1) AS password_field_id");
+       ORDER BY ef.sort_order ASC, ef.id ASC LIMIT 1) AS password_field_id,
+    EXISTS(SELECT 1 FROM entry_passkeys p WHERE p.entry_id = e.id) AS has_passkey");
 
 pub(crate) fn map_summary(r: &rusqlite::Row) -> rusqlite::Result<EntrySummary> {
     Ok(EntrySummary {
@@ -269,6 +272,7 @@ pub(crate) fn map_summary(r: &rusqlite::Row) -> rusqlite::Result<EntrySummary> {
         entry_type: r.get(8)?,
         tags: Vec::new(),
         password_field_id: r.get(9)?,
+        has_passkey: r.get::<_, i64>(10)? != 0,
     })
 }
 
