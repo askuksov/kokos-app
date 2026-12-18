@@ -175,6 +175,11 @@
   opacity: 1;
   pointer-events: auto;
 }
+/* The wide passkey badge would stick out from under the copy buttons. */
+.kv-row-wrap:has(.kv-row-copy):hover .kv-row-passkey,
+.kv-row-wrap:has(.kv-row-copy:focus-within) .kv-row-passkey {
+  visibility: hidden;
+}
 .kv-row-copy-btn {
   display: grid;
   place-items: center;
