@@ -154,6 +154,7 @@
 }
 .kv-passkey-password .kv-input {
   width: 100%;
+  padding: 9px 12px;
 }
 
 .kv-passkey-error {
