@@ -34,6 +34,17 @@ export interface TagRef {
   color: string | null;
 }
 
+// A passkey stored with a login, as the entry view shows it (no key material).
+export interface PasskeyInfo {
+  id: string;
+  rp_id: string;
+  rp_name: string | null;
+  user_name: string | null;
+  user_display_name: string | null;
+  created_at: number;
+  last_used_at: number | null;
+}
+
 export interface EntrySummary {
   id: string;
   title: string;
@@ -41,6 +52,7 @@ export interface EntrySummary {
   is_favorite: boolean;
   has_totp: boolean;
   has_attachments: boolean;
+  has_passkey: boolean;
   updated_at: number;
   folder_id: string | null;
   tags: TagRef[];
@@ -314,6 +326,7 @@ export interface ManagerImportReport {
   skipped_empty: number;
   skipped_unsupported: number;
   /** Logins whose passkey could not be imported. */
+  passkeys_imported: number;
   passkeys_not_imported: number;
   /** Items whose earlier passwords were not imported. */
   histories_not_imported: number;
@@ -339,6 +352,8 @@ export interface ImportReport {
   relations: number;
   skipped_relations: number;
   skipped_attachments: number;
+  passkeys: number;
+  passkeys_skipped: number;
 }
 
 export type EntryKindAI = "login" | "apiKey" | "secureNote" | "totp" | "wifi";

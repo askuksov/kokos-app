@@ -549,3 +549,20 @@
   border-radius: 50%;
   flex: 0 0 auto;
 }
+
+/* Passkeys card: the inline delete confirmation under a passkey row. */
+.kv-passkey-row {
+  align-items: flex-start;
+}
+.kv-passkey-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.kv-passkey-confirm-actions {
+  display: flex;
+  gap: 6px;
+}

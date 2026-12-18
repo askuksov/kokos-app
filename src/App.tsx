@@ -12,6 +12,7 @@ import { TabLock } from "./screens/TabLock";
 import { VaultScreen } from "./screens/Vault";
 import { NmhConfirm } from "./components/NmhConfirm";
 import { NmhUnlock } from "./components/NmhUnlock";
+import { PasskeyPrompt } from "./components/PasskeyPrompt";
 import { McpReview } from "./components/McpReview";
 import { McpIndicator } from "./components/McpIndicator";
 import { TrayIntro } from "./components/TrayIntro";
@@ -99,6 +100,7 @@ export default function App() {
             <LockOnBlur />
             <NmhConfirm />
             <NmhUnlock />
+            <PasskeyPrompt />
             <McpReview />
             <McpIndicator />
             <TrayIntro />

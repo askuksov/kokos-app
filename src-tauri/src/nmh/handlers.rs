@@ -69,7 +69,7 @@ pub struct ReqError {
 /// extension simply retries.
 ///
 /// Only a session that has never opened a vault at all is `NoVault`.
-enum Access {
+pub(super) enum Access {
     Open,
     Locked,
     NoVault,
@@ -78,7 +78,7 @@ enum Access {
 /// Classifies an already-locked `Session` guard. Must be called while still
 /// holding the session mutex: an `Open` result only promises `s.vault` is
 /// `Some` at the moment of the call, not afterward.
-fn classify_access(s: &kokos_core::session::Session) -> Access {
+pub(super) fn classify_access(s: &kokos_core::session::Session) -> Access {
     if s.vault.is_some() {
         Access::Open
     } else if s.last_path.is_some() || s.borrow_identity().is_some() {
@@ -479,7 +479,7 @@ fn vault_order(open: &[String], active: Option<&str>) -> Vec<String> {
 }
 
 /// Lock state of every open vault, in `vault_order`.
-fn vault_states(
+pub(super) fn vault_states(
     reg: &mut crate::session_registry::SessionRegistry,
 ) -> Vec<(String, VaultState)> {
     let order = vault_order(&reg.open_paths(), reg.active_id());
@@ -498,7 +498,7 @@ fn vault_states(
 /// Like `Access`, but keeps a vault that is out on loan apart from a locked
 /// one: a cross-vault read must not quietly skip a vault that is only busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VaultState {
+pub(super) enum VaultState {
     Open,
     Busy,
     Locked,
@@ -912,7 +912,7 @@ fn username_of(fields: &[kokos_core::entries::Field]) -> Option<String> {
 /// real `None`; either way the observable behaviour is "fall back to the
 /// bare host, never silently to `unknown`", which is what this function must
 /// guarantee.
-fn domain_for(url: Option<&str>, last_domain: Option<&str>) -> String {
+pub(super) fn domain_for(url: Option<&str>, last_domain: Option<&str>) -> String {
     if let Some(u) = url {
         if let Some(host) = kokos_core::url_match::host_of(u) {
             return kokos_core::url_match::etld_plus_one(&host).unwrap_or(host);
@@ -1833,7 +1833,7 @@ pub fn update_patch_fields(
 /// one marked so. A busy vault (out on loan for a moment) counts as unlocked;
 /// if it is still busy at write time the save answers `locked` and the
 /// extension retries. A session that never opened a vault is left out.
-fn save_choices(states: &[(String, VaultState)]) -> Vec<VaultChoice> {
+pub(super) fn save_choices(states: &[(String, VaultState)]) -> Vec<VaultChoice> {
     states
         .iter()
         .filter(|(_, s)| *s != VaultState::NoVault)
@@ -1847,7 +1847,7 @@ fn save_choices(states: &[(String, VaultState)]) -> Vec<VaultChoice> {
 /// Adds the tabs restored locked at launch (`AppState::restored_locked`, not
 /// in the registry until first unlocked) to the picker list as locked, after
 /// the registry's vaults and without repeating an id.
-fn with_restored_locked(mut choices: Vec<VaultChoice>, restored: &[String]) -> Vec<VaultChoice> {
+pub(super) fn with_restored_locked(mut choices: Vec<VaultChoice>, restored: &[String]) -> Vec<VaultChoice> {
     for id in restored {
         if !choices.iter().any(|c| &c.id == id) {
             choices.push(VaultChoice { id: id.clone(), locked: true });
