@@ -205,6 +205,22 @@ pub fn delete_same_account(conn: &Connection, rp_id: &str, user_handle: &[u8]) -
     )?)
 }
 
+/// True when a live entry already holds exactly this passkey: the same rpId,
+/// credential id and private key.
+pub fn holds_same(conn: &Connection, rp_id: &str, credential_id: &[u8], private_key: &[u8]) -> Result<bool> {
+    let Some(rp_id) = normalize_rp_id(rp_id) else { return Ok(false) };
+    let held: Option<Zeroizing<Vec<u8>>> = conn
+        .query_row(
+            "SELECT p.private_key FROM entry_passkeys p JOIN entries e ON e.id = p.entry_id
+             WHERE p.rp_id = ?1 AND p.credential_id = ?2 AND COALESCE(e.is_deleted, 0) = 0",
+            params![rp_id, credential_id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .map(Zeroizing::new);
+    Ok(held.is_some_and(|k| k.as_slice() == private_key))
+}
+
 /// Records a sign-in. The signature counter is not touched: it stays 0.
 pub fn touch(conn: &Connection, id: &str, now: i64) -> Result<bool> {
     Ok(conn.execute("UPDATE entry_passkeys SET last_used_at = ?1 WHERE id = ?2", params![now, id])? > 0)

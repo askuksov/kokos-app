@@ -487,9 +487,13 @@ fn import_entry(
         let stored = match kpex_passkey(e) {
             Some(p) => match crate::passkey::store::insert(tx, &entry_id, &p, now) {
                 Ok(Some(_)) => Some(true),
-                // The vault already holds this passkey: nothing is lost by
-                // leaving its attributes out.
-                Ok(None) => Some(false),
+                // Leaving the attributes out loses nothing only when a live
+                // entry holds this very key; a trashed copy or another key
+                // under the same id keeps them as protected fields.
+                Ok(None) if crate::passkey::store::holds_same(tx, &p.rp_id, &p.credential_id, &p.private_key)? => {
+                    Some(false)
+                }
+                Ok(None) => None,
                 Err(VaultError::PasskeyInvalid) => None,
                 Err(err) => return Err(err),
             },
@@ -744,6 +748,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kpex, 5, "kept, and every attribute protected");
+    }
+
+    #[test]
+    fn a_clashing_keepassxc_passkey_keeps_its_fields() {
+        let conn = db::create_fresh().unwrap();
+        let (key, _, _) = crate::passkey::new_es256();
+        let (other, _, _) = crate::passkey::new_es256();
+        let forum = |k: &[u8]| {
+            let mut e = entry("Forum");
+            e.custom = kpex_fields(&pem_of(k), "AAECAwQFBgcICQoLDA0ODw");
+            e
+        };
+        import(&conn, &one(vec![forum(&key)], vec![]), 1_000).unwrap();
+        // Same id, another key: kept as protected fields.
+        import(&conn, &one(vec![forum(&other)], vec![]), 2_000).unwrap();
+        let kpex = |c: &Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM entry_fields WHERE name LIKE 'KPEX_PASSKEY_%' AND is_protected = 1", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(kpex(&conn), 5);
+        // Same key, but the holder is in the Trash: kept as well.
+        conn.execute("UPDATE entries SET is_deleted = 1", []).unwrap();
+        import(&conn, &one(vec![forum(&key)], vec![]), 3_000).unwrap();
+        assert_eq!(kpex(&conn), 10);
     }
 
     #[test]
