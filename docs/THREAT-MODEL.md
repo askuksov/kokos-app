@@ -598,6 +598,14 @@ content script → extension background → `kokos-nmh` → app
   and the real decision is the app prompt. An aborted page request can leave
   the app prompt open until it times out (60 s); approving it then stores a
   passkey the site never received.
+- **A site can learn whether Kokos holds a passkey for it (ACCEPTED):**
+  before showing the "Kokos / another device" card, the extension asks the
+  app, without a prompt, whether any passkey exists for the page's rpId
+  (`passkey_probe`). The page can tell the card from the browser's own dialog,
+  so it learns one bit about its own site, never about another one. The probe
+  does not carry the page's `allowCredentials`, so a page cannot test its
+  account ids to find out which account the visitor has, and it is capped at
+  10 per tab per minute.
 - **Conditional UI off on passkey sites (ACCEPTED, beta):** with passkeys on,
   the hook reports conditional mediation as unavailable so sites use a modal
   sign-in Kokos can answer; the browser's own passkey autofill is not offered
