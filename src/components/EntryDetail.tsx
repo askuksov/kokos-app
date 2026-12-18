@@ -15,10 +15,12 @@ import {
   clearFieldHistory,
   deleteAttachment,
   deleteEntry,
+  deletePasskey,
   deleteRelation,
   downloadAttachment,
   getEntry,
   listAttachments,
+  listEntryPasskeys,
   listFieldHistory,
   listRelations,
   pickSavePath,
@@ -27,8 +29,8 @@ import {
   toggleFavorite,
   updateEntry,
 } from "../ipc/commands";
-import type { AttachmentMeta, Entry, Field, FolderSuggestion, HistoryEntry, RelationView, TagSuggestion } from "../ipc/types";
-import { formatBytes, formatDateSec } from "../lib/format";
+import type { AttachmentMeta, Entry, Field, FolderSuggestion, HistoryEntry, PasskeyInfo, RelationView, TagSuggestion } from "../ipc/types";
+import { formatBytes, formatDateSec, formatDateTimeSec } from "../lib/format";
 import { VAULT_CHANGED } from "../lib/events";
 import { tagColor } from "../lib/tagColors";
 import { entryTypeMeta } from "../lib/entryTypes";
@@ -720,6 +722,10 @@ export function EntryDetail({
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([]);
   const [attachmentBusy, setAttachmentBusy] = useState<Record<string, boolean>>({});
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
+  // The passkey whose delete is waiting for a second click, and one in flight.
+  const [passkeyConfirm, setPasskeyConfirm] = useState<string | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState<string | null>(null);
   const [relations, setRelations] = useState<RelationView[]>([]);
   const [historyFor, setHistoryFor] = useState<Field | null>(null);
   const [aiOn, setAiOn] = useState(false);
@@ -817,6 +823,25 @@ export function EntryDetail({
       cancelled = true;
     };
   }, [selectedId]);
+
+  // Passkeys are re-read on every outside change too: a sign-in from the
+  // browser updates "last used", a new passkey appears after a save.
+  useEffect(() => {
+    setPasskeys([]);
+    setPasskeyConfirm(null);
+    if (!selectedId) return;
+    let cancelled = false;
+    listEntryPasskeys(selectedId, vaultId ?? undefined)
+      .then((p) => {
+        if (!cancelled) setPasskeys(p);
+      })
+      .catch((e) => {
+        console.error("list_entry_passkeys failed:", e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, reloadTick, vaultId]);
 
   useEffect(() => {
     setRelations([]);
@@ -1093,6 +1118,22 @@ export function EntryDetail({
       setSaveError(String(e));
     } finally {
       setAttachmentBusy((m) => ({ ...m, [id]: false }));
+    }
+  }
+
+  async function handleDeletePasskey(id: string) {
+    if (passkeyBusy) return;
+    setPasskeyBusy(id);
+    try {
+      await deletePasskey(id, vaultId ?? undefined);
+      setPasskeys((prev) => prev.filter((p) => p.id !== id));
+      setPasskeyConfirm(null);
+      await refreshEntries();
+    } catch (e) {
+      console.error("delete_passkey failed:", e);
+      setSaveError(String(e));
+    } finally {
+      setPasskeyBusy(null);
     }
   }
 
@@ -1407,6 +1448,70 @@ export function EntryDetail({
                       </button>
                     </div>
                   ))}
+                </div>
+              </FieldLayout>
+            </div>
+          ) : null}
+
+          {passkeys.length > 0 ? (
+            <div className="kv-card">
+              <FieldLayout icon="key" label={t("detail.passkeys")}>
+                <div className="kv-attach-list">
+                  {passkeys.map((p) => {
+                    const site = p.rp_name && p.rp_name !== p.rp_id ? `${p.rp_name} · ${p.rp_id}` : p.rp_id;
+                    const user = p.user_display_name && p.user_display_name !== p.user_name
+                      ? `${p.user_display_name} (${p.user_name ?? ""})`
+                      : (p.user_name ?? p.user_display_name ?? "");
+                    return (
+                      <div key={p.id} className="kv-manage-row kv-passkey-row">
+                        <Icon name="key" size={14} />
+                        <div className="kv-attach-info">
+                          <span className="kv-attach-name">{site}</span>
+                          <span className="kv-attach-meta">
+                            {[
+                              user || null,
+                              t("detail.passkeyCreated", { date: formatDateTimeSec(p.created_at) }),
+                              p.last_used_at != null
+                                ? t("detail.passkeyLastUsed", { date: formatDateTimeSec(p.last_used_at) })
+                                : t("detail.passkeyNeverUsed"),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                          {passkeyConfirm === p.id ? (
+                            <span className="kv-passkey-confirm" role="alert">
+                              <span>{t("detail.passkeyConfirm")}</span>
+                              <span className="kv-passkey-confirm-actions">
+                                <button
+                                  type="button"
+                                  className="kv-btn is-danger"
+                                  disabled={passkeyBusy === p.id}
+                                  onClick={() => void handleDeletePasskey(p.id)}
+                                >
+                                  {t("detail.passkeyConfirmYes")}
+                                </button>
+                                <button type="button" className="kv-btn is-ghost" onClick={() => setPasskeyConfirm(null)}>
+                                  {t("detail.passkeyConfirmNo")}
+                                </button>
+                              </span>
+                            </span>
+                          ) : null}
+                        </div>
+                        {passkeyConfirm === p.id ? null : (
+                          <button
+                            type="button"
+                            className="kv-btn is-icon is-danger"
+                            title={t("detail.passkeyDelete")}
+                            aria-label={t("detail.passkeyDeleteFor", { site: p.rp_id })}
+                            disabled={passkeyBusy != null}
+                            onClick={() => setPasskeyConfirm(p.id)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </FieldLayout>
             </div>

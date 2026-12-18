@@ -112,7 +112,9 @@ pub fn entry_view(conn: &Connection, id: &str, flags: VaultFlags, p: &Pseudonymi
         return Ok(None);
     }
     let att = has_attachments(conn, id)?;
-    Ok(Some(serde_json::to_value(mcp_view::to_mcp_entry(&e, att, flags, p)).map_err(internal)?))
+    let mut view = mcp_view::to_mcp_entry(&e, att, flags, p);
+    view.has_passkey = kokos_core::passkey::store::has_passkey(conn, id).map_err(internal)?;
+    Ok(Some(serde_json::to_value(view).map_err(internal)?))
 }
 
 pub fn get_entry(conn: &Connection, flags: VaultFlags, p: &Pseudonymizer, payload: &Value) -> ToolResult {

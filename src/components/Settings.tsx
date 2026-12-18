@@ -141,6 +141,9 @@ const AUDIT_EVENTS = new Set([
   "extension_grant_revoked",
   "extension_secret_granted",
   "extension_totp_granted",
+  "passkey_created",
+  "passkey_used",
+  "passkey_deleted",
   "mcp_connected",
   "mcp_disconnected",
   "mcp_handshake_denied",
@@ -918,14 +921,17 @@ export function Settings() {
       setDataMsg(t("settings.importFailed"));
       return;
     }
-    setDataMsg(
+    const parts = [
       t("settings.importDone", {
         entries: report.entries,
         folders: report.folders_new,
         tags: report.tags_new,
         relations: report.relations,
-      })
-    );
+      }),
+    ];
+    if (report.passkeys > 0) parts.push(t("settings.importPasskeys", { count: report.passkeys }));
+    if (report.passkeys_skipped > 0) parts.push(t("settings.importPasskeysSkipped", { count: report.passkeys_skipped }));
+    setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>
       console.error("post-import refresh failed:", e)
@@ -1075,6 +1081,9 @@ export function Settings() {
     if (report.fields_dropped > 0) {
       parts.push(t("settings.managerImportFieldsDropped", { count: report.fields_dropped }));
     }
+    if (report.passkeys_imported > 0) {
+      parts.push(t("settings.importPasskeys", { count: report.passkeys_imported }));
+    }
     if (report.passkeys_not_imported > 0) {
       parts.push(t("settings.managerImportPasskeys", { count: report.passkeys_not_imported, manager: m.label }));
     }
@@ -1138,6 +1147,8 @@ export function Settings() {
     if (report.skipped_attachments > 0) {
       parts.push(tn("settings.kdbxSkippedAttachments", report.skipped_attachments));
     }
+    if (report.passkeys > 0) parts.push(t("settings.importPasskeys", { count: report.passkeys }));
+    if (report.passkeys_skipped > 0) parts.push(t("settings.importPasskeysSkipped", { count: report.passkeys_skipped }));
     setDataMsg(parts.join(" "));
     setAuditReload((n) => n + 1);
     void Promise.all([refreshEntries(), refreshFolders(), refreshTags()]).catch((e) =>

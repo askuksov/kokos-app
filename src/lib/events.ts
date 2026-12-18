@@ -18,3 +18,6 @@ export const TRAY_FOCUS_VAULT = "tray-focus-vault";
 
 export const NMH_UNLOCK_REQUEST = "nmh-unlock-request";
 export const NMH_UNLOCK_CANCEL = "nmh-unlock-cancel";
+
+export const NMH_PASSKEY_REQUEST = "nmh-passkey-request";
+export const NMH_PASSKEY_CANCEL = "nmh-passkey-cancel";
