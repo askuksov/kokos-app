@@ -77,9 +77,28 @@ fn name_ok(v: &Option<String>) -> bool {
     v.as_ref().is_none_or(|s| s.len() <= MAX_NAME_LEN)
 }
 
-/// Stores `p` with the live login `entry_id`. `Ok(None)` when this vault
-/// already holds a passkey with the same rpId and credential id (an import
-/// seen twice, a copy brought back): nothing is written then.
+/// The normalized rpId of a passkey Kokos can store and use: ES256 with a key
+/// that parses, a valid rpId, ids and names within bounds. `None` otherwise.
+pub(crate) fn usable_rp_id(p: &NewPasskey) -> Option<String> {
+    let valid = p.algorithm == COSE_ES256
+        && public_of(&p.private_key).is_ok()
+        && !p.credential_id.is_empty()
+        && p.credential_id.len() <= MAX_CREDENTIAL_ID_LEN
+        && p.user_handle.as_ref().is_none_or(|h| h.len() <= MAX_USER_HANDLE_LEN)
+        && name_ok(&p.rp_name)
+        && name_ok(&p.user_name)
+        && name_ok(&p.user_display_name);
+    if !valid {
+        return None;
+    }
+    normalize_rp_id(&p.rp_id)
+}
+
+/// Stores `p` with the live login `entry_id`. `Ok(None)` when a live entry of
+/// this vault already holds a passkey with the same rpId and credential id (an
+/// import seen twice, a copy brought back): nothing is written then. A holder
+/// in the Trash gives the passkey up instead, so the only usable copy never
+/// goes away with it.
 ///
 /// `PasskeyInvalid` when the entry is not a live login, the algorithm is not
 /// ES256, the key does not parse, or an id or name is out of bounds;
@@ -94,18 +113,12 @@ pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Re
     if entry_type != "login" || deleted != 0 {
         return Err(VaultError::PasskeyInvalid);
     }
-    let rp_id = normalize_rp_id(&p.rp_id).ok_or(VaultError::PasskeyInvalid)?;
-    let valid = p.algorithm == COSE_ES256
-        && public_of(&p.private_key).is_ok()
-        && !p.credential_id.is_empty()
-        && p.credential_id.len() <= MAX_CREDENTIAL_ID_LEN
-        && p.user_handle.as_ref().is_none_or(|h| h.len() <= MAX_USER_HANDLE_LEN)
-        && name_ok(&p.rp_name)
-        && name_ok(&p.user_name)
-        && name_ok(&p.user_display_name);
-    if !valid {
-        return Err(VaultError::PasskeyInvalid);
-    }
+    let rp_id = usable_rp_id(p).ok_or(VaultError::PasskeyInvalid)?;
+    conn.execute(
+        "DELETE FROM entry_passkeys WHERE rp_id = ?1 AND credential_id = ?2
+           AND entry_id IN (SELECT id FROM entries WHERE COALESCE(is_deleted, 0) <> 0)",
+        params![rp_id, p.credential_id],
+    )?;
     let id = uuid::Uuid::new_v4().to_string();
     let n = conn.execute(
         "INSERT INTO entry_passkeys (id, entry_id, credential_id, rp_id, rp_name, user_handle, user_name,
