@@ -566,3 +566,8 @@
   display: flex;
   gap: 6px;
 }
+/* The app's danger button is text-only; here it stands next to an outlined
+   Cancel, so it gets an outline too and reads as a button. */
+.kv-passkey-confirm-actions .kv-btn.is-danger {
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--danger) 55%, transparent);
+}

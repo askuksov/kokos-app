@@ -37,12 +37,16 @@ during sign-up):
 The login now shows a **Passkeys** section and a "passkey" badge in the list.
 
 Creating a passkey again for the same account on the same site replaces the
-old one in Kokos, as a site expects.
+old one in Kokos, as a site expects. A new login made for a passkey has no
+password field; add one with **Edit** if the site also uses a password.
 
 ## Sign in with a passkey
 
 When a site asks for a passkey and Kokos holds one for it, the card offers
-**Use Kokos** or **Another device**. With Kokos, the app shows **Sign in with a
+**Use Kokos** or **Another device**. The card does not tell accounts apart (so
+that a site cannot learn which of its accounts you have): if Kokos holds a
+passkey for the site but not for the account being signed in, **Use Kokos**
+hands the request to the browser instead. With Kokos, the app shows **Sign in with a
 passkey**: pick one if there are several, and click **Sign in**. If Kokos holds
 no passkey for the site, nothing appears and the browser handles the request
 as usual.

@@ -582,7 +582,12 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
                 Some(id) => id.clone(),
                 None => {
                     let title = clamp(&args.rp_name, 256);
-                    let fields = handlers::new_login_fields(&args.site.origin, &args.user_name, "");
+                    // Only what the site gave: no empty Password field that
+                    // would show as a masked secret. Edit adds one later.
+                    let fields = handlers::new_login_fields(&args.site.origin, &args.user_name, "")
+                        .into_iter()
+                        .filter(|f| f.value.as_deref().is_some_and(|v| !v.is_empty()))
+                        .collect();
                     let entry = kokos_core::entries::NewEntry {
                         title,
                         folder_id: None,
