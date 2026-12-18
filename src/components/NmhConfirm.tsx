@@ -176,9 +176,9 @@ export function NmhConfirm() {
   useModalFocus(dialogRef, { open: req != null, initialFocus: false, blocked: trayIntroOpen });
 
   useEffect(() => {
-    // Behind an open tray intro, Enter would deny unseen; the intro hands
-    // focus over when it closes.
-    if (req && !trayIntroOpen()) denyRef.current?.focus({ preventScroll: true });
+    // Behind an open tray intro or another prompt, Enter would deny unseen; the
+    // layer on top hands focus over when it closes.
+    if (req && !trayIntroOpen() && isTopPrompt(dialogRef.current)) denyRef.current?.focus({ preventScroll: true });
   }, [req]);
 
   // `shownId` is the request the clicked button was rendered for. A request

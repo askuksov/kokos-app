@@ -119,7 +119,10 @@ What the extension reads, and where it goes:
   to the Kokos app, which asks you to approve it. Before you approve, the app
   only tells the extension whether it can answer: whether it is unlocked and
   whether it has a passkey for that site. After you approve, the signed answer
-  comes back; the passkey's private key never leaves the app.
+  comes back; the passkey's private key is never sent to the extension or the
+  site. It leaves the vault only when you copy the login to another vault or
+  export it: a Kokos JSON export contains it in plain text, as the export
+  warning says.
 
 The extension stores two lists in the browser's local extension storage: the
 sites you enabled and the sites where you turned off save offers, plus whether

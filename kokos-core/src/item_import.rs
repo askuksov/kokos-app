@@ -319,6 +319,9 @@ pub(crate) fn iso8601_secs(s: &str) -> Option<i64> {
     let mut rest = &s[19..];
     if let Some(frac) = rest.strip_prefix('.') {
         let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
         rest = &frac[digits..];
     }
     let offset = match rest {
@@ -1005,6 +1008,7 @@ mod tests {
         assert_eq!(iso8601_secs("2025-02-29T00:00:00Z"), None);
         assert_eq!(iso8601_secs("2026-04-31T00:00:00Z"), None);
         assert_eq!(iso8601_secs("1970-01-01T00x00y00Z"), None);
+        assert_eq!(iso8601_secs("1970-01-01T00:00:00.Z"), None);
         assert_eq!(iso8601_secs("2026-03-01T12:00:00 GMT"), None);
         assert_eq!(iso8601_secs("yesterday"), None);
         assert_eq!(iso8601_secs("2026-03-01T12:00:00+ж:00"), None, "non-ASCII never panics");
