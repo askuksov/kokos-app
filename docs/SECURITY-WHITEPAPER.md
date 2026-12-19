@@ -35,7 +35,7 @@ anything that matters.
 | --- | --- | --- |
 | Desktop app (macOS, Windows, Linux) | Creates, opens, edits and saves vaults; runs every cryptographic operation | The decrypted vault, in memory, while it is unlocked |
 | Vault file (`.kokos`) | Stores one vault on disk | A small plaintext header and an encrypted body |
-| Browser extension (Chrome and Chromium browsers, Firefox) | Fills and saves logins on sites you enable | No secrets; two lists of sites |
+| Browser extension (Chrome and Chromium browsers, Firefox) | Fills and saves logins on sites you enable | No secrets; three lists of sites and a few settings |
 | Native-messaging host | Relays messages between the browser and the app on the same computer | Nothing; it has no network code and no access to the vault |
 | Sync (optional) | Copies the encrypted vault file to a folder you choose or to your Google Drive | Only the encrypted file |
 | Local AI (optional) | Semantic search and text-file import, run on your CPU | A model file and an encrypted search index |
