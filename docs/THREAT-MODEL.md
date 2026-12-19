@@ -168,6 +168,9 @@ and the access-control primitives it can use differ.
   list (`kokos-core/src/url_match.rs::etld_plus_one`/`same_site`) — it is not a "last two labels" heuristic (handles `co.uk`, `github.io`
   correctly per its own tests) and that it treats a backslash as an
   authority terminator (blocks a `evil.com\@example.com` userinfo spoof).
+- Within a site, `get_logins` leaves out logins of other subdomains once the
+  page's own host has one (`logins::order_for_page`). This only shortens the
+  list; the release check (`anchored`) stays at eTLD+1.
 - No scheme downgrade (`url_match::fill_allowed`): a login stored for
   `https://` (or stored without a scheme) is never offered or released on a
   plain-`http://` page of the same site; an `http://` login may still fill

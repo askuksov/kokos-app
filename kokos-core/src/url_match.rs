@@ -113,6 +113,46 @@ pub fn same_site(a: &str, b: &str) -> bool {
     }
 }
 
+/// How the host of a stored URL relates to the host of a page on the same
+/// site. `www.` is not a service of its own, so it is left out of the
+/// comparison: `www.example.com` and `example.com` are twins, and each counts
+/// as a parent of `shop.example.com`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HostMatch {
+    /// The very same host.
+    Exact,
+    /// The same host apart from a leading `www.`.
+    Www,
+    /// The page sits on a subdomain of the stored host.
+    Parent,
+    /// Another subdomain of the site.
+    Other,
+}
+
+impl HostMatch {
+    /// The stored login belongs to the page's own host.
+    pub fn is_own(self) -> bool {
+        matches!(self, HostMatch::Exact | HostMatch::Www)
+    }
+}
+
+/// Relation of two hosts already known to be on the same site, both as
+/// `host_of` returns them.
+pub fn host_match(stored: &str, page: &str) -> HostMatch {
+    if stored == page {
+        return HostMatch::Exact;
+    }
+    let bare = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_string();
+    let (stored, page) = (bare(stored), bare(page));
+    if stored == page {
+        HostMatch::Www
+    } else if page.strip_suffix(stored.as_str()).is_some_and(|rest| rest.ends_with('.')) {
+        HostMatch::Parent
+    } else {
+        HostMatch::Other
+    }
+}
+
 /// Lowercased scheme of `url`, or `None` for a bare host (no `://`).
 fn scheme_of(url: &str) -> Option<String> {
     url.trim()
@@ -337,6 +377,26 @@ mod tests {
             "separate sites under a public suffix"
         );
         assert!(!same_site("https://example.com", "garbage"));
+    }
+
+    #[test]
+    fn host_match_tells_own_parent_and_other_hosts_apart() {
+        use HostMatch::*;
+        for (stored, page, want) in [
+            ("a.example.com", "a.example.com", Exact),
+            ("example.com", "www.example.com", Www),
+            ("www.example.com", "example.com", Www),
+            ("example.com", "a.example.com", Parent),
+            ("www.example.com", "a.example.com", Parent),
+            ("b.example.com", "a.b.example.com", Parent),
+            ("b.example.com", "a.example.com", Other),
+            ("a.example.com", "example.com", Other),
+            ("a.example.com", "www.example.com", Other),
+            // A shared ending is not a parent without the dot.
+            ("a.example.com", "ba.example.com", Other),
+        ] {
+            assert_eq!(host_match(stored, page), want, "{stored} on {page}");
+        }
     }
 
     #[test]
