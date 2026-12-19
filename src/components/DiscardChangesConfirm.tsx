@@ -34,7 +34,7 @@ export function DiscardChangesConfirm({ onDiscard, onCancel }: { onDiscard: () =
         <div className="kv-modal-header">
           <h2 id={titleId}>{t("editor.discardTitle")}</h2>
         </div>
-        <div className="kv-modal-body">
+        <div className="kv-modal-body is-text">
           <p className="kv-settings-row-hint">{t("editor.discardBody")}</p>
         </div>
         <div className="kv-modal-footer">
