@@ -11,7 +11,7 @@ use rusqlite::Connection;
 
 use crate::entries::sql_whitespace;
 use crate::error::Result;
-use crate::url_match;
+use crate::url_match::{self, HostMatch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginMatch {
@@ -19,9 +19,23 @@ pub struct LoginMatch {
     pub title: String,
     pub username: Option<String>,
     pub has_totp: bool,
-    /// True when one of the entry's URLs has exactly the requested host —
-    /// used for ranking, so `accounts.example.com` beats `example.com`.
-    pub exact_host: bool,
+    /// The closest relation between one of the entry's URLs and the requested
+    /// host; `order_for_page` ranks and narrows by it.
+    pub host: HostMatch,
+}
+
+/// Puts the logins of the page's own host first, the exact host before its
+/// `www.` twin, and otherwise keeps the order. When the page has a login of its
+/// own, those saved for other subdomains are dropped: they usually belong to a
+/// different service. Logins of a parent domain stay, and without an own login
+/// everything stays, so one account shared by several subdomains keeps
+/// working. This only decides what is offered; it is not the gate that
+/// releases a secret. Call it on the complete list, before any limit.
+pub fn order_for_page<T>(hits: &mut Vec<T>, host: impl Fn(&T) -> HostMatch) {
+    if hits.iter().any(|h| host(h).is_own()) {
+        hits.retain(|h| host(h) != HostMatch::Other);
+    }
+    hits.sort_by_key(|h| host(h).min(HostMatch::Parent));
 }
 
 /// Only `login` entries are autofill candidates: a card, secure note or
@@ -68,7 +82,9 @@ const SQL: &str = concat!("SELECT e.id, e.title,
   ORDER BY e.title COLLATE NOCASE ASC");
 
 /// A stored URL matches when it is on the same site as `url` and the match
-/// is not an https-to-http downgrade (`url_match::fill_allowed`).
+/// is not an https-to-http downgrade (`url_match::fill_allowed`). Own-host
+/// logins come first; nothing is left out for being on another subdomain, see
+/// `order_for_page` for that.
 pub fn for_url(conn: &Connection, url: &str, limit: usize) -> Result<Vec<LoginMatch>> {
     let Some(req_host) = url_match::host_of(url) else {
         return Ok(Vec::new());
@@ -82,12 +98,11 @@ pub fn for_url(conn: &Connection, url: &str, limit: usize) -> Result<Vec<LoginMa
         if !url_match::fill_allowed(&stored, url) {
             continue;
         }
-        let exact = url_match::host_of(&stored)
-            .map(|h| h == req_host)
-            .unwrap_or(false);
+        let host = url_match::host_of(&stored)
+            .map_or(HostMatch::Other, |h| url_match::host_match(&h, &req_host));
         let id: String = r.get(0)?;
         if let Some(existing) = out.iter_mut().find(|m| m.id == id) {
-            existing.exact_host |= exact;
+            existing.host = existing.host.min(host);
             continue;
         }
         out.push(LoginMatch {
@@ -95,10 +110,10 @@ pub fn for_url(conn: &Connection, url: &str, limit: usize) -> Result<Vec<LoginMa
             title: r.get(1)?,
             username: r.get(2)?,
             has_totp: r.get::<_, i64>(3)? != 0,
-            exact_host: exact,
+            host,
         });
     }
-    out.sort_by_key(|m| !m.exact_host);
+    out.sort_by_key(|m| m.host.min(HostMatch::Parent));
     out.truncate(limit);
     Ok(out)
 }
@@ -168,11 +183,8 @@ mod tests {
                 vec!["l-2", "l-1"],
                 "[{label}] exact host first, then same-site"
             );
-            assert!(
-                hits[0].exact_host,
-                "[{label}] accounts.example.com is the exact host"
-            );
-            assert!(!hits[1].exact_host);
+            assert_eq!(hits[0].host, HostMatch::Exact, "[{label}]");
+            assert_eq!(hits[1].host, HostMatch::Parent, "[{label}]");
         }
     }
 
@@ -288,11 +300,33 @@ mod tests {
             let hits = for_url(&conn, "https://example.com", 50).unwrap();
             assert_eq!(hits.len(), 2, "[{label}] deduped by entry id");
             assert_eq!(
+                (hits[0].id.as_str(), hits[0].host),
+                ("l-8", HostMatch::Exact),
+                "[{label}] the closest of several urls counts"
+            );
+            assert_eq!(
                 for_url(&conn, "https://example.com", 1).unwrap().len(),
                 1,
                 "[{label}] limit applied"
             );
         }
+    }
+
+    #[test]
+    fn other_subdomains_are_dropped_only_when_the_page_has_its_own_login() {
+        use HostMatch::*;
+        let order = |list: &[(&'static str, HostMatch)]| {
+            let mut v = list.to_vec();
+            order_for_page(&mut v, |h| h.1);
+            v.into_iter().map(|h| h.0).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&[("stats", Other), ("root", Parent), ("twin", Www), ("own", Exact)]),
+            ["own", "twin", "root"]
+        );
+        assert_eq!(order(&[("stats", Other), ("twin", Www)]), ["twin"], "www counts as the page's own");
+        assert_eq!(order(&[("stats", Other), ("root", Parent)]), ["stats", "root"], "no own login: all, as they were");
+        assert_eq!(order(&[]), [""; 0]);
     }
 
     #[test]
@@ -318,7 +352,7 @@ mod tests {
             seed_field(&conn, "f-idn", "l-idn", "URL", "https://bücher.de/login", "url", Some("tpl_url"));
             let hits = for_url(&conn, "https://xn--bcher-kva.de/", 50).unwrap();
             assert_eq!(hits.len(), 1, "[{label}]");
-            assert!(hits[0].exact_host, "[{label}]");
+            assert_eq!(hits[0].host, HostMatch::Exact, "[{label}]");
             assert!(for_url(&conn, "https://bucher.de/", 50).unwrap().is_empty(), "[{label}]");
         }
     }

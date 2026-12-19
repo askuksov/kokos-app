@@ -560,12 +560,14 @@ fn block_message(code: &str) -> &'static str {
     }
 }
 
-/// The site's logins from every unlocked vault, active first, each paired
-/// with the vault it came from. Capped at `MAX_ITEMS` unique entries in
-/// total. An entry id already taken from an earlier vault is skipped, so each
-/// id maps to exactly one vault. Each vault is asked for a full `MAX_ITEMS`
-/// so a duplicate cannot use up the room a new match needs. Errs with the wire code when no vault can be read (see
-/// `cross_vault_block`) or a read fails.
+/// The site's logins from every unlocked vault, each paired with the vault it
+/// came from. Logins of the page's own host come first whichever vault holds
+/// them, then the active vault's; with an own login present, those of other
+/// subdomains are left out (`logins::order_for_page`). Capped at `MAX_ITEMS`
+/// unique entries in total, after that ordering. An entry id already taken
+/// from an earlier vault is skipped, so each id maps to exactly one vault.
+/// Errs with the wire code when no vault can be read (see `cross_vault_block`)
+/// or a read fails.
 fn logins_across_vaults(
     reg: &mut crate::session_registry::SessionRegistry,
     url: &str,
@@ -576,7 +578,7 @@ fn logins_across_vaults(
         return Err(code);
     }
     let mut hits: Vec<(String, kokos_core::logins::LoginMatch)> = Vec::new();
-    'vaults: for (vid, state) in &states {
+    for (vid, state) in &states {
         if *state != VaultState::Open {
             continue;
         }
@@ -586,14 +588,13 @@ fn logins_across_vaults(
         let found =
             kokos_core::logins::for_url(&v.conn, url, MAX_ITEMS).map_err(|_| codes::INTERNAL)?;
         for h in found {
-            if hits.len() >= MAX_ITEMS {
-                break 'vaults;
-            }
             if !hits.iter().any(|(_, seen)| seen.id == h.id) {
                 hits.push((vid.clone(), h));
             }
         }
     }
+    kokos_core::logins::order_for_page(&mut hits, |(_, h)| h.host);
+    hits.truncate(MAX_ITEMS);
     Ok(hits)
 }
 
@@ -4855,6 +4856,57 @@ mod write_tests {
             logins_across_vaults(&mut reg, url).map(|h| h.len()),
             Err(codes::LOCKED),
             "every vault locked answers locked"
+        );
+    }
+
+    #[test]
+    fn own_host_logins_lead_and_hide_other_subdomains_across_vaults() {
+        use crate::session_registry::SessionRegistry;
+        use kokos_core::crypto::Argon2Params;
+        use kokos_core::session::Session;
+
+        const FAST: Argon2Params = Argon2Params { memory_kib: 19_456, time_cost: 2, parallelism: 1 };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut reg = SessionRegistry::new();
+        for (vid, logins) in [
+            ("vault-a", vec![("Root", "https://example.com"), ("Stats", "https://stats.example.com")]),
+            ("vault-b", vec![("Analytics", "https://analytics.example.com")]),
+        ] {
+            let vault = kokos_core::vault::create(&dir.path().join(format!("{vid}.kokos")), b"password", "", FAST, None)
+                .expect("vault creates");
+            for (title, url) in logins {
+                kokos_core::entries::create(
+                    &vault.conn,
+                    kokos_core::entries::NewEntry {
+                        title: title.to_string(),
+                        folder_id: None,
+                        notes: None,
+                        entry_type: "login".into(),
+                        fields: new_login_fields(url, "user", "secret"),
+                    },
+                    kokos_core::db::now_unix(),
+                )
+                .expect("insert the login");
+            }
+            let mut session = Session::new();
+            session.vault = Some(vault);
+            reg.insert(vid.to_string(), session);
+        }
+        assert!(reg.set_active("vault-a"));
+
+        let titles = |reg: &mut SessionRegistry, url: &str| -> Vec<String> {
+            logins_across_vaults(reg, url).expect("readable").into_iter().map(|(_, h)| h.title).collect()
+        };
+        assert_eq!(
+            titles(&mut reg, "https://analytics.example.com/overview"),
+            ["Analytics", "Root"],
+            "the exact host wins over the active vault, the sibling subdomain is gone"
+        );
+        assert_eq!(
+            titles(&mut reg, "https://shop.example.com"),
+            ["Root", "Stats", "Analytics"],
+            "no login for this host: everything on the site is offered"
         );
     }
 }
