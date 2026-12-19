@@ -143,10 +143,10 @@ Chrome Web Store User Data Policy, including the Limited Use requirements.
 | --- | --- |
 | Vault contents | the encrypted `.kokos` file, wherever you saved it |
 | Master password | never stored; held in memory only while the vault is unlocked |
-| Master password, if you enable convenience unlock | your operating system's keychain or credential store, under your OS account's protection |
+| Master password, if you enable fast unlock | macOS: the Keychain. Windows: Credential Manager, sealed so that only Windows Hello can open it. Linux: not stored |
 | Google Drive refresh token, if you enable Drive sync | your operating system's keychain or credential store |
 | Application settings, the full paths to your open and recent vault files, and any browser-extension ids you've approved | your operating system's standard application-configuration directory |
-| The sites you enabled in the browser extension, and the sites where you turned off its save offers | the browser's local storage for the extension |
+| The browser extension's three lists of sites and its settings | the browser's local storage for the extension |
 | Sync bookkeeping — the synced folder's path, or your Drive backup's file reference and any note you typed for it — if you enable sync | your operating system's standard application-configuration directory |
 | How many times a failed unlock attempt happened recently, and when | your operating system's standard application-configuration directory, deliberately kept outside the vault — the vault is still locked when an attempt fails, so it cannot be written there |
 | The activity log of what happened inside a vault (unlocks, entry changes, and similar events) | inside your encrypted vault |
