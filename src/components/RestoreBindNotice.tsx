@@ -50,7 +50,7 @@ export function RestoreBindNotice() {
         <div className="kv-modal-header">
           <h2 id={titleId}>{t("restore.bindFailedTitle")}</h2>
         </div>
-        <div className="kv-modal-body">
+        <div className="kv-modal-body is-text">
           <p className="kv-error">{error}</p>
           <p className="kv-settings-row-hint">{t("restore.bindFailedHint")}</p>
         </div>

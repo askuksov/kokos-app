@@ -49,7 +49,7 @@ export function MigrationNotice() {
         <div className="kv-modal-header">
           <h2 id={titleId}>{t("migration.title")}</h2>
         </div>
-        <div className="kv-modal-body">
+        <div className="kv-modal-body is-text">
           <p>{t("migration.olderVersions")}</p>
           <p>{t("migration.backupAt")}</p>
           <p className="kv-migration-path">{backup}</p>
