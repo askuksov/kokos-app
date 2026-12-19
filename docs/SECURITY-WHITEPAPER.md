@@ -323,10 +323,14 @@ information.
     them. Each one opens with the master password that was current when it
     was made, even after you change the password; delete them yourself once
     they are no longer needed.
-17. **A login is offered on every subdomain of its site.** Matching is by
+17. **A login can be offered on other subdomains of its site.** Matching is by
     registrable domain, so a login saved for `example.com` is also offered on
-    `shop.example.com`. Shared hosting that gives users their own subdomains
-    and is not on the public suffix list is treated as one site.
+    `shop.example.com`. Once a page has a login saved for its own address,
+    logins saved for other subdomains are no longer listed there; those of a
+    parent domain still are. This narrows the list only: the check before a
+    password is released stays by registrable domain. Shared hosting that
+    gives users their own subdomains and is not on the public suffix list is
+    treated as one site.
 18. **Passkeys are a beta.** They work in Chrome and Firefox on the sites you
     enabled, in the top frame only, and not yet in the browser's passkey
     autofill (conditional UI). Sites that only accept certified authenticators
