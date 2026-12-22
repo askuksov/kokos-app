@@ -1,6 +1,6 @@
 # Kokos Password Manager — Security Whitepaper
 
-_Last updated: 2026-12-18. Describes Kokos 0.5.0._
+_Last updated: 2026-12-22. Describes Kokos 0.5.0 and the passkey changes after it._
 
 This document explains how Kokos protects your vault: which keys exist, where
 they live, what is encrypted and with what, what can leave your device, and
@@ -157,7 +157,15 @@ browser extension  →  native-messaging host  →  local socket or pipe  →  K
   settings, Kokos can save a website's passkey and sign in with it, on the
   sites you enabled. The page asks first in a small card whether to use Kokos
   or another device; with Kokos, the app shows its own prompt, where you pick
-  the vault and the login and approve. Nothing is signed without that approval.
+  the vault and the login and approve. Nothing is signed without that approval,
+  unless you allowed the site for passkey sign-ins the way you allow it for
+  passwords ("once per site per session", "remember", or "trust the
+  extension"); even then you pick Kokos in the page, and the vault password or
+  Touch ID is still asked where the site requires verification. Kokos also
+  lists its passkeys for a site in the account field's Kokos list; picking one
+  is the same sign-in. A site can tell Kokos that it no longer knows one of
+  its passkeys (the WebAuthn Signal API): Kokos then hides it rather than
+  deleting it, and you can show it again in the login.
   The website's address comes from the browser, not from the page, and the app
   checks that the site may use the passkey (its own domain or a parent domain,
   never a shared suffix like `co.uk` or `github.io`), so a phishing page cannot
@@ -332,8 +340,9 @@ information.
     gives users their own subdomains and is not on the public suffix list is
     treated as one site.
 18. **Passkeys are a beta.** They work in Chrome and Firefox on the sites you
-    enabled, in the top frame only, and not yet in the browser's passkey
-    autofill (conditional UI). Sites that only accept certified authenticators
+    enabled, in the top frame only. In the account field Kokos offers its
+    passkeys in its own list, next to the browser's autofill, not inside it.
+    Sites that only accept certified authenticators
     (attestation, AAGUID allow lists) refuse Kokos. A passkey sits in the vault
     file like a password: a portable JSON export holds its private key in the
     clear, and every copy of the vault can sign in with it. Websites cannot tell
