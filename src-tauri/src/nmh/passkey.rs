@@ -284,6 +284,8 @@ struct Limits<'a> {
     deadline: Instant,
     cancel_id: Option<&'a str>,
     epoch: Option<u64>,
+    /// `Grants::generation` when the request came in.
+    grant_generation: u64,
 }
 
 impl<'a> Limits<'a> {
@@ -292,6 +294,7 @@ impl<'a> Limits<'a> {
             deadline: Instant::now() + time_left(p, now_ms()),
             cancel_id: cancel_id(p),
             epoch: app.state::<crate::state::AppState>().nmh.passkeys.epoch(),
+            grant_generation: app.state::<crate::state::AppState>().nmh.grants.generation(),
         }
     }
 
@@ -1203,7 +1206,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     // came in meanwhile (they clear grants; one minted after them would
     // outlive them).
     if prompted && limits.check(app).is_ok() {
-        handlers::record_read_grant(app, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
+        handlers::record_read_grant(app, limits.grant_generation, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
     }
     handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
