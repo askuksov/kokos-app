@@ -715,8 +715,8 @@ default fields with an empty password.
   entry of `prf.evalByCredential` for this passkey), the result is
   `HMAC-SHA-256(prf_secret, SHA-256("WebAuthn PRF" ‖ 0x00 ‖ x))`: the salt a
   browser sends a security key's `hmac-secret` extension, with one secret
-  whether or not the user was verified, so a synced copy always gives a site
-  the same result. Kokos gives every passkey it makes a `prf_secret`; passkeys
+  for every request, so a synced copy always gives a site the same result.
+  Kokos gives PRF results only to a verified user (UV). Kokos gives every passkey it makes a `prf_secret`; passkeys
   made by Kokos 0.5.0 and imported ones have none and answer without PRF
   results. A reader MUST NOT invent a secret for a row that has none: the site
   would get results it never saw before.

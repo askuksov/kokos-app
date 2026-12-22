@@ -32,7 +32,9 @@ during sign-up):
    the site. Click **Save passkey**.
 3. If the site asks Kokos to verify you, Kokos uses Touch ID or Windows Hello
    when the vault has it turned on; otherwise it asks for the vault password in
-   the same window.
+   the same window. Once you have typed it, Kokos does not ask again for the
+   length of the confirmation session in Settings (5 minutes unless you
+   changed it), or until the vault locks.
 
 The login now shows a **Passkeys** section and a "passkey" badge in the list.
 
@@ -121,7 +123,9 @@ with **Copy to vault** (the passkey then works from both vaults).
   Sites that require a security key, or a certified authenticator, keep
   using the browser.
 - Sites that encrypt your data with a passkey (the WebAuthn PRF extension)
-  work with passkeys Kokos makes from this version on. Passkeys made by
+  work with passkeys Kokos makes from this version on. Kokos then always
+  verifies you (Touch ID, Windows Hello or the vault password; the password
+  once per confirmation session), even on a site you told it to remember. Passkeys made by
   Kokos 0.5.0 or imported from another app have no PRF secret: sign-in works,
   but such a site sees that PRF is not available.
 - Only the page itself, not frames from other sites embedded in it.
