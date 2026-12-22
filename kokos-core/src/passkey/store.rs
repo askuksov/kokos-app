@@ -2,9 +2,10 @@
 //!
 //! A passkey belongs to exactly one login. Trashing the login hides its
 //! passkeys from every lookup (they come back when it is restored); deleting
-//! it for good removes them (`ON DELETE CASCADE`). The private key is read
-//! only through `private_key`, which returns it zeroized on drop; every other
-//! read returns `PasskeyMeta`, which has no key material.
+//! it for good removes them (`ON DELETE CASCADE`). The private key and the
+//! PRF secret are read only through `private_key` and `prf_secret`, which
+//! return them zeroized on drop; every other read returns `PasskeyMeta`,
+//! which has no key material.
 //!
 //! A site can say through the WebAuthn Signal API that it no longer knows a
 //! passkey (`hide_unknown`, `sync_accepted`). Such a passkey is hidden, not
@@ -16,7 +17,7 @@ use std::collections::HashSet;
 use rusqlite::{params, Connection, OptionalExtension};
 use zeroize::Zeroizing;
 
-use super::{normalize_rp_id, public_of, COSE_ES256, MAX_CREDENTIAL_ID_LEN};
+use super::{is_supported_alg, normalize_rp_id, public_of, MAX_CREDENTIAL_ID_LEN, PRF_SECRET_LEN};
 use crate::error::{Result, VaultError};
 
 /// Longest `user.id` (WebAuthn caps it at 64 bytes).
@@ -55,6 +56,9 @@ pub struct NewPasskey {
     pub algorithm: i64,
     /// PKCS#8 DER.
     pub private_key: Zeroizing<Vec<u8>>,
+    /// The PRF secret (`PRF_SECRET_LEN` bytes); `None` = the passkey has no
+    /// PRF (made before Kokos supported it, or imported without one).
+    pub prf_secret: Option<Zeroizing<Vec<u8>>>,
     pub discoverable: bool,
     /// When it was made; `None` = now (imports keep the source's date).
     pub created_at: Option<i64>,
@@ -87,11 +91,13 @@ fn name_ok(v: &Option<String>) -> bool {
     v.as_ref().is_none_or(|s| s.len() <= MAX_NAME_LEN)
 }
 
-/// The normalized rpId of a passkey Kokos can store and use: ES256 with a key
-/// that parses, a valid rpId, ids and names within bounds. `None` otherwise.
+/// The normalized rpId of a passkey Kokos can store and use: ES256 or EdDSA
+/// with a key of that algorithm that parses, a PRF secret of the right length
+/// if any, a valid rpId, ids and names within bounds. `None` otherwise.
 pub(crate) fn usable_rp_id(p: &NewPasskey) -> Option<String> {
-    let valid = p.algorithm == COSE_ES256
-        && public_of(&p.private_key).is_ok()
+    let valid = is_supported_alg(p.algorithm)
+        && public_of(p.algorithm, &p.private_key).is_ok()
+        && p.prf_secret.as_ref().is_none_or(|s| s.len() == PRF_SECRET_LEN)
         && !p.credential_id.is_empty()
         && p.credential_id.len() <= MAX_CREDENTIAL_ID_LEN
         && p.user_handle.as_ref().is_none_or(|h| h.len() <= MAX_USER_HANDLE_LEN)
@@ -112,7 +118,8 @@ pub(crate) fn usable_rp_id(p: &NewPasskey) -> Option<String> {
 /// and the answer is `Ok(None)` too.
 ///
 /// `PasskeyInvalid` when the entry is not a live login, the algorithm is not
-/// ES256, the key does not parse, or an id or name is out of bounds;
+/// ES256 or EdDSA, the key does not parse, the PRF secret has the wrong
+/// length, or an id or name is out of bounds;
 /// `EntryNotFound` when there is no such entry.
 pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Result<Option<String>> {
     let entry: Option<(String, i64)> = conn
@@ -133,8 +140,8 @@ pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Re
     let id = uuid::Uuid::new_v4().to_string();
     let n = conn.execute(
         "INSERT INTO entry_passkeys (id, entry_id, credential_id, rp_id, rp_name, user_handle, user_name,
-             user_display_name, algorithm, private_key, sign_count, discoverable, created_at, hidden_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13)
+             user_display_name, algorithm, private_key, sign_count, discoverable, created_at, hidden_at, prf_secret)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14)
          ON CONFLICT (rp_id, credential_id) DO NOTHING",
         params![
             id,
@@ -150,6 +157,7 @@ pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Re
             p.discoverable as i64,
             p.created_at.unwrap_or(now),
             p.hidden_at,
+            p.prf_secret.as_ref().map(|s| s.as_slice()),
         ],
     )?;
     Ok((n > 0).then_some(id))
@@ -222,6 +230,23 @@ pub fn private_key(conn: &Connection, id: &str) -> Result<Option<Zeroizing<Vec<u
         )
         .optional()?
         .map(Zeroizing::new))
+}
+
+/// The PRF secret of a passkey on a live entry; `None` when there is no such
+/// passkey or it has no PRF. A stored value of another length than
+/// `PRF_SECRET_LEN` (a vault not written by Kokos) counts as none.
+pub fn prf_secret(conn: &Connection, id: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    Ok(conn
+        .query_row(
+            "SELECT p.prf_secret FROM entry_passkeys p JOIN entries e ON e.id = p.entry_id
+             WHERE p.id = ?1 AND COALESCE(e.is_deleted, 0) = 0",
+            [id],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(Zeroizing::new)
+        .filter(|s| s.len() == PRF_SECRET_LEN))
 }
 
 /// Deletes the passkeys of live entries for the same account (`rp_id` and
@@ -373,18 +398,31 @@ pub fn entries_with_passkeys(conn: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Every passkey of one entry with its private key, for copying or export.
-pub(crate) fn full_for_entry(conn: &Connection, entry_id: &str) -> Result<Vec<(PasskeyMeta, Zeroizing<Vec<u8>>)>> {
+/// A stored passkey's secrets: the PKCS#8 private key and the PRF secret.
+pub(crate) struct Secrets {
+    pub private_key: Zeroizing<Vec<u8>>,
+    pub prf_secret: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Every passkey of one entry with its secrets, for copying or export.
+pub(crate) fn full_for_entry(conn: &Connection, entry_id: &str) -> Result<Vec<(PasskeyMeta, Secrets)>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {META_COLUMNS}, p.private_key FROM entry_passkeys p WHERE p.entry_id = ?1 ORDER BY p.created_at, p.rowid"
+        "SELECT {META_COLUMNS}, p.private_key, p.prf_secret FROM entry_passkeys p WHERE p.entry_id = ?1
+         ORDER BY p.created_at, p.rowid"
     ))?;
-    let rows = stmt.query_map([entry_id], |r| Ok((map_meta(r)?, Zeroizing::new(r.get::<_, Vec<u8>>(13)?))))?;
+    let rows = stmt.query_map([entry_id], |r| {
+        let secrets = Secrets {
+            private_key: Zeroizing::new(r.get::<_, Vec<u8>>(13)?),
+            prf_secret: r.get::<_, Option<Vec<u8>>>(14)?.map(Zeroizing::new),
+        };
+        Ok((map_meta(r)?, secrets))
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 impl NewPasskey {
     /// A copy of a stored passkey, keeping its creation date.
-    pub(crate) fn from_stored(meta: &PasskeyMeta, private_key: Zeroizing<Vec<u8>>) -> Self {
+    pub(crate) fn from_stored(meta: &PasskeyMeta, secrets: Secrets) -> Self {
         NewPasskey {
             credential_id: meta.credential_id.clone(),
             rp_id: meta.rp_id.clone(),
@@ -393,7 +431,8 @@ impl NewPasskey {
             user_name: meta.user_name.clone(),
             user_display_name: meta.user_display_name.clone(),
             algorithm: meta.algorithm,
-            private_key,
+            private_key: secrets.private_key,
+            prf_secret: secrets.prf_secret,
             discoverable: meta.discoverable,
             created_at: Some(meta.created_at),
             hidden_at: meta.hidden_at,

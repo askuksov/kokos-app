@@ -182,7 +182,7 @@ fn read_entry(conn: &Connection, id: &str) -> Result<BundledEntry> {
 
     let passkeys = crate::passkey::store::full_for_entry(conn, id)?
         .into_iter()
-        .map(|(meta, key)| crate::passkey::store::NewPasskey::from_stored(&meta, key))
+        .map(|(meta, secrets)| crate::passkey::store::NewPasskey::from_stored(&meta, secrets))
         .collect();
 
     let has_relations: bool = conn.query_row(
@@ -599,6 +599,7 @@ mod tests {
             user_display_name: None,
             algorithm: crate::passkey::COSE_ES256,
             private_key: crate::passkey::new_es256().0,
+            prf_secret: None,
             discoverable: true,
             created_at: Some(created_at),
             hidden_at: None,

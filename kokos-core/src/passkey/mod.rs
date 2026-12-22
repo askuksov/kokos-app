@@ -1,7 +1,7 @@
 //! WebAuthn authenticator: the pieces the app needs to act as a passkey
-//! provider for the browser extension. ES256 only, attestation "none",
-//! signature counter 0, backup flags BE=1/BS=1 (the vault file is a portable,
-//! synced copy, like other password managers' passkeys).
+//! provider for the browser extension. ES256 and EdDSA (Ed25519), attestation
+//! "none", signature counter 0, backup flags BE=1/BS=1 (the vault file is a
+//! portable, synced copy, like other password managers' passkeys).
 //!
 //! The trust model: the browser extension's background page supplies the
 //! page origin (`sender.origin`), never the page itself. Everything that is
@@ -11,8 +11,9 @@
 //!   suffix of it, never a public suffix; https only (http for localhost).
 //!   Related Origin Requests are not supported.
 //! - `client_data_json`: built from the trusted origin, not by the page.
-//! - `auth_data`, `cose_es256`, `attestation_object`: a hand-written CBOR
-//!   encoder for the only two shapes an authenticator has to produce.
+//! - `auth_data`, `cose_key`, `attestation_object`: a hand-written CBOR
+//!   encoder for the only shapes an authenticator has to produce.
+//! - `prf_eval`: the WebAuthn PRF extension, from a per-passkey secret.
 //!
 //! Cross-origin iframes are refused: the extension only hooks the top frame,
 //! and the app refuses again in case it is asked anyway.
@@ -23,6 +24,7 @@ pub mod store;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _};
@@ -31,6 +33,29 @@ use zeroize::Zeroizing;
 
 /// COSE algorithm id of ES256 (ECDSA P-256 with SHA-256).
 pub const COSE_ES256: i64 = -7;
+/// COSE algorithm id of EdDSA; Kokos uses it with Ed25519 only.
+pub const COSE_EDDSA: i64 = -8;
+
+/// True for the COSE algorithms Kokos signs with.
+pub fn is_supported_alg(alg: i64) -> bool {
+    alg == COSE_ES256 || alg == COSE_EDDSA
+}
+
+/// The algorithm for a new passkey: the first of the site's
+/// `pubKeyCredParams` Kokos supports, in the site's order of preference, as
+/// WebAuthn asks. An empty list is the spec's default (ES256, then RS256).
+pub fn pick_alg(offered: &[i64]) -> Option<i64> {
+    if offered.is_empty() {
+        return Some(COSE_ES256);
+    }
+    offered.iter().copied().find(|a| is_supported_alg(*a))
+}
+
+/// Length of a passkey's PRF secret (and of each PRF result).
+pub const PRF_SECRET_LEN: usize = 32;
+
+/// Longest PRF input accepted. The spec sets no limit; sites send 32 bytes.
+pub const MAX_PRF_INPUT_LEN: usize = 4096;
 
 pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
@@ -68,7 +93,8 @@ pub enum PasskeyError {
     CrossOrigin,
     /// The challenge is empty or too long.
     BadChallenge,
-    /// The stored private key does not parse as a P-256 PKCS#8 key.
+    /// The stored private key does not parse as a PKCS#8 key of its
+    /// algorithm, or the algorithm is not one Kokos signs with.
     BadKey,
 }
 
@@ -181,6 +207,18 @@ fn cbor_text(t: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(t.as_bytes());
 }
 
+/// COSE_Key of an Ed25519 public key, CTAP2 canonical key order:
+/// `{1: 1, 3: -8, -1: 6, -2: x}`.
+pub fn cose_ed25519(key: &ed25519_dalek::VerifyingKey) -> Vec<u8> {
+    let mut out = vec![0xa4];
+    out.extend([0x01, 0x01]); // kty: OKP
+    out.extend([0x03, 0x27]); // alg: -8
+    out.extend([0x20, 0x06]); // crv: Ed25519
+    out.push(0x21); // x
+    cbor_bytes(key.as_bytes(), &mut out);
+    out
+}
+
 /// COSE_Key of a P-256 public key, CTAP2 canonical key order:
 /// `{1: 2, 3: -7, -1: 1, -2: x, -3: y}`.
 pub fn cose_es256(key: &p256::PublicKey) -> Vec<u8> {
@@ -243,27 +281,136 @@ pub fn new_es256() -> (Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>) {
     (pkcs8, spki, cose_es256(&pk))
 }
 
-/// The public key of a stored PKCS#8 private key: (SPKI DER, COSE key).
-pub fn public_of(pkcs8: &[u8]) -> Result<(Vec<u8>, Vec<u8>), PasskeyError> {
-    let sk = SigningKey::from_pkcs8_der(pkcs8).map_err(|_| PasskeyError::BadKey)?;
-    let pk = p256::PublicKey::from(sk.verifying_key());
-    let spki = pk.to_public_key_der().map_err(|_| PasskeyError::BadKey)?.as_bytes().to_vec();
-    Ok((spki, cose_es256(&pk)))
+/// A new Ed25519 key: (PKCS#8 DER private key, SPKI DER public key, COSE
+/// key). The PKCS#8 document is version 2, with the public key, as
+/// KeePassXC and OpenSSL write it.
+pub fn new_ed25519() -> (Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>) {
+    use ed25519_dalek::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
+    let mut seed = Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let vk = sk.verifying_key();
+    let pkcs8 = Zeroizing::new(sk.to_pkcs8_der().expect("a fresh Ed25519 key encodes").as_bytes().to_vec());
+    let spki = vk.to_public_key_der().expect("an Ed25519 public key encodes").as_bytes().to_vec();
+    (pkcs8, spki, cose_ed25519(&vk))
+}
+
+/// A new key of `alg`, which must be supported (`pick_alg`).
+pub fn new_key(alg: i64) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>), PasskeyError> {
+    match alg {
+        COSE_ES256 => Ok(new_es256()),
+        COSE_EDDSA => Ok(new_ed25519()),
+        _ => Err(PasskeyError::BadKey),
+    }
+}
+
+fn ed25519_key(pkcs8: &[u8]) -> Result<ed25519_dalek::SigningKey, PasskeyError> {
+    use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+    ed25519_dalek::SigningKey::from_pkcs8_der(pkcs8).map_err(|_| PasskeyError::BadKey)
+}
+
+/// The public key of a stored PKCS#8 private key of `alg`: (SPKI DER, COSE
+/// key).
+pub fn public_of(alg: i64, pkcs8: &[u8]) -> Result<(Vec<u8>, Vec<u8>), PasskeyError> {
+    match alg {
+        COSE_ES256 => {
+            let sk = SigningKey::from_pkcs8_der(pkcs8).map_err(|_| PasskeyError::BadKey)?;
+            let pk = p256::PublicKey::from(sk.verifying_key());
+            let spki = pk.to_public_key_der().map_err(|_| PasskeyError::BadKey)?.as_bytes().to_vec();
+            Ok((spki, cose_es256(&pk)))
+        }
+        COSE_EDDSA => {
+            use ed25519_dalek::pkcs8::EncodePublicKey as _;
+            let vk = ed25519_key(pkcs8)?.verifying_key();
+            let spki = vk.to_public_key_der().map_err(|_| PasskeyError::BadKey)?.as_bytes().to_vec();
+            Ok((spki, cose_ed25519(&vk)))
+        }
+        _ => Err(PasskeyError::BadKey),
+    }
+}
+
+/// The algorithm of a PKCS#8 private key Kokos can sign with, for imports
+/// that do not name it (KeePassXC): ES256 for a P-256 key, EdDSA for an
+/// Ed25519 one, `None` for anything else.
+pub fn alg_of_key(pkcs8: &[u8]) -> Option<i64> {
+    [COSE_ES256, COSE_EDDSA].into_iter().find(|a| public_of(*a, pkcs8).is_ok())
+}
+
+/// The signature over authData ‖ SHA-256(clientDataJSON) with a stored key of
+/// `alg`: DER ECDSA for ES256, the raw 64 bytes for EdDSA.
+pub fn sign(alg: i64, pkcs8: &[u8], auth_data: &[u8], client_data_json: &[u8]) -> Result<Vec<u8>, PasskeyError> {
+    let mut msg = auth_data.to_vec();
+    msg.extend(Sha256::digest(client_data_json));
+    match alg {
+        COSE_ES256 => {
+            let sk = SigningKey::from_pkcs8_der(pkcs8).map_err(|_| PasskeyError::BadKey)?;
+            let sig: Signature = sk.sign(&msg);
+            Ok(sig.to_der().as_bytes().to_vec())
+        }
+        COSE_EDDSA => {
+            let sig: ed25519_dalek::Signature = ed25519_dalek::Signer::sign(&ed25519_key(pkcs8)?, &msg);
+            Ok(sig.to_bytes().to_vec())
+        }
+        _ => Err(PasskeyError::BadKey),
+    }
 }
 
 /// DER ECDSA signature over authData ‖ SHA-256(clientDataJSON).
 pub fn sign_es256(pkcs8: &[u8], auth_data: &[u8], client_data_json: &[u8]) -> Result<Vec<u8>, PasskeyError> {
-    let sk = SigningKey::from_pkcs8_der(pkcs8).map_err(|_| PasskeyError::BadKey)?;
-    let mut msg = auth_data.to_vec();
-    msg.extend(Sha256::digest(client_data_json));
-    let sig: Signature = sk.sign(&msg);
-    Ok(sig.to_der().as_bytes().to_vec())
+    sign(COSE_ES256, pkcs8, auth_data, client_data_json)
+}
+
+/// A new PRF secret (the hmac-secret extension's CredRandom). One secret
+/// serves requests with and without user verification: a passkey in a
+/// synced vault must give a site the same result whichever way the user
+/// was checked.
+pub fn new_prf_secret() -> Zeroizing<Vec<u8>> {
+    let mut s = Zeroizing::new(vec![0u8; PRF_SECRET_LEN]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut s);
+    s
+}
+
+/// The PRF inputs of one request (`prf.eval`, or the entry of
+/// `prf.evalByCredential` for the passkey used).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrfInputs {
+    pub first: Vec<u8>,
+    pub second: Option<Vec<u8>>,
+}
+
+/// The PRF results the page receives, wiped on drop.
+pub struct PrfResults {
+    pub first: Zeroizing<[u8; 32]>,
+    pub second: Option<Zeroizing<[u8; 32]>>,
+}
+
+/// One PRF output: HMAC-SHA-256(secret, SHA-256("WebAuthn PRF" ‖ 0x00 ‖
+/// input)). The salt is what the browser sends a security key's hmac-secret
+/// extension; Kokos is browser and authenticator in one, so both steps run
+/// here.
+pub fn prf_eval(secret: &[u8], input: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut salt = Sha256::new();
+    salt.update(b"WebAuthn PRF\x00");
+    salt.update(input);
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes a key of any length");
+    mac.update(&salt.finalize());
+    Zeroizing::new(mac.finalize().into_bytes().into())
+}
+
+/// Both PRF outputs a request asks for.
+pub fn prf_results(secret: &[u8], inputs: &PrfInputs) -> PrfResults {
+    PrfResults {
+        first: prf_eval(secret, &inputs.first),
+        second: inputs.second.as_deref().map(|s| prf_eval(secret, s)),
+    }
 }
 
 /// What the page receives for `navigator.credentials.create`, plus the key
-/// to store. The private key never goes back to the extension.
+/// and the PRF secret to store. Neither ever goes back to the extension.
 pub struct Registration {
     pub rp_id: String,
+    /// COSE algorithm of the key.
+    pub algorithm: i64,
     pub credential_id: Vec<u8>,
     pub client_data_json: String,
     pub authenticator_data: Vec<u8>,
@@ -271,6 +418,7 @@ pub struct Registration {
     /// SPKI DER, for `getPublicKey()`.
     pub public_key: Vec<u8>,
     pub private_key: Zeroizing<Vec<u8>>,
+    pub prf_secret: Zeroizing<Vec<u8>>,
 }
 
 /// What the page receives for `navigator.credentials.get`.
@@ -298,11 +446,18 @@ fn check_request(caller: Caller<'_>, rp_id: &str, challenge: &[u8]) -> Result<St
     check_rp_id(caller.origin, rp_id)
 }
 
-/// Makes a new ES256 credential for `rp_id` (checked against the caller's
-/// origin) and builds the `create()` response with attestation "none".
-pub fn make_credential(caller: Caller<'_>, rp_id: &str, challenge: &[u8], user_verified: bool) -> Result<Registration, PasskeyError> {
+/// Makes a new credential of `alg` (`pick_alg`) for `rp_id` (checked against
+/// the caller's origin), with a PRF secret, and builds the `create()`
+/// response with attestation "none".
+pub fn make_credential(
+    caller: Caller<'_>,
+    rp_id: &str,
+    challenge: &[u8],
+    alg: i64,
+    user_verified: bool,
+) -> Result<Registration, PasskeyError> {
     let rp_id = check_request(caller, rp_id, challenge)?;
-    let (private_key, public_key, cose) = new_es256();
+    let (private_key, public_key, cose) = new_key(alg)?;
     let mut credential_id = vec![0u8; CREDENTIAL_ID_LEN];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut credential_id);
     let authenticator_data = auth_data(&rp_id, response_flags(user_verified), 0, Some((&credential_id, &cose)));
@@ -310,28 +465,31 @@ pub fn make_credential(caller: Caller<'_>, rp_id: &str, challenge: &[u8], user_v
     let client_data_json = client_data_json("webauthn.create", challenge, caller.origin);
     Ok(Registration {
         rp_id,
+        algorithm: alg,
         credential_id,
         client_data_json,
         authenticator_data,
         attestation_object,
         public_key,
         private_key,
+        prf_secret: new_prf_secret(),
     })
 }
 
-/// Signs a `get()` challenge with a stored key for `rp_id` (checked against
-/// the caller's origin). The counter stays 0.
+/// Signs a `get()` challenge with a stored key of `alg` for `rp_id` (checked
+/// against the caller's origin). The counter stays 0.
 pub fn get_assertion(
     caller: Caller<'_>,
     rp_id: &str,
     challenge: &[u8],
+    alg: i64,
     private_key: &[u8],
     user_verified: bool,
 ) -> Result<Assertion, PasskeyError> {
     let rp_id = check_request(caller, rp_id, challenge)?;
     let authenticator_data = auth_data(&rp_id, response_flags(user_verified), 0, None);
     let client_data_json = client_data_json("webauthn.get", challenge, caller.origin);
-    let signature = sign_es256(private_key, &authenticator_data, client_data_json.as_bytes())?;
+    let signature = sign(alg, private_key, &authenticator_data, client_data_json.as_bytes())?;
     Ok(Assertion { client_data_json, authenticator_data, signature })
 }
 

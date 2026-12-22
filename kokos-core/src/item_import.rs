@@ -127,7 +127,7 @@ pub struct ManagerImportReport {
     /// Passkeys stored with imported logins.
     pub passkeys_imported: u32,
     /// Passkeys in the file that could not be imported: a format that does
-    /// not export the key, another algorithm than ES256, a damaged key.
+    /// not export the key, another algorithm than ES256 and EdDSA, a damaged key.
     pub passkeys_not_imported: u32,
     pub histories_not_imported: u32,
     /// Fields, URIs and tags left out because their item has too many.
@@ -769,8 +769,11 @@ fn new_passkey(p: &ImportPasskey) -> crate::passkey::store::NewPasskey {
         user_handle: p.user_handle.clone(),
         user_name: p.user_name.clone(),
         user_display_name: p.user_display_name.clone(),
-        algorithm: crate::passkey::COSE_ES256,
+        // The key says which: Bitwarden's are ES256; anything else is refused
+        // when stored.
+        algorithm: crate::passkey::alg_of_key(&p.private_key).unwrap_or(crate::passkey::COSE_ES256),
         private_key: Zeroizing::new(p.private_key.clone()),
+        prf_secret: None,
         discoverable: p.discoverable,
         created_at: p.created_at,
         hidden_at: None,

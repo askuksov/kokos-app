@@ -23,6 +23,8 @@ regex = "1"
 psl = "2"
 # Passkeys: ES256 (COSE -7) keys in PKCS#8 DER, base64url for WebAuthn wire data.
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+# EdDSA (COSE -8) passkeys: Ed25519 keys in PKCS#8 DER, as KeePassXC stores them.
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast", "pkcs8", "signature", "zeroize"] }
 base64 = "0.22"
 idna = "=1.1.0"
 keepass = "0.8.7"
