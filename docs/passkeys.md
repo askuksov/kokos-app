@@ -54,6 +54,34 @@ as usual.
 If Kokos is locked, the card offers **Unlock Kokos**: unlock in the Kokos
 window, then approve the sign-in.
 
+### From the account field
+
+Many sites offer passkeys right in the account (username or email) field.
+There, click the Kokos key icon in the field: the list shows Kokos's passkeys
+for the site, marked **Passkey**, above the saved logins. Pick one to sign in;
+the Kokos app asks as for any sign-in. The browser's own suggestions keep
+working next to it: whichever you pick signs you in.
+
+### Fewer prompts
+
+Passkey sign-ins follow **Ask before revealing** in Kokos **Settings ▸
+Browser integration**, the same setting as for passwords, and one permission
+covers both on a site (a permission you already gave a site for its passwords
+covers its passkeys too):
+
+- **Always**: the app asks every time.
+- **Once per site per session**: after you approve a sign-in, the site's
+  passkeys and logins work without the app prompt until the vault locks or the
+  time runs out.
+- **Remember allowed sites until revoked**: tick **Remember this site** in the
+  prompt.
+- **Trust extensions**: no app prompt for sign-ins.
+
+You still pick Kokos in the page every time. With a permission, the app still
+asks when several passkeys could answer, so you can pick one. If the site requires verification
+and the vault has no Touch ID or Windows Hello, the prompt asks for the vault
+password every time. Saving a new passkey always asks.
+
 ## Manage passkeys
 
 Open the login in Kokos. The **Passkeys** section lists each passkey with its
@@ -61,6 +89,17 @@ site, account, creation date and last use. The private key is never shown.
 
 To delete one, click the bin icon and confirm. The website still lists the
 passkey until you remove it there too.
+
+### Passkeys a site no longer knows
+
+A site can tell its visitors' passkey providers that a passkey is gone (you
+removed it in the site's settings, or the site reset your account), which of
+an account's passkeys are still valid, and the account's new name. Kokos then
+hides the passkeys the site no longer knows, and updates the account name.
+A hidden passkey is not deleted: it shows as **hidden** in the login, with a
+**Show again** button, and it comes back by itself if the site lists it again.
+Each change is in the activity log. Chrome, Edge and Safari pass these
+messages from sites; Firefox does not yet.
 
 A passkey moves with its login: to the Trash and back, and to another vault
 with **Copy to vault** (the passkey then works from both vaults).
@@ -80,12 +119,13 @@ with **Copy to vault** (the passkey then works from both vaults).
 - Only ES256 passkeys (the kind almost every site uses). Sites that require
   a security key, or a certified authenticator, keep using the browser.
 - Only the page itself, not frames from other sites embedded in it.
-- No passkeys in the browser's autofill drop-down yet (conditional UI). While
-  the switch is on, sites where Kokos is enabled show their regular "Sign in
-  with a passkey" button instead.
-- The vault format changed for passkeys: Kokos 0.4.0 and earlier can no longer
-  open a vault after Kokos 0.5.0 opened it. Update Kokos on every device that
-  syncs the vault.
+- In the account field, Kokos's passkeys appear in the Kokos list (the key
+  icon), not inside the browser's own autofill drop-down. With the field icons
+  turned off in the extension, use the site's "Sign in with a passkey" button.
+- The vault format changed for passkeys twice: Kokos 0.4.0 and earlier cannot
+  open a vault after Kokos 0.5.0 opened it, and Kokos 0.5.0 cannot open one
+  after a later version that hides passkeys opened it. Update Kokos on every
+  device that syncs the vault.
 - Websites show the passkey under a generic name until Kokos is registered in
   the public list of passkey providers.
 

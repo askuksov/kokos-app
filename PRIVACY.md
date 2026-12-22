@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: 2026-12-19_
+_Last updated: 2026-12-22_
 
 Kokos Password Manager is a local-first password manager. Your vault is a single
 encrypted file on your own disk. There is no Kokos account, no Kokos server, and
@@ -116,9 +116,16 @@ What the extension reads, and where it goes:
 - **Passkey requests (only if you turn passkeys on).** On sites you enabled, the
   extension passes a site's request to create or use a passkey (the site's
   address, the account name the site gives, and the site's one-time challenge)
-  to the Kokos app, which asks you to approve it. Before you approve, the app
-  only tells the extension whether it can answer: whether it is unlocked and
-  whether it has a passkey for that site. After you approve, the signed answer
+  to the Kokos app, which asks you to approve it (unless you allowed the site
+  in the app, as for passwords). Before you approve, the app only tells the
+  extension whether it can answer: whether it is unlocked and whether it has a
+  passkey for that site. When a site offers passkeys in its account field, the
+  app also gives the extension the account names of its passkeys for that
+  site, to show in the Kokos list there; the site sees none of them unless you
+  pick one. When a site reports that a passkey is gone, which of its passkeys
+  are still valid, or an account's new name (the WebAuthn Signal API), the
+  extension passes that to the app, which hides, shows again or renames its
+  own passkeys for that site. After you approve, the signed answer
   comes back; the passkey's private key is never sent to the extension or the
   site. It leaves the vault only when you copy the login to another vault or
   export it: a Kokos JSON export contains it in plaintext, as the export

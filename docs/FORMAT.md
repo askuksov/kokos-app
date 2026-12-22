@@ -1,8 +1,8 @@
 # Kokos Vault File Format (`.kokos`)
 
-**Specification version:** 3
-**Covers:** container format version **3**, database schema version **11**
-**Last updated:** 2026-12-18 (Kokos 0.5.0)
+**Specification version:** 4
+**Covers:** container format version **3**, database schema version **12**
+**Last updated:** 2026-12-22
 
 This document specifies the on-disk format of a `.kokos` vault file as Kokos
 writes and reads it. It is meant to be complete enough to parse, decrypt and
@@ -57,7 +57,7 @@ There are **two independent version numbers**. Do not conflate them:
 | Version | What it describes | Current value | Where it is stored |
 |---|---|---|---|
 | Container format version | The binary layout of the header | `3` | Header, offset 8 (`u32` LE) |
-| Database schema version | The SQLite schema inside the payload | `11` | `metadata` row `schema_version` in the decrypted database |
+| Database schema version | The SQLite schema inside the payload | `12` | `metadata` row `schema_version` in the decrypted database |
 
 ---
 
@@ -334,7 +334,7 @@ The browser-extension grants (`nmh_grants`) and the activity log (`audit_log`)
 
 ---
 
-## 7. Decrypted payload: SQLite schema (version 11)
+## 7. Decrypted payload: SQLite schema (version 12)
 
 The decrypted payload is an ordinary SQLite 3 database that uses the **FTS5**
 extension. The image MUST be in rollback-journal mode (header bytes 18 and 19
@@ -342,7 +342,7 @@ equal to `1`), not WAL: Kokos loads it with `sqlite3_deserialize`, which cannot
 open a WAL database.
 
 **The DDL below is that of a vault Kokos created.** A vault migrated from an
-older version (§8) can carry `schema_version = 11` with different DDL: another
+older version (§8) can carry `schema_version = 12` with different DDL: another
 column order, and tables without some of the `FOREIGN KEY`, `ON DELETE` and
 `CHECK` clauses shown here. So:
 
@@ -481,7 +481,8 @@ CREATE TABLE nmh_grants (
     PRIMARY KEY (origin, domain)
 );
 
--- Passkeys (WebAuthn credentials) of login entries (§7.10). Schema 11.
+-- Passkeys (WebAuthn credentials) of login entries (§7.10). Schema 11;
+-- hidden_at since schema 12.
 CREATE TABLE entry_passkeys (
     id                TEXT PRIMARY KEY,
     entry_id          TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
@@ -498,6 +499,7 @@ CREATE TABLE entry_passkeys (
     prf_secret        BLOB,
     created_at        INTEGER NOT NULL,
     last_used_at      INTEGER,
+    hidden_at         INTEGER,
     UNIQUE (rp_id, credential_id)
 );
 ```
@@ -598,7 +600,7 @@ Values are text. A writer MUST keep rows it does not understand.
 
 | Key | Meaning | Value at creation |
 |---|---|---|
-| `schema_version` | Database schema version, a decimal integer (§8) | `"11"` |
+| `schema_version` | Database schema version, a decimal integer (§8) | `"12"` |
 | `db_name` | Vault display name | `"My Vault"` |
 | `db_description` | Free-text description | `""` |
 | `trash_auto_delete_days` | At every open, delete trashed entries whose `deleted_at` is more than N days old; `0` or an unreadable value = never | `"0"` |
@@ -643,8 +645,10 @@ keeps the **500** newest rows. Kokos writes, among others: `unlock`, `lock`,
 `keychain_enabled`, `keychain_disabled`, `sync_connected`, `sync_disconnected`,
 `imported`, `exported`, `entries_copied_in`, `entries_copied_out`, a family of
 `extension_*` events for the browser extension (connections, grants, filled
-secrets, saved logins), `passkey_created` and `passkey_used` (the detail is the
-site's rpId) and a family of `mcp_*` events for AI clients. `detail`
+secrets, saved logins), a family of `passkey_*` events (`passkey_created`,
+`passkey_used`, `passkey_deleted`, `passkey_hidden`, `passkey_restored`,
+`passkey_renamed`; the detail is the site's rpId) and a family of `mcp_*`
+events for AI clients. `detail`
 is optional free text and never contains a secret. Other implementations MAY
 add events.
 
@@ -652,7 +656,8 @@ add events.
 
 Each `nmh_grants` row lets the browser extension identified by `origin` (for
 example `chrome-extension://<id>/`) read the stored passwords and one-time
-codes for `domain` without asking the user again. `domain` is a registrable
+codes for `domain`, and sign in to it with a stored passkey, without asking the
+user again. `domain` is a registrable
 domain (eTLD+1) and is compared as exact text. `last_used_at` is set when the
 grant is used. Removing a row withdraws the permission.
 
@@ -692,12 +697,18 @@ default fields with an empty password.
 | `discoverable` | `1` if the passkey may be offered without the site naming it (a username-less sign-in), `0` otherwise |
 | `prf_secret` | Reserved for the WebAuthn PRF extension; `NULL` |
 | `created_at`, `last_used_at` | Unix seconds of creation and of the last sign-in (`NULL` if never used) |
+| `hidden_at` | Unix seconds when the site said it no longer knows this passkey (WebAuthn Signal API); `NULL` = shown. Schema 12 |
 
 - `(rp_id, credential_id)` is unique within a vault. Copying a passkey into
   another vault keeps both values, so the same passkey then works from both
   files; this is intended.
 - A passkey of a trashed entry (`is_deleted = 1`) MUST NOT be used to sign;
   restoring the entry brings it back.
+- A hidden passkey (`hidden_at` not `NULL`) MUST NOT be offered for a sign-in.
+  It is kept, not deleted: the site may list it again
+  (`signalAllAcceptedCredentials`), or the user may show it again, which sets
+  `hidden_at` back to `NULL`. It still counts as held when a site names it in
+  `excludeCredentials`.
 - `private_key` is as sensitive as a password. Like every other value it is
   plain inside the decrypted database (§6.1).
 - *Informative.* Kokos answers as a synced passkey would: signature counter
@@ -735,14 +746,14 @@ implementations:
 - tables that need no rebuild keep their old DDL (§7).
 
 **A vault already at the current version is neither checked nor repaired.** A
-writer MUST NOT set `schema_version` to `11` unless every table in §7.1 exists
+writer MUST NOT set `schema_version` to `12` unless every table in §7.1 exists
 with at least those columns, the seed rows of §7.4 exist and `device_id` is
 valid.
 
 *Informative.* The app writes the vault right after every unlock: it adds an
 `unlock` row to the activity log and saves with a fresh nonce, without changing
 `sync_revision` or `last_modified`. A migrated vault is therefore written at
-schema 11, and its pre-migration copy taken, as soon as it is unlocked.
+schema 12, and its pre-migration copy taken, as soon as it is unlocked.
 
 Schema milestones:
 
@@ -755,6 +766,7 @@ Schema milestones:
 | 9 | `phone` added to `field_type` on `entry_fields` and `field_templates` |
 | 10 | `ssh_key` added to `entries.entry_type` |
 | 11 | `entry_passkeys` table and its two indexes; no other table changes |
+| 12 | `entry_passkeys.hidden_at` column; no other table changes |
 
 Versions 1 to 4 are early layouts (the `audit_log` and `entry_field_history`
 tables appeared among them); the migration handles them too. A table
@@ -907,6 +919,7 @@ A reader MUST honour both version fields and the rules in §3.6, §4.2 and §8.
 
 | Document version | Date | Covers |
 |---|---|---|
+| 4 | 2026-12-22 | Container 3, schema 12: hidden passkeys (§7.10). |
 | 3 | 2026-12-18 | Container 3, schema 11: passkeys (§7.10). |
 | 2 | 2026-12-13 | Container 3, schema 10. First version published in this repository. |
 | 1 | — | Container 3, schema 8 (not published). |

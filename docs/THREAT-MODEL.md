@@ -546,15 +546,35 @@ content script → extension background → `kokos-nmh` → app
   Cross-origin frames and Related Origin Requests are refused; the browser's
   own WebAuthn then runs. The generic extension bridge refuses passkey
   actions, so they cannot bypass these checks.
-- **User consent.** Nothing is signed without the passkey prompt in the app:
-  every registration and every sign-in is approved there, one prompt at a
-  time per tab, with a 10-second refusal after a denial
-  (`nmh/passkey.rs::ask`). When the page aborts a request, navigates away or
+- **User consent.** Nothing is registered without the passkey prompt in the
+  app, one prompt at a time per tab, with a 10-second refusal after a denial
+  (`nmh/passkey.rs::ask`). A sign-in is approved there too, unless the
+  extension confirmation mode covers the site (`nmh_confirm_mode`, the same
+  grants as `get_secret`: one per vault, extension and registrable domain,
+  `grants::needs_confirm` whitelists `passkey_get`), only when exactly one
+  passkey answers (or the user picked it in the page), and only for a vault
+  that verifies the user without the prompt (`granted_pick`): Touch ID /
+  Windows Hello still runs, and a site that requires verification from a
+  vault without it gets the password prompt every time. The user still picks
+  Kokos in the page; a grant release is audited
+  (`extension_passkey_granted`). When the page aborts a request, navigates away or
   its tab closes, the extension takes the request back (`passkey_cancel`, on a
   connection of its own): the prompt closes and nothing is signed or stored.
   A cancel can only stop a request, never approve one. `passkey_probe` (no prompt) answers only whether a
   vault could answer, so the extension knows whether to offer Kokos; it never
-  signs. The UV flag is set only after Touch ID / Windows Hello (when the vault
+  signs. `passkey_list` (no prompt, same budget of 10 per tab per minute) gives
+  the extension the account names of the site's passkeys for its list in the
+  account field (conditional UI); the list is drawn in a closed shadow DOM in
+  the extension's world, and the page learns nothing until the user picks a
+  passkey, which then goes through `passkey_get` with its id.
+- **Signal API.** `passkey_signal` lets a site hide its own passkeys that it
+  no longer knows (`signalUnknownCredential`, `signalAllAcceptedCredentials`),
+  bring back hidden ones it lists again, and rename the account
+  (`signalCurrentUserDetails`). Same origin and rpId checks as every passkey
+  request, no prompt, 10 per tab per minute, unlocked vaults only, each change
+  audited (`passkey_hidden`, `passkey_restored`, `passkey_renamed`). Nothing is
+  deleted or signed: a hidden passkey stays in the vault (`hidden_at`) and the
+  user can show it again; a malformed accepted list is refused whole. The UV flag is set only after Touch ID / Windows Hello (when the vault
   has it) or the vault password typed in the prompt and checked by the backend
   (`vault::PasswordCheck`); the WebView cannot claim it. A click alone is user
   presence (UP) only.
@@ -588,7 +608,8 @@ content script → extension background → `kokos-nmh` → app
 | Extension raising the unlock dialog over and over (focus stealing / password-prompt fatigue) | NMH | Low / low (annoyance; the password is never typed outside the app) | User-action-only and enabled-site-only on the extension side; one dialog at a time and a 30 s refusal after Cancel in the app (`nmh/unlock.rs`) | Mitigated |
 | Guessing a stored password through the match check | NMH | Low / medium (one yes/no per guess, for the login of the site the guesses are typed on; a page script can drive it through scripted submits) | Anchored entry and unlocked vault required; app caps of 10 answers per minute overall and 3 per entry per 10 minutes, refusals audited; extension cap of 3 checks per site per 10 minutes with a fallback that looks the same to the page; not reachable from the extension's page-facing bridge | Accepted residual (rate-limited: ~430 guesses per login per day) |
 | Phishing site asking for another site's passkey | Passkeys | Medium / high | Origin from the browser, rpId checked against it with the public suffix list, `clientDataJSON` built by the app; top frame only; refused otherwise | Mitigated |
-| Silent signature by a page script (XSS on the relying party) | Passkeys | Low / high | Every create/get needs approval in the app prompt (outside the page, no clickjacking); one request per tab, cooldown after a denial; UV only after Touch ID / Windows Hello / vault password | Accepted residual (an approved request from an XSS-compromised page signs, as with any authenticator) |
+| Silent signature by a page script (XSS on the relying party) | Passkeys | Low / high | Every create, and every get the confirmation mode does not cover, needs approval in the app prompt (outside the page, no clickjacking); one request per tab, cooldown after a denial; UV only after Touch ID / Windows Hello / vault password | Accepted residual (an approved request from an XSS-compromised page signs, as with any authenticator; with a site grant, a click on the in-page card is the only gesture, as for a password fill under the same grant) |
+| Site script hiding the user's passkeys (Signal API) | Passkeys | Low / low (a passkey stops being offered on its own site) | Own rpId only, never deleted, shown in the login with "Show again", comes back when the site lists it, audited, rate-limited | Accepted residual |
 | UDS peer-auth gap | NMH | Low / low (same-user access already compromises the vault) | `getpeereid(2)` same-uid gate + rotating shared-secret token in `Hello`; both defense-in-depth over the `0600` socket — see below | Mitigated (defense-in-depth) |
 
 ## Accepted / deferred risks
@@ -613,10 +634,17 @@ content script → extension background → `kokos-nmh` → app
   does not carry the page's `allowCredentials`, so a page cannot test its
   account ids to find out which account the visitor has, and it is capped at
   10 per tab per minute.
-- **Conditional UI off on passkey sites (ACCEPTED, beta):** with passkeys on,
-  the hook reports conditional mediation as unavailable so sites use a modal
-  sign-in Kokos can answer; the browser's own passkey autofill is not offered
-  there until Kokos supports conditional UI.
+- **Conditional UI next to the browser's (ACCEPTED, beta):** a conditional
+  request runs the browser's own one and Kokos's side by side; Kokos's
+  passkeys are offered in its own list (the field's key icon), not inside the
+  browser's autofill, which extensions cannot add to. The first credential
+  picked answers, and the other side is aborted.
+- **Passkey sign-ins under a site grant (ACCEPTED):** with "once per site per
+  session", "remember" or "trust the extension", a sign-in on a granted site
+  needs only the click on the in-page card or list, which a page can cover or
+  imitate on its own origin. The signature is still bound to that origin, and
+  the grant is the one the user already gave for the site's passwords, which
+  that same page could read through a fill.
 
 - **Windows Hello prompt raised by another program (ACCEPTED):** any process
   of the user can open the vault's Windows Hello key by name and ask for a
