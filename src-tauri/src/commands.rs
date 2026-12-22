@@ -1440,6 +1440,13 @@ pub async fn change_master_password(
     .await
     .map_err(borrow_lost(&state, &vid))?;
 
+    // A new master password or key file: every extension grant, passkey
+    // verification window and open confirmation ends, as on a lock. The vault
+    // is still on loan, so no request can use it in between.
+    if result.is_ok() {
+        crate::nmh::invalidate_confirms(&app);
+    }
+
     let reconcile = if result.is_ok() {
         Some((v.path.to_string_lossy().to_string(), v.header.requires_keyfile()))
     } else {
