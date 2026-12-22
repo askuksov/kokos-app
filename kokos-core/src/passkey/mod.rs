@@ -361,9 +361,10 @@ pub fn sign_es256(pkcs8: &[u8], auth_data: &[u8], client_data_json: &[u8]) -> Re
 }
 
 /// A new PRF secret (the hmac-secret extension's CredRandom). One secret
-/// serves requests with and without user verification: a passkey in a
-/// synced vault must give a site the same result whichever way the user
-/// was checked.
+/// per passkey, not one with and one without user verification: a passkey
+/// in a synced vault must give a site the same result whichever way the user
+/// was checked (Touch ID on one device, the vault password on another). The
+/// app therefore gives PRF results only with user verification.
 pub fn new_prf_secret() -> Zeroizing<Vec<u8>> {
     let mut s = Zeroizing::new(vec![0u8; PRF_SECRET_LEN]);
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut s);

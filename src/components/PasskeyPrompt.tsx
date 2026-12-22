@@ -10,7 +10,7 @@ import { useModalFocus } from "../hooks/useModalFocus";
 import "./NmhConfirm.css";
 
 // How a vault verifies the user for this request (backend `UvMode`).
-type Uv = "none" | "gate" | "password" | "unavailable";
+type Uv = "none" | "gate" | "password" | "recent" | "unavailable";
 
 type PasskeyVault = { id: string; locked: boolean; uv: Uv };
 
@@ -343,6 +343,7 @@ export function PasskeyPrompt() {
             </div>
           )}
           {currentVault?.uv === "gate" && <p className="kv-nmh-hint">{t("passkey.gateHint")}</p>}
+          {currentVault?.uv === "recent" && <p className="kv-nmh-hint">{t("passkey.recentHint")}</p>}
           {!isCreate && req.mode === "session_domain" && (
             <p className="kv-nmh-hint">
               {t("passkey.grantHint", { domain: req.domain ?? req.rp_id, minutes: req.session_minutes ?? 0 })}

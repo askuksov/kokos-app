@@ -207,6 +207,11 @@ impl Default for Registry {
 /// lock, close or settings change while the prompt was open (or while the
 /// passkey signed) must not be followed by a grant minted from the answer
 /// given before it.
+///
+/// VERIFIED: per vault, until when a passkey request may count the user as
+/// verified without asking again (`verify_if` / `is_verified`): the vault
+/// password was typed in a passkey prompt less than the session length ago.
+/// `clear` ends these with the grants, so a lock or settings change asks again.
 pub struct Grants {
     inner: Mutex<GrantsInner>,
 }
@@ -214,6 +219,7 @@ pub struct Grants {
 #[derive(Default)]
 struct GrantsInner {
     until: HashMap<(String, String, String), Instant>,
+    verified: HashMap<String, Instant>,
     generation: u64,
 }
 
@@ -274,11 +280,33 @@ impl Grants {
         g.until.contains_key(&(vault_id.to_string(), origin.to_string(), domain.to_string()))
     }
 
-    /// Empties the map and moves the generation (lock / close / integration
-    /// off / confirm-mode change).
+    /// Records that the user was verified for `vault_id` (the vault password
+    /// in a passkey prompt), until `now + ttl`, only if no `clear` ran since
+    /// `generation` was read. Never extends a window: a use of it is not a
+    /// verification. Returns whether it was recorded.
+    pub fn verify_if(&self, generation: u64, vault_id: &str, ttl: Duration, now: Instant) -> bool {
+        let Ok(mut g) = self.inner.lock() else { return false };
+        if g.generation != generation {
+            return false;
+        }
+        g.verified.insert(vault_id.to_string(), now + ttl);
+        true
+    }
+
+    /// True while `vault_id`'s verification window is open (strictly before
+    /// its end). Prunes the windows that ended.
+    pub fn is_verified(&self, vault_id: &str, now: Instant) -> bool {
+        let Ok(mut g) = self.inner.lock() else { return false };
+        g.verified.retain(|_, end| *end > now);
+        g.verified.contains_key(vault_id)
+    }
+
+    /// Empties the grants and the verification windows and moves the
+    /// generation (lock / close / integration off / confirm-mode change).
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.until.clear();
+            g.verified.clear();
             g.generation = g.generation.wrapping_add(1);
         }
     }
@@ -661,6 +689,25 @@ mod tests {
             !grants.is_granted("/vault/b.kokos", "chrome-extension://aaa/", "example.com", now),
             "a grant minted while vault A was active must NEVER authorise a read while vault B is active"
         );
+    }
+
+    #[test]
+    fn verification_windows_end_on_time_and_on_clear() {
+        let g = Grants::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(300);
+        assert!(!g.is_verified("v", now));
+        assert!(g.verify_if(g.generation(), "v", ttl, now));
+        assert!(g.is_verified("v", now + Duration::from_secs(299)));
+        assert!(!g.is_verified("other", now), "per vault");
+        assert!(!g.is_verified("v", now + ttl), "dead exactly at its end");
+
+        let before = g.generation();
+        g.clear();
+        assert!(!g.verify_if(before, "v", ttl, now), "a lock in between: not recorded");
+        assert!(g.verify_if(g.generation(), "v", ttl, now));
+        g.clear();
+        assert!(!g.is_verified("v", now), "a lock ends it");
     }
 
     #[test]

@@ -971,6 +971,7 @@ export const ru: Record<string, string> = {
   "passkey.passwordHint": "{domain} просит Kokos подтвердить, что это вы. Введите пароль хранилища.",
   "passkey.wrongPassword": "Неверный пароль.",
   "passkey.gateHint": "Затем подтвердите через Touch ID или Windows Hello.",
+  "passkey.recentHint": "Пароль хранилища недавно введён, повторно вводить не нужно.",
   "passkey.betaHint": "Passkeys в Kokos — бета-версия. Оставьте себе другой способ входа на этот сайт.",
   "passkey.save": "Сохранить passkey",
   "passkey.signIn": "Войти",
