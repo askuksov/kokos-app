@@ -109,7 +109,18 @@ struct PromptsInner {
     /// The window came from the tray for a prompt and goes back there once no
     /// prompt is open.
     from_tray: bool,
+    /// Per rpId, when its recent Signal API calls changed a vault.
+    signal_changes: HashMap<String, VecDeque<Instant>>,
 }
+
+/// Most Signal API calls that change a vault, per rpId, per
+/// `SIGNAL_WINDOW`, across every connection and tab: a real site sends a few
+/// after a sign-in or a settings change; a page flipping its passkeys between
+/// hidden and shown would otherwise fill the activity log.
+const SIGNAL_CHANGES: usize = 20;
+const SIGNAL_WINDOW: Duration = Duration::from_secs(3600);
+/// Most rpIds tracked; the oldest goes first.
+const MAX_SIGNAL_SITES: usize = 256;
 
 /// Pending passkey prompts, each answered once (see `grants::Registry`, the
 /// same pattern for the other confirmations). The mutex is a leaf: nothing
@@ -158,6 +169,32 @@ impl Prompts {
         let Some(id) = cancel_id else { return false };
         // A poisoned registry cannot tell: treated as cancelled, nothing signs.
         self.inner.lock().map_or(true, |p| p.cancelled.iter().any(|c| c == id))
+    }
+
+    /// Whether `rp_id` may still change a vault through the Signal API now.
+    fn signal_allowed(&self, rp_id: &str, now: Instant) -> bool {
+        let Ok(mut p) = self.inner.lock() else { return false };
+        p.signal_changes.retain(|_, times| {
+            times.retain(|t| now.saturating_duration_since(*t) < SIGNAL_WINDOW);
+            !times.is_empty()
+        });
+        p.signal_changes.get(rp_id).is_none_or(|t| t.len() < SIGNAL_CHANGES)
+    }
+
+    /// Counts one Signal API call that changed a vault for `rp_id`.
+    fn note_signal_change(&self, rp_id: &str, now: Instant) {
+        let Ok(mut p) = self.inner.lock() else { return };
+        if !p.signal_changes.contains_key(rp_id) && p.signal_changes.len() >= MAX_SIGNAL_SITES {
+            let oldest = p
+                .signal_changes
+                .iter()
+                .min_by_key(|(_, t)| t.back().copied())
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                p.signal_changes.remove(&k);
+            }
+        }
+        p.signal_changes.entry(rp_id.to_string()).or_default().push_back(now);
     }
 
     fn epoch(&self) -> Option<u64> {
@@ -970,6 +1007,10 @@ pub fn signal(app: &tauri::AppHandle, req: &Request) -> Response {
         let site = site(p, str_of(p, "rpId"))?;
         let sig = signal_of(p)?;
         let rp_id = site.rp_id;
+        let prompts = &app.state::<crate::state::AppState>().nmh.passkeys;
+        if !prompts.signal_allowed(&rp_id, Instant::now()) {
+            return Err(fail(codes::DENIED, "too many passkey changes from this site"));
+        }
         let ids: Vec<String> = {
             let st = app.state::<crate::state::AppState>();
             let mut reg = st.sessions.lock().map_err(|_| fail(codes::LOCKED, "vault session is unavailable"))?;
@@ -1007,8 +1048,9 @@ pub fn signal(app: &tauri::AppHandle, req: &Request) -> Response {
             // Best effort, vault by vault: one that is locked, busy or fails
             // to save does not keep the signal from the others.
             let Ok(out) = out else { continue };
+            // One row per kind of change, however many passkeys it touched.
             for (n, event) in [(out.hidden, "passkey_hidden"), (out.restored, "passkey_restored"), (out.renamed, "passkey_renamed")] {
-                for _ in 0..n {
+                if n > 0 {
                     handlers::audit_event_in(app, &id, event, Some(&rp_id));
                 }
             }
@@ -1016,6 +1058,9 @@ pub fn signal(app: &tauri::AppHandle, req: &Request) -> Response {
                 changed = true;
                 let _ = app.emit("vault-changed", json!({ "vault_id": id }));
             }
+        }
+        if changed {
+            prompts.note_signal_change(&rp_id, Instant::now());
         }
         Ok(Response::ok(&req.id, json!({ "changed": changed })))
     };
@@ -1133,12 +1178,6 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     let Some(uv) = verify_user(view, &answer) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
-    // Approved and verified in the prompt: the site's grant starts now, as
-    // after a confirmed `get_secret`.
-    if prompted {
-        handlers::record_read_grant(app, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
-    }
-
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
     let (assertion, meta) = with_vault(app, &view.id, |v| {
         limits.check(app)?;
@@ -1159,6 +1198,13 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     })
     .map_err(after_approval)?;
 
+    // Approved, verified and signed: the site's grant starts now, as after a
+    // confirmed `get_secret`, unless a lock, a settings change or a cancel
+    // came in meanwhile (they clear grants; one minted after them would
+    // outlive them).
+    if prompted && limits.check(app).is_ok() {
+        handlers::record_read_grant(app, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
+    }
     handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
     Ok(Response::ok(
@@ -1286,6 +1332,32 @@ mod tests {
             p["passkeyId"] = bad;
             assert_eq!(get_args(&p).err().unwrap().0, codes::BAD_REQUEST);
         }
+    }
+
+    #[test]
+    fn signal_changes_are_budgeted_per_site() {
+        let p = Prompts::default();
+        let t0 = Instant::now();
+        for _ in 0..SIGNAL_CHANGES {
+            assert!(p.signal_allowed("example.com", t0));
+            p.note_signal_change("example.com", t0);
+        }
+        assert!(!p.signal_allowed("example.com", t0));
+        assert!(p.signal_allowed("other.example", t0), "another site has its own budget");
+        assert!(p.signal_allowed("example.com", t0 + SIGNAL_WINDOW), "the window passes");
+    }
+
+    #[test]
+    fn the_signal_budget_forgets_the_oldest_site_first() {
+        let p = Prompts::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_SIGNAL_SITES {
+            p.note_signal_change(&format!("s{i}.example"), t0 + Duration::from_millis(i as u64));
+        }
+        p.note_signal_change("new.example", t0 + Duration::from_secs(1));
+        let sites = p.inner.lock().unwrap().signal_changes.len();
+        assert_eq!(sites, MAX_SIGNAL_SITES);
+        assert!(!p.inner.lock().unwrap().signal_changes.contains_key("s0.example"));
     }
 
     #[test]
