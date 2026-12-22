@@ -23,12 +23,18 @@
 //! Algorithms: ES256 and EdDSA (Ed25519); a new passkey takes the first of
 //! them in the site's `pubKeyCredParams`. The PRF extension (`prf`) is
 //! answered from a secret every new passkey gets; passkeys made before it, or
-//! imported without one, answer with no PRF results.
+//! imported without one, answer with no PRF results. One secret serves every
+//! request, so PRF results are given only with user verification: a request
+//! with PRF inputs is handled as `userVerification: "required"` whatever the
+//! site asked, and a click alone never yields them.
 //!
 //! User verification (the UV flag): Touch ID or Windows Hello when the vault
 //! has it turned on (asked once the prompt is approved), else the vault
 //! password typed in the prompt when the site requires verification. A click
-//! alone is user presence only, UV = 0.
+//! alone is user presence only, UV = 0. Once the password was typed, the vault
+//! counts as verified for the confirmation session's length (`nmh_session_minutes`,
+//! `Grants::verify_if`): later requests that require verification do not ask
+//! it again until then, or until a lock or settings change ends it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Mutex};
@@ -382,6 +388,11 @@ struct PrfAsk {
 }
 
 impl PrfAsk {
+    /// The request asks for PRF results (not only whether PRF is enabled).
+    fn wants_results(&self) -> bool {
+        self.eval.is_some() || !self.by_credential.is_empty()
+    }
+
     /// The inputs for the passkey `credential_id`: its own entry of
     /// `evalByCredential`, else `eval`.
     fn inputs_for(&self, credential_id: &[u8]) -> Option<&pk::PrfInputs> {
@@ -524,6 +535,9 @@ enum UvMode {
     Gate,
     /// The vault password typed in the prompt: UV = 1.
     Password,
+    /// The vault password was typed in a passkey prompt recently (the
+    /// verification window is open): UV = 1 without asking again.
+    Recent,
     /// Verification is required and this vault cannot do it (it needs a key
     /// file, which the prompt does not take, and has no OS gate).
     Unavailable,
@@ -588,6 +602,8 @@ fn create_args(p: &Value) -> Result<CreateArgs, Fail> {
         n if n.is_empty() => site.rp_id.clone(),
         n => n,
     };
+    // PRF results need the user verified (see the module doc).
+    let uv = if prf.wants_results() { UvPolicy::Required } else { uv_policy(str_of(&sel, "userVerification")) };
     Ok(CreateArgs {
         rp_name,
         user_handle,
@@ -595,7 +611,7 @@ fn create_args(p: &Value) -> Result<CreateArgs, Fail> {
         user_display_name: name_of(&user, "displayName"),
         challenge,
         exclude: id_list(p, "excludeCredentials")?,
-        uv: uv_policy(str_of(&sel, "userVerification")),
+        uv,
         site,
         alg,
         prf,
@@ -618,7 +634,12 @@ const MAX_PASSKEY_ID_LEN: usize = 64;
 fn get_args(p: &Value) -> Result<GetArgs, Fail> {
     let challenge = b64_of(p, "challenge").ok_or_else(|| fail(codes::BAD_REQUEST, "challenge missing"))?;
     let prf = prf_ask(p)?;
-    Ok(GetArgs { prf, ..lookup_args(p, challenge)? })
+    let mut args = lookup_args(p, challenge)?;
+    // PRF results need the user verified (see the module doc).
+    if prf.wants_results() {
+        args.uv = UvPolicy::Required;
+    }
+    Ok(GetArgs { prf, ..args })
 }
 
 /// `get_args` without a challenge, for `passkey_probe`.
@@ -675,6 +696,7 @@ fn vault_views(app: &tauri::AppHandle, policy: UvPolicy) -> Result<Vec<VaultView
         return Err(fail(codes::NO_VAULT, "no vault is open"));
     }
     let gate_here = crate::gated_unlock::is_available();
+    let now = Instant::now();
     let views: Vec<VaultView> = choices
         .into_iter()
         .map(|VaultChoice { id, locked }| {
@@ -682,7 +704,10 @@ fn vault_views(app: &tauri::AppHandle, policy: UvPolicy) -> Result<Vec<VaultView
             let readable = !locked && states.iter().any(|(sid, s)| sid == &id && *s == VaultState::Open);
             let needs_keyfile = states.iter().zip(&keyfile).any(|((sid, _), k)| sid == &id && *k);
             let uv = if readable {
-                uv_mode(policy, gate_here && crate::gated_unlock::has(&id), needs_keyfile)
+                match uv_mode(policy, gate_here && crate::gated_unlock::has(&id), needs_keyfile) {
+                    UvMode::Password if st.nmh.grants.is_verified(&id, now) => UvMode::Recent,
+                    mode => mode,
+                }
             } else {
                 UvMode::Unavailable
             };
@@ -790,10 +815,13 @@ pub fn cancel(app: &tauri::AppHandle, req: &Request) -> Response {
 
 /// Whether the user is verified for `view`'s vault after an approved prompt:
 /// `Some(uv)`, or `None` when verification failed or was cancelled.
-fn verify_user(view: &VaultView, answer: &Answer) -> Option<bool> {
+/// `still_verified`: the vault's verification window is open now (checked
+/// again after the prompt, which may have outlasted it).
+fn verify_user(view: &VaultView, answer: &Answer, still_verified: bool) -> Option<bool> {
     match view.uv {
         UvMode::None => Some(false),
         UvMode::Password => answer.password_verified.then_some(true),
+        UvMode::Recent => still_verified.then_some(true),
         // The OS shows its own sheet; reading the gated copy is the check.
         UvMode::Gate => crate::gated_unlock::unlock(&view.id).ok().map(|pw| {
             drop(Zeroizing::new(pw));
@@ -807,6 +835,27 @@ fn denied(app: &tauri::AppHandle, req: &Request, vault_id: Option<&str>, rp_id: 
     let detail = format!("{}@{rp_id}", req.action);
     super::audit_denial(app, vault_id, &format!("confirm:{detail}"), &detail);
     Response::err(&req.id, codes::DENIED, "the passkey request was not approved")
+}
+
+/// Whether `vault_id`'s verification window is open now.
+fn recently_verified(app: &tauri::AppHandle, vault_id: &str) -> bool {
+    app.state::<crate::state::AppState>().nmh.grants.is_verified(vault_id, Instant::now())
+}
+
+/// After a request signed with the vault password typed in its prompt: the
+/// vault counts as verified for the session length, unless a lock, a settings
+/// change or a cancel came in meanwhile (`Limits::check`, and the grant
+/// generation read when the request came in).
+fn note_verified(app: &tauri::AppHandle, limits: &Limits, view: &VaultView) {
+    if view.uv != UvMode::Password || limits.check(app).is_err() {
+        return;
+    }
+    let (_, minutes) = handlers::confirm_mode(app);
+    let ttl = Duration::from_secs(u64::from(minutes) * 60);
+    app.state::<crate::state::AppState>()
+        .nmh
+        .grants
+        .verify_if(limits.grant_generation, &view.id, ttl, Instant::now());
 }
 
 /// Borrows `vault_id`'s open vault for a write, runs `f`, and gives it back.
@@ -917,14 +966,15 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
             return Ok(denied(app, req, Some(&view.id), &rp_id));
         }
     }
-    let Some(uv) = verify_user(view, &answer) else {
+    let Some(uv) = verify_user(view, &answer, recently_verified(app, &view.id)) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
 
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
     let reg = pk::make_credential(caller, &rp_id, &args.challenge, args.alg, uv).map_err(rp_error)?;
-    // Results at creation, when the page asked for them (WebAuthn level 3).
-    let prf_results = args.prf.eval.as_ref().map(|i| pk::prf_results(&reg.prf_secret, i));
+    // Results at creation, when the page asked for them (WebAuthn level 3),
+    // and only for a verified user.
+    let prf_results = args.prf.eval.as_ref().filter(|_| uv).map(|i| pk::prf_results(&reg.prf_secret, i));
     let now = kokos_core::db::now_unix();
     let new_key = store::NewPasskey {
         credential_id: reg.credential_id.clone(),
@@ -974,6 +1024,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
     })
     .map_err(after_approval)?;
 
+    note_verified(app, &limits, view);
     handlers::audit_event_in(app, &view.id, "passkey_created", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
     let mut out = json!({
@@ -1249,7 +1300,7 @@ fn granted_pick(
 ) -> Option<Answer> {
     let [only] = found else { return None };
     let view = views.iter().find(|v| v.id == only.vault_id && !v.locked)?;
-    if !matches!(view.uv, UvMode::None | UvMode::Gate) {
+    if !matches!(view.uv, UvMode::None | UvMode::Gate | UvMode::Recent) {
         return None;
     }
     handlers::read_granted(app, "passkey_get", &view.id, ext_origin, domain).then(|| Answer {
@@ -1304,7 +1355,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     let Some((view, passkey_id)) = picked else {
         return Ok(denied(app, req, Some(&default_vault), &rp_id));
     };
-    let Some(uv) = verify_user(view, &answer) else {
+    let Some(uv) = verify_user(view, &answer, recently_verified(app, &view.id)) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
@@ -1321,8 +1372,10 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
             .ok_or_else(|| fail(NO_CREDENTIAL, "the passkey is gone"))?;
         let assertion =
             pk::get_assertion(caller, &rp_id, &args.challenge, meta.algorithm, &key, uv).map_err(rp_error)?;
-        // A passkey without a PRF secret answers with no results.
-        let prf_results = match args.prf.inputs_for(&meta.credential_id) {
+        // A passkey without a PRF secret answers with no results, and so does
+        // any sign-in without user verification (never reached: PRF inputs
+        // make it required).
+        let prf_results = match args.prf.inputs_for(&meta.credential_id).filter(|_| uv) {
             Some(inputs) => store::prf_secret(&v.conn, passkey_id)
                 .map_err(unreadable)?
                 .map(|secret| pk::prf_results(&secret, inputs)),
@@ -1342,6 +1395,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     if prompted && limits.check(app).is_ok() {
         handlers::record_read_grant(app, limits.grant_generation, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
     }
+    note_verified(app, &limits, view);
     handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
     let mut out = json!({
@@ -1428,11 +1482,14 @@ mod tests {
     fn prf_inputs_are_read_and_checked() {
         let mut p = create_payload();
         p["prf"] = json!({});
+        p["authenticatorSelection"] = json!({ "userVerification": "discouraged" });
         let a = create_args(&p).unwrap();
         assert!(a.prf.requested && a.prf.eval.is_none(), "prf: {{}} asks whether PRF is enabled");
+        assert_eq!(a.uv, UvPolicy::Discouraged, "no inputs: the site's own policy");
         p["prf"] = json!({ "eval": { "first": "AQID", "second": "BAUG" } });
         let a = create_args(&p).unwrap();
         assert_eq!(a.prf.eval, Some(pk::PrfInputs { first: vec![1, 2, 3], second: Some(vec![4, 5, 6]) }));
+        assert_eq!(a.uv, UvPolicy::Required, "PRF results need the user verified");
         p["prf"] = json!({ "evalByCredential": { "AAEC": { "first": "AQID" } } });
         assert_eq!(create_args(&p).err().unwrap().0, codes::BAD_REQUEST, "evalByCredential is for sign-ins");
         p["prf"] = json!({ "eval": { "first": pk::b64u(&vec![0u8; pk::MAX_PRF_INPUT_LEN + 1]) } });
@@ -1444,6 +1501,12 @@ mod tests {
             p["prf"] = prf;
             get_args(&p).map(|a| a.prf).map_err(|e| e.0)
         };
+        let mut p = base.clone();
+        p["userVerification"] = json!("discouraged");
+        p["prf"] = json!({ "evalByCredential": { "AAEC": { "first": "BAUG" } } });
+        assert_eq!(get_args(&p).unwrap().uv, UvPolicy::Required, "PRF results need the user verified");
+        p["prf"] = json!({});
+        assert_eq!(get_args(&p).unwrap().uv, UvPolicy::Discouraged);
         let ask = get(json!({ "eval": { "first": "AQID" }, "evalByCredential": { "AAEC": { "first": "BAUG" } } })).unwrap();
         assert_eq!(ask.inputs_for(&[0, 1, 2]).unwrap().first, vec![4, 5, 6], "the passkey's own inputs first");
         assert_eq!(ask.inputs_for(&[9]).unwrap().first, vec![1, 2, 3], "else eval");
@@ -1615,10 +1678,14 @@ mod tests {
         let view = |uv| VaultView { id: "v".into(), locked: false, uv };
         let unverified = Answer { allowed: true, ..Default::default() };
         let verified = Answer { allowed: true, password_verified: true, ..Default::default() };
-        assert_eq!(verify_user(&view(UvMode::None), &unverified), Some(false));
-        assert_eq!(verify_user(&view(UvMode::Password), &unverified), None);
-        assert_eq!(verify_user(&view(UvMode::Password), &verified), Some(true));
-        assert_eq!(verify_user(&view(UvMode::Unavailable), &verified), None);
+        assert_eq!(verify_user(&view(UvMode::None), &unverified, false), Some(false));
+        assert_eq!(verify_user(&view(UvMode::Password), &unverified, false), None);
+        assert_eq!(verify_user(&view(UvMode::Password), &unverified, true), None, "the window never stands in for a password asked");
+        assert_eq!(verify_user(&view(UvMode::Password), &verified, false), Some(true));
+        assert_eq!(verify_user(&view(UvMode::Unavailable), &verified, true), None);
+        // A recent verification counts only while its window is still open.
+        assert_eq!(verify_user(&view(UvMode::Recent), &unverified, true), Some(true));
+        assert_eq!(verify_user(&view(UvMode::Recent), &verified, false), None);
     }
 
     #[test]
