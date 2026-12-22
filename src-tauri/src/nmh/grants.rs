@@ -200,26 +200,64 @@ impl Default for Registry {
 /// directly — bypassing `domain_for` / `active_id` — MUST reproduce the same
 /// derivation itself, or e.g. `"Example.com"` and `"example.com."` will be
 /// treated as two unrelated sites instead of the one grant a user approved.
+///
+/// GENERATION: `clear` also moves a counter, under the same mutex as the map.
+/// A request reads it before it asks the human (`generation`) and mints its
+/// grant with `allow_if`, which inserts only if no `clear` ran in between: a
+/// lock, close or settings change while the prompt was open (or while the
+/// passkey signed) must not be followed by a grant minted from the answer
+/// given before it.
 pub struct Grants {
-    until: Mutex<HashMap<(String, String, String), Instant>>,
+    inner: Mutex<GrantsInner>,
+}
+
+#[derive(Default)]
+struct GrantsInner {
+    until: HashMap<(String, String, String), Instant>,
+    generation: u64,
 }
 
 impl Grants {
     pub fn new() -> Self {
         Self {
-            until: Mutex::new(HashMap::new()),
+            inner: Mutex::new(GrantsInner::default()),
         }
+    }
+
+    /// The current generation, to pass to `allow_if` later. A poisoned
+    /// mutex reads as `u64::MAX`, which `allow_if` never matches.
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().map(|g| g.generation).unwrap_or(u64::MAX)
     }
 
     /// Inserts or overwrites the grant for `(vault_id, origin, domain)`,
     /// expiring at `now + ttl`.
     pub fn allow(&self, vault_id: &str, origin: &str, domain: &str, ttl: Duration, now: Instant) {
-        if let Ok(mut until) = self.until.lock() {
-            until.insert(
+        if let Ok(mut g) = self.inner.lock() {
+            g.until.insert(
                 (vault_id.to_string(), origin.to_string(), domain.to_string()),
                 now + ttl,
             );
         }
+    }
+
+    /// `allow`, only if no `clear` ran since `generation` was read. Returns
+    /// whether the grant was minted.
+    pub fn allow_if(
+        &self,
+        generation: u64,
+        vault_id: &str,
+        origin: &str,
+        domain: &str,
+        ttl: Duration,
+        now: Instant,
+    ) -> bool {
+        let Ok(mut g) = self.inner.lock() else { return false };
+        if g.generation != generation {
+            return false;
+        }
+        g.until.insert((vault_id.to_string(), origin.to_string(), domain.to_string()), now + ttl);
+        true
     }
 
     /// True only when a deadline exists for `(origin, domain)` and `now` is
@@ -228,19 +266,20 @@ impl Grants {
     /// the lock, so the map cannot grow unboundedly across a long-lived
     /// session with many distinct sites.
     pub fn is_granted(&self, vault_id: &str, origin: &str, domain: &str, now: Instant) -> bool {
-        let mut until = match self.until.lock() {
+        let mut g = match self.inner.lock() {
             Err(_) => return false,
             Ok(g) => g,
         };
-        until.retain(|_, deadline| *deadline > now);
-        until.contains_key(&(vault_id.to_string(), origin.to_string(), domain.to_string()))
+        g.until.retain(|_, deadline| *deadline > now);
+        g.until.contains_key(&(vault_id.to_string(), origin.to_string(), domain.to_string()))
     }
 
-    /// Empties the map (lock / close / integration off / confirm-mode
-    /// change).
+    /// Empties the map and moves the generation (lock / close / integration
+    /// off / confirm-mode change).
     pub fn clear(&self) {
-        if let Ok(mut until) = self.until.lock() {
-            until.clear();
+        if let Ok(mut g) = self.inner.lock() {
+            g.until.clear();
+            g.generation = g.generation.wrapping_add(1);
         }
     }
 }
@@ -689,6 +728,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn allow_if_mints_nothing_after_a_clear() {
+        let g = Grants::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let before = g.generation();
+        assert!(g.allow_if(before, "v", "o", "example.com", ttl, now));
+        assert!(g.is_granted("v", "o", "example.com", now));
+        g.clear();
+        assert!(!g.allow_if(before, "v", "o", "example.com", ttl, now), "a lock came in after the prompt opened");
+        assert!(!g.is_granted("v", "o", "example.com", now));
+        assert!(g.allow_if(g.generation(), "v", "o", "example.com", ttl, now));
     }
 
     #[test]
