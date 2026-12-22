@@ -107,17 +107,23 @@ with **Copy to vault** (the passkey then works from both vaults).
 ## Import and export
 
 - **Bitwarden** (unencrypted `.json` export): passkeys come with their logins.
-- **KeePassXC** (`.kdbx`): passkeys come with their entries.
+- **KeePassXC** (`.kdbx`): passkeys come with their entries, ES256 and EdDSA
+  alike.
 - **1Password** and **Proton Pass**: their exports do not carry passkeys Kokos
   can use; the import report says how many were left behind. Keep them in the
   other app until you have set up another way to sign in.
-- **Kokos JSON export** includes passkeys, with their private keys in plain
-  text like your passwords. Treat the file accordingly.
+- **Kokos JSON export** includes passkeys, with their private keys and PRF
+  secrets in plain text like your passwords. Treat the file accordingly.
 
 ## Limitations
 
-- Only ES256 passkeys (the kind almost every site uses). Sites that require
-  a security key, or a certified authenticator, keep using the browser.
+- ES256 and EdDSA passkeys, whichever the site prefers (RS256 is not made).
+  Sites that require a security key, or a certified authenticator, keep
+  using the browser.
+- Sites that encrypt your data with a passkey (the WebAuthn PRF extension)
+  work with passkeys Kokos makes from this version on. Passkeys made by
+  Kokos 0.5.0 or imported from another app have no PRF secret: sign-in works,
+  but such a site sees that PRF is not available.
 - Only the page itself, not frames from other sites embedded in it.
 - In the account field, Kokos's passkeys appear in the Kokos list (the key
   icon), not inside the browser's own autofill drop-down. With the field icons

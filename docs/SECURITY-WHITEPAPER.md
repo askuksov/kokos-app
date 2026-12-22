@@ -54,7 +54,8 @@ treated as untrusted: every command it sends is checked again in Rust.
 | Vault encryption | XChaCha20-Poly1305 (AEAD) | 256-bit key, a fresh random 192-bit nonce on every save and every password change; a nonce is never reused or derived |
 | Breach check | SHA-1, k-anonymity | Only the first 5 hex characters of the hash leave the device (section 7) |
 | Search index sealing | XChaCha20-Poly1305 | Under a subkey derived from the vault key with a separate label |
-| Passkeys (beta) | ECDSA P-256 with SHA-256 (WebAuthn ES256) | One fresh key pair per passkey; the private key is stored in the encrypted vault and used only inside the app |
+| Passkeys (beta) | ECDSA P-256 with SHA-256 (WebAuthn ES256) or Ed25519 (WebAuthn EdDSA), whichever the site lists first | One fresh key pair per passkey; the private key is stored in the encrypted vault and used only inside the app |
+| Passkey PRF (beta) | HMAC-SHA-256 over the WebAuthn PRF salt | A random 256-bit secret per new passkey, stored in the encrypted vault; the site receives only the HMAC results for its own inputs |
 
 Both the key derivation and the encryption are checked against independently
 generated reference vectors, so a silent change of algorithm or parameters
@@ -172,9 +173,10 @@ browser extension  →  native-messaging host  →  local socket or pipe  →  K
   get a signature for another site. When the site asks Kokos to verify you,
   the app uses Touch ID or Windows Hello if the vault has it, otherwise your
   vault password typed in the prompt. The private key never leaves the app:
-  the extension and the page receive only signatures. Cross-origin frames,
-  security-key requests and algorithms other than ES256 are left to the
-  browser's own passkeys.
+  the extension and the page receive only signatures, and, when the site asks
+  through the PRF extension, keys derived from the passkey's own secret for
+  that site. Cross-origin frames, security-key requests and algorithms other
+  than ES256 and EdDSA are left to the browser's own passkeys.
 - **What the extension keeps.** Only non-secret preferences: the sites you
   enabled, the sites where you turned off save offers or the icon, whether
   passkeys are on, and your data consent choice. No password, username or other secret is written to the
