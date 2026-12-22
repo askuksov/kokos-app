@@ -4,7 +4,7 @@
 //! implementation writes `INSERT INTO entries_fts (id, ...)`, so renaming
 //! it to `entry_id` would silently break its search.
 
-pub const SCHEMA_VERSION: &str = "11";
+pub const SCHEMA_VERSION: &str = "12";
 
 pub const TARGET_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS folders (
@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS entry_passkeys (
   prf_secret        BLOB,
   created_at        INTEGER NOT NULL,
   last_used_at      INTEGER,
+  hidden_at         INTEGER,
   UNIQUE (rp_id, credential_id)
 );
 CREATE INDEX IF NOT EXISTS idx_entry_passkeys_rp ON entry_passkeys(rp_id);

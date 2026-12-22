@@ -400,6 +400,7 @@ fn kpex_passkey(e: &KdbxEntry) -> Option<crate::passkey::store::NewPasskey> {
         private_key: zeroize::Zeroizing::new(key),
         discoverable: true,
         created_at: None,
+        hidden_at: None,
     })
 }
 

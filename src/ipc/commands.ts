@@ -193,6 +193,7 @@ export const downloadAttachment = (id: string, path: string, vaultId?: string) =
 export const listEntryPasskeys = (entryId: string, vaultId?: string) =>
   invoke<PasskeyInfo[]>("list_entry_passkeys", { entryId, vaultId });
 export const deletePasskey = (id: string, vaultId?: string) => invoke<void>("delete_passkey", { id, vaultId });
+export const restorePasskey = (id: string, vaultId?: string) => invoke<void>("restore_passkey", { id, vaultId });
 export const deleteAttachment = (id: string, vaultId?: string) =>
   invoke<void>("delete_attachment", { id, vaultId });
 export const readAttachmentBytes = (id: string, vaultId?: string) =>
@@ -353,7 +354,8 @@ export const nmhPasskeyReply = (
   vaultId: string | null = null,
   choice: string | null = null,
   password: string | null = null,
-) => invoke<void>("nmh_passkey_reply", { reqId, allowed, vaultId, choice, password });
+  remember = false,
+) => invoke<void>("nmh_passkey_reply", { reqId, allowed, vaultId, choice, password, remember });
 
 export const nmhUnlockReply = (reqId: string, unlocked: boolean) =>
   invoke<void>("nmh_unlock_reply", { reqId, unlocked });

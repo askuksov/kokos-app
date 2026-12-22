@@ -1,5 +1,7 @@
 //! Passkeys for the browser extension: `passkey_create` and `passkey_get`,
-//! plus `passkey_cancel`, which takes one of them back.
+//! plus `passkey_cancel`, which takes one of them back, `passkey_list` for the
+//! passkeys offered in the page's username field (conditional UI), and
+//! `passkey_signal` for the WebAuthn Signal API.
 //!
 //! The page origin is `payload.origin`, which the extension background sets
 //! from the browser's `sender.origin`; the page never chooses it. Everything
@@ -7,8 +9,12 @@
 //! `kokos_core::passkey`: the rpId must belong to that origin,
 //! `clientDataJSON` is built from it, and cross-origin frames are refused.
 //!
-//! Nothing is signed without the human: every registration and every sign-in
-//! shows the passkey prompt (`nmh-passkey-request`) and waits for its answer.
+//! Nothing is signed without the human: every registration shows the passkey
+//! prompt (`nmh-passkey-request`) and waits for its answer, and so does every
+//! sign-in unless the extension's confirmation mode covers it (a site
+//! remembered for this session or for good, or "trust the extension"), as for
+//! `get_secret`. Even then the user picked Kokos in the page, and Touch ID or
+//! the vault password is still asked where the site requires verification.
 //! A sign-in with no matching passkey answers `no_credential` at once, with
 //! no prompt, so the extension can hand the request to the browser's own
 //! WebAuthn. `passkey_probe` answers the same question without signing
@@ -80,6 +86,9 @@ pub struct Answer {
     /// login). `passkey_get`: the passkey to sign with.
     pub choice: Option<String>,
     pub password_verified: bool,
+    /// "Remember this site" was ticked (sign-ins only); the confirmation mode
+    /// decides what it means (`handlers::record_read_grant`).
+    pub remember: bool,
     /// The extension took the request back: not a denial by the user.
     pub cancelled: bool,
 }
@@ -445,7 +454,12 @@ struct GetArgs {
     challenge: Vec<u8>,
     allow: Vec<Vec<u8>>,
     uv: UvPolicy,
+    /// The passkey the user already picked in the page (conditional UI).
+    passkey_id: Option<String>,
 }
+
+/// Longest passkey id read; Kokos makes UUIDs.
+const MAX_PASSKEY_ID_LEN: usize = 64;
 
 fn get_args(p: &Value) -> Result<GetArgs, Fail> {
     let challenge = b64_of(p, "challenge").ok_or_else(|| fail(codes::BAD_REQUEST, "challenge missing"))?;
@@ -461,7 +475,12 @@ fn lookup_args(p: &Value, challenge: Vec<u8>) -> Result<GetArgs, Fail> {
     if listed && allow.is_empty() {
         return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
     }
-    Ok(GetArgs { site, challenge, allow, uv: uv_policy(str_of(p, "userVerification")) })
+    let passkey_id = match p.get("passkeyId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() && id.len() <= MAX_PASSKEY_ID_LEN => Some(id.clone()),
+        Some(_) => return Err(fail(codes::BAD_REQUEST, "passkeyId must be a passkey id")),
+    };
+    Ok(GetArgs { site, challenge, allow, uv: uv_policy(str_of(p, "userVerification")), passkey_id })
 }
 
 /// One open vault as the prompt offers it.
@@ -754,6 +773,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
         private_key: Zeroizing::new(reg.private_key.to_vec()),
         discoverable: true,
         created_at: None,
+        hidden_at: None,
     };
     let choice = answer.choice.clone();
     with_vault(app, &view.id, |v| {
@@ -820,8 +840,8 @@ struct PasskeyOption {
 /// `passkey_get`: signs the site's challenge with a stored passkey, after the
 /// prompt. No matching passkey in any unlocked vault answers `no_credential`
 /// without a prompt.
-pub fn get(app: &tauri::AppHandle, req: &Request) -> Response {
-    match get_inner(app, req) {
+pub fn get(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Response {
+    match get_inner(app, req, ext_origin) {
         Ok(r) => r,
         Err((code, msg)) => Response::err(&req.id, code, &msg),
     }
@@ -851,6 +871,157 @@ pub fn probe(app: &tauri::AppHandle, req: &Request) -> Response {
     run().unwrap_or_else(|(code, msg)| Response::err(&req.id, code, &msg))
 }
 
+/// `passkey_list { origin, rpId?, allowCredentials?, userVerification? }`:
+/// the passkeys Kokos could sign in with on this site, by name only (no key,
+/// no credential id), for the page's username field (conditional UI). No
+/// prompt: the user picks one there, and `passkey_get` with its `passkeyId`
+/// then asks as usual. `locked` and `no_vault` mean the same as for
+/// `passkey_probe`; an empty list is not an error.
+pub fn list(app: &tauri::AppHandle, req: &Request) -> Response {
+    let run = || -> Result<Response, Fail> {
+        let args = lookup_args(&req.payload, Vec::new())?;
+        let views = vault_views(app, args.uv)?;
+        let found = matching_passkeys(app, &views, &args)?;
+        let passkeys: Vec<Value> = found
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "userName": p.user_name,
+                    "userDisplayName": p.user_display_name,
+                    "title": p.entry_title,
+                })
+            })
+            .collect();
+        Ok(Response::ok(&req.id, json!({ "rpId": args.site.rp_id, "passkeys": passkeys })))
+    };
+    run().unwrap_or_else(|(code, msg)| Response::err(&req.id, code, &msg))
+}
+
+/// Most credential ids read from one `signalAllAcceptedCredentials`.
+const MAX_ACCEPTED: usize = 1000;
+
+/// What a site told Kokos through the WebAuthn Signal API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Signal {
+    /// `signalUnknownCredential`: hide this passkey.
+    Unknown { credential_id: Vec<u8> },
+    /// `signalAllAcceptedCredentials`: the account's passkeys the site still
+    /// knows; the others are hidden, listed hidden ones come back.
+    Accepted { user_handle: Vec<u8>, accepted: Vec<Vec<u8>> },
+    /// `signalCurrentUserDetails`: the account's names.
+    Details { user_handle: Vec<u8>, name: String, display_name: String },
+}
+
+fn user_handle_of(p: &Value) -> Result<Vec<u8>, Fail> {
+    b64_of(p, "userId")
+        .filter(|h| !h.is_empty() && h.len() <= store::MAX_USER_HANDLE_LEN)
+        .ok_or_else(|| fail(codes::BAD_REQUEST, "userId missing or too long"))
+}
+
+fn signal_of(p: &Value) -> Result<Signal, Fail> {
+    match str_of(p, "kind") {
+        Some("unknown") => {
+            let credential_id = b64_of(p, "credentialId")
+                .filter(|c| !c.is_empty() && c.len() <= pk::MAX_CREDENTIAL_ID_LEN)
+                .ok_or_else(|| fail(codes::BAD_REQUEST, "credentialId missing or too long"))?;
+            Ok(Signal::Unknown { credential_id })
+        }
+        Some("accepted") => {
+            let user_handle = user_handle_of(p)?;
+            let list = p
+                .get("allAcceptedCredentialIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| fail(codes::BAD_REQUEST, "allAcceptedCredentialIds must be a list"))?;
+            if list.len() > MAX_ACCEPTED {
+                return Err(fail(codes::BAD_REQUEST, "too many credential ids"));
+            }
+            // An id that does not decode cannot be one of ours; it is not
+            // dropped silently, though: the whole signal is refused, so a
+            // malformed list never hides a passkey the site meant to keep.
+            let accepted = list
+                .iter()
+                .map(|v| v.as_str().and_then(pk::from_b64u))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| fail(codes::BAD_REQUEST, "a credential id is not base64url"))?;
+            Ok(Signal::Accepted { user_handle, accepted })
+        }
+        Some("details") => {
+            let user_handle = user_handle_of(p)?;
+            Ok(Signal::Details {
+                user_handle,
+                name: name_of(p, "name"),
+                display_name: name_of(p, "displayName"),
+            })
+        }
+        _ => Err(fail(codes::BAD_REQUEST, "unknown signal")),
+    }
+}
+
+/// `passkey_signal { origin, rpId, kind, … }`: the WebAuthn Signal API. The
+/// site can only speak for its own rpId (checked against the browser-set
+/// origin like every other passkey request), and it can only hide, bring
+/// back, or rename its own passkeys: nothing is deleted, nothing signed. No
+/// prompt, as with the browser's own passkey manager; each change is in the
+/// activity log. Vaults that are locked are left alone. Answers `{ changed }`.
+pub fn signal(app: &tauri::AppHandle, req: &Request) -> Response {
+    let run = || -> Result<Response, Fail> {
+        let p = &req.payload;
+        let site = site(p, str_of(p, "rpId"))?;
+        let sig = signal_of(p)?;
+        let rp_id = site.rp_id;
+        let ids: Vec<String> = {
+            let st = app.state::<crate::state::AppState>();
+            let mut reg = st.sessions.lock().map_err(|_| fail(codes::LOCKED, "vault session is unavailable"))?;
+            handlers::vault_states(&mut reg)
+                .into_iter()
+                .filter(|(_, s)| *s == VaultState::Open)
+                .map(|(id, _)| id)
+                .collect()
+        };
+        if ids.is_empty() {
+            return Err(fail(codes::LOCKED, "vault is locked"));
+        }
+        let mut changed = false;
+        for id in ids {
+            let now = kokos_core::db::now_unix();
+            // Most signals change nothing; a vault is saved only when one did.
+            // A failed save leaves the change in memory, saved with the next
+            // write: hiding and renaming are safe to keep.
+            let out = with_vault(app, &id, |v| {
+                let out = match &sig {
+                    Signal::Unknown { credential_id } => store::hide_unknown(&v.conn, &rp_id, credential_id, now),
+                    Signal::Accepted { user_handle, accepted } => {
+                        store::sync_accepted(&v.conn, &rp_id, user_handle, accepted, now)
+                    }
+                    Signal::Details { user_handle, name, display_name } => {
+                        store::update_user_details(&v.conn, &rp_id, user_handle, name, display_name)
+                    }
+                }
+                .map_err(|_| fail(codes::INTERNAL, "failed to update the vault"))?;
+                if out.changed() {
+                    kokos_core::vault::save(v).map_err(|_| fail(codes::INTERNAL, "failed to save the vault"))?;
+                }
+                Ok(out)
+            });
+            // Best effort, vault by vault: one that is locked, busy or fails
+            // to save does not keep the signal from the others.
+            let Ok(out) = out else { continue };
+            for (n, event) in [(out.hidden, "passkey_hidden"), (out.restored, "passkey_restored"), (out.renamed, "passkey_renamed")] {
+                for _ in 0..n {
+                    handlers::audit_event_in(app, &id, event, Some(&rp_id));
+                }
+            }
+            if out.changed() {
+                changed = true;
+                let _ = app.emit("vault-changed", json!({ "vault_id": id }));
+            }
+        }
+        Ok(Response::ok(&req.id, json!({ "changed": changed })))
+    };
+    run().unwrap_or_else(|(code, msg)| Response::err(&req.id, code, &msg))
+}
+
 /// The passkeys for `args` in the vaults that can verify the user, at most
 /// `MAX_SHOWN`, in vault order.
 fn matching_passkeys(app: &tauri::AppHandle, views: &[VaultView], args: &GetArgs) -> Result<Vec<PasskeyOption>, Fail> {
@@ -865,6 +1036,9 @@ fn matching_passkeys(app: &tauri::AppHandle, views: &[VaultView], args: &GetArgs
             for m in store::matching(&v.conn, rp_id, &args.allow).map_err(read)? {
                 if found.len() >= MAX_SHOWN {
                     break;
+                }
+                if args.passkey_id.as_deref().is_some_and(|id| id != m.id) {
+                    continue;
                 }
                 let entry_title: String = v
                     .conn
@@ -884,7 +1058,35 @@ fn matching_passkeys(app: &tauri::AppHandle, views: &[VaultView], args: &GetArgs
     Ok(found)
 }
 
-fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
+/// The answer a grant gives without a prompt: only when exactly one passkey
+/// matches (or the user picked it in the page) and its vault verifies the user
+/// without the prompt (UV none, or Touch ID / Windows Hello afterwards). A
+/// site that requires verification from a vault without either still gets the
+/// prompt, which asks for the vault password. User presence is then the
+/// user's trusted click in the page: on the "Kokos / another device" card or
+/// on a passkey in the account field's list; the extension sends no
+/// `passkey_get` without one, and a page cannot reach the app any other way.
+fn granted_pick(
+    app: &tauri::AppHandle,
+    views: &[VaultView],
+    found: &[PasskeyOption],
+    ext_origin: &str,
+    domain: &str,
+) -> Option<Answer> {
+    let [only] = found else { return None };
+    let view = views.iter().find(|v| v.id == only.vault_id && !v.locked)?;
+    if !matches!(view.uv, UvMode::None | UvMode::Gate) {
+        return None;
+    }
+    handlers::read_granted(app, "passkey_get", &view.id, ext_origin, domain).then(|| Answer {
+        allowed: true,
+        vault_id: Some(view.id.clone()),
+        choice: Some(only.id.clone()),
+        ..Default::default()
+    })
+}
+
+fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<Response, Fail> {
     let limits = Limits::of(app, &req.payload);
     let args = get_args(&req.payload)?;
     let views = vault_views(app, args.uv)?;
@@ -894,18 +1096,31 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
         return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
     };
     let default_vault = first.vault_id.clone();
+    // The grant is the site's, as for `get_secret`: one permission covers its
+    // passwords and its passkeys.
+    let domain = handlers::domain_for(Some(&args.site.origin), None);
 
-    let answer = ask(
-        app,
-        &limits,
-        json!({
-            "kind": "get",
-            "rp_id": rp_id,
-            "vaults": views,
-            "default_vault": default_vault,
-            "passkeys": found,
-        }),
-    )?;
+    let (answer, prompted) = match granted_pick(app, &views, &found, ext_origin, &domain) {
+        Some(answer) => (answer, false),
+        None => {
+            let (mode, minutes) = handlers::confirm_mode(app);
+            let answer = ask(
+                app,
+                &limits,
+                json!({
+                    "kind": "get",
+                    "rp_id": rp_id,
+                    "vaults": views,
+                    "default_vault": default_vault,
+                    "passkeys": found,
+                    "mode": mode,
+                    "session_minutes": minutes,
+                    "domain": domain,
+                }),
+            )?;
+            (answer, true)
+        }
+    };
     let picked = answer
         .allowed
         .then(|| picked_vault(&views, &answer))
@@ -918,6 +1133,11 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
     let Some(uv) = verify_user(view, &answer) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
+    // Approved and verified in the prompt: the site's grant starts now, as
+    // after a confirmed `get_secret`.
+    if prompted {
+        handlers::record_read_grant(app, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
+    }
 
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
     let (assertion, meta) = with_vault(app, &view.id, |v| {
@@ -925,7 +1145,8 @@ fn get_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
         let unreadable = |_| fail(codes::INTERNAL, "failed to read the vault");
         let meta = store::get(&v.conn, passkey_id)
             .map_err(unreadable)?
-            .filter(|m| m.rp_id == rp_id)
+            // Hidden by the site while the prompt was open: not used.
+            .filter(|m| m.rp_id == rp_id && m.hidden_at.is_none())
             .ok_or_else(|| fail(NO_CREDENTIAL, "the passkey is gone"))?;
         let key = store::private_key(&v.conn, passkey_id)
             .map_err(unreadable)?
@@ -1050,6 +1271,53 @@ mod tests {
         assert_eq!(get_args(&long).unwrap().allow.len(), 200, "the whole list is read");
         let bad = json!({ "origin": "https://example.com", "challenge": "AQID", "allowCredentials": "x" });
         assert_eq!(get_args(&bad).err().unwrap().0, codes::BAD_REQUEST);
+    }
+
+    #[test]
+    fn get_args_reads_the_picked_passkey() {
+        let base = json!({ "origin": "https://example.com", "challenge": "AQID" });
+        assert_eq!(get_args(&base).unwrap().passkey_id, None);
+        let mut p = base.clone();
+        p["passkeyId"] = json!("pk-1");
+        assert_eq!(get_args(&p).unwrap().passkey_id.as_deref(), Some("pk-1"));
+        p["passkeyId"] = json!(null);
+        assert_eq!(get_args(&p).unwrap().passkey_id, None);
+        for bad in [json!(""), json!(7), json!("x".repeat(MAX_PASSKEY_ID_LEN + 1))] {
+            p["passkeyId"] = bad;
+            assert_eq!(get_args(&p).err().unwrap().0, codes::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn signal_of_reads_the_three_signals() {
+        let s = signal_of(&json!({ "kind": "unknown", "credentialId": "AAEC" })).unwrap();
+        assert_eq!(s, Signal::Unknown { credential_id: vec![0, 1, 2] });
+        let s = signal_of(&json!({ "kind": "accepted", "userId": "AQID", "allAcceptedCredentialIds": ["AAEC", "BA"] })).unwrap();
+        assert_eq!(s, Signal::Accepted { user_handle: vec![1, 2, 3], accepted: vec![vec![0, 1, 2], vec![4]] });
+        let s = signal_of(&json!({ "kind": "accepted", "userId": "AQID", "allAcceptedCredentialIds": [] })).unwrap();
+        assert_eq!(s, Signal::Accepted { user_handle: vec![1, 2, 3], accepted: vec![] });
+        let s = signal_of(&json!({ "kind": "details", "userId": "AQID", "name": " q@example.com ", "displayName": "Q" })).unwrap();
+        assert_eq!(s, Signal::Details { user_handle: vec![1, 2, 3], name: "q@example.com".into(), display_name: "Q".into() });
+    }
+
+    #[test]
+    fn signal_of_refuses_malformed_signals() {
+        let bad = [
+            json!({ "kind": "erase" }),
+            json!({ "kind": "unknown" }),
+            json!({ "kind": "unknown", "credentialId": "" }),
+            json!({ "kind": "accepted", "allAcceptedCredentialIds": [] }),
+            json!({ "kind": "accepted", "userId": "AQID" }),
+            json!({ "kind": "accepted", "userId": "AQID", "allAcceptedCredentialIds": ["AAEC", "+/"] }),
+            json!({ "kind": "accepted", "userId": "AQID", "allAcceptedCredentialIds": [7] }),
+            json!({ "kind": "details", "userId": pk::b64u(&[0u8; 65]) }),
+        ];
+        for p in bad {
+            assert_eq!(signal_of(&p).err().unwrap().0, codes::BAD_REQUEST, "{p}");
+        }
+        let ids: Vec<Value> = (0..=MAX_ACCEPTED).map(|i| json!(pk::b64u(&(i as u32).to_be_bytes()))).collect();
+        let long = json!({ "kind": "accepted", "userId": "AQID", "allAcceptedCredentialIds": ids });
+        assert_eq!(signal_of(&long).err().unwrap().0, codes::BAD_REQUEST);
     }
 
     #[test]

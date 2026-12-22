@@ -114,6 +114,9 @@ pub struct ExportPasskey {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub last_used_at: Option<i64>,
+    /// Hidden by the site (WebAuthn Signal API). Absent in older exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<i64>,
 }
 impl Drop for ExportPasskey {
     fn drop(&mut self) {
@@ -361,6 +364,7 @@ fn read_passkeys(conn: &Connection, entry_id: &str) -> Result<Vec<ExportPasskey>
             discoverable: m.discoverable,
             created_at: Some(m.created_at),
             last_used_at: m.last_used_at,
+            hidden_at: m.hidden_at,
         })
         .collect())
 }
@@ -385,6 +389,7 @@ fn import_passkeys(tx: &Connection, entry_id: &str, passkeys: &[ExportPasskey], 
                 private_key: zeroize::Zeroizing::new(from_b64u(&p.private_key)?),
                 discoverable: p.discoverable,
                 created_at: p.created_at,
+                hidden_at: p.hidden_at,
             })
         })();
         let stored = match decoded {
@@ -1596,6 +1601,7 @@ mod tests {
                 private_key: crate::passkey::new_es256().0,
                 discoverable: true,
                 created_at: Some(20),
+                hidden_at: None,
             },
             20,
         )
@@ -1628,6 +1634,21 @@ mod tests {
         // The same bundle again: the entry comes in, its passkey is already here.
         let again = import(&dst, &parse(&json).unwrap(), 3).unwrap();
         assert_eq!((again.passkeys, again.passkeys_skipped), (0, 1));
+    }
+
+    #[test]
+    fn a_hidden_passkey_stays_hidden_through_a_bundle() {
+        let src = db::create_fresh().unwrap();
+        let (_, pk) = login_with_passkey(&src, b"cred-1");
+        let plain = to_json(&export(&src, None, "0.5.0", 1).unwrap()).unwrap();
+        assert!(!plain.contains("hidden_at"), "a shown passkey carries no hidden_at");
+        crate::passkey::store::set_hidden(&src, &pk, Some(40)).unwrap();
+        let json = to_json(&export(&src, None, "0.5.0", 1).unwrap()).unwrap();
+        let dst = db::create_fresh().unwrap();
+        assert_eq!(import(&dst, &parse(&json).unwrap(), 2).unwrap().passkeys, 1);
+        let e = crate::entries::list(&dst, crate::entries::View::All).unwrap();
+        let got = crate::passkey::store::list_for_entry(&dst, &e[0].id).unwrap();
+        assert_eq!(got[0].hidden_at, Some(40));
     }
 
     #[test]
