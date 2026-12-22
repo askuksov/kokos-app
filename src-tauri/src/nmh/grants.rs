@@ -208,10 +208,12 @@ impl Default for Registry {
 /// passkey signed) must not be followed by a grant minted from the answer
 /// given before it.
 ///
-/// VERIFIED: per vault, until when a passkey request may count the user as
-/// verified without asking again (`verify_if` / `is_verified`): the vault
-/// password was typed in a passkey prompt less than the session length ago.
-/// `clear` ends these with the grants, so a lock or settings change asks again.
+/// VERIFIED: per vault, extension and site (the same key as a grant), until
+/// when a passkey request may count the user as verified without asking
+/// again (`verify_if` / `is_verified`): the vault password was typed in a
+/// passkey prompt for that site less than the session length ago. A password
+/// typed for one site never verifies another. `clear` ends these with the
+/// grants, so a lock, a settings change or a new master password asks again.
 pub struct Grants {
     inner: Mutex<GrantsInner>,
 }
@@ -219,7 +221,7 @@ pub struct Grants {
 #[derive(Default)]
 struct GrantsInner {
     until: HashMap<(String, String, String), Instant>,
-    verified: HashMap<String, Instant>,
+    verified: HashMap<(String, String, String), Instant>,
     generation: u64,
 }
 
@@ -284,21 +286,29 @@ impl Grants {
     /// in a passkey prompt), until `now + ttl`, only if no `clear` ran since
     /// `generation` was read. Never extends a window: a use of it is not a
     /// verification. Returns whether it was recorded.
-    pub fn verify_if(&self, generation: u64, vault_id: &str, ttl: Duration, now: Instant) -> bool {
+    pub fn verify_if(
+        &self,
+        generation: u64,
+        vault_id: &str,
+        origin: &str,
+        domain: &str,
+        ttl: Duration,
+        now: Instant,
+    ) -> bool {
         let Ok(mut g) = self.inner.lock() else { return false };
         if g.generation != generation {
             return false;
         }
-        g.verified.insert(vault_id.to_string(), now + ttl);
+        g.verified.insert((vault_id.to_string(), origin.to_string(), domain.to_string()), now + ttl);
         true
     }
 
-    /// True while `vault_id`'s verification window is open (strictly before
-    /// its end). Prunes the windows that ended.
-    pub fn is_verified(&self, vault_id: &str, now: Instant) -> bool {
+    /// True while the verification window for `(vault_id, origin, domain)` is
+    /// open (strictly before its end). Prunes the windows that ended.
+    pub fn is_verified(&self, vault_id: &str, origin: &str, domain: &str, now: Instant) -> bool {
         let Ok(mut g) = self.inner.lock() else { return false };
         g.verified.retain(|_, end| *end > now);
-        g.verified.contains_key(vault_id)
+        g.verified.contains_key(&(vault_id.to_string(), origin.to_string(), domain.to_string()))
     }
 
     /// Empties the grants and the verification windows and moves the
@@ -696,18 +706,21 @@ mod tests {
         let g = Grants::new();
         let now = Instant::now();
         let ttl = Duration::from_secs(300);
-        assert!(!g.is_verified("v", now));
-        assert!(g.verify_if(g.generation(), "v", ttl, now));
-        assert!(g.is_verified("v", now + Duration::from_secs(299)));
-        assert!(!g.is_verified("other", now), "per vault");
-        assert!(!g.is_verified("v", now + ttl), "dead exactly at its end");
+        let (o, d) = ("chrome-extension://abc/", "example.com");
+        assert!(!g.is_verified("v", o, d, now));
+        assert!(g.verify_if(g.generation(), "v", o, d, ttl, now));
+        assert!(g.is_verified("v", o, d, now + Duration::from_secs(299)));
+        assert!(!g.is_verified("other", o, d, now), "per vault");
+        assert!(!g.is_verified("v", o, "other.example", now), "per site");
+        assert!(!g.is_verified("v", "moz-extension://x/", d, now), "per extension");
+        assert!(!g.is_verified("v", o, d, now + ttl), "dead exactly at its end");
 
         let before = g.generation();
         g.clear();
-        assert!(!g.verify_if(before, "v", ttl, now), "a lock in between: not recorded");
-        assert!(g.verify_if(g.generation(), "v", ttl, now));
+        assert!(!g.verify_if(before, "v", o, d, ttl, now), "a lock in between: not recorded");
+        assert!(g.verify_if(g.generation(), "v", o, d, ttl, now));
         g.clear();
-        assert!(!g.is_verified("v", now), "a lock ends it");
+        assert!(!g.is_verified("v", o, d, now), "a lock ends it");
     }
 
     #[test]

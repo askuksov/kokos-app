@@ -32,9 +32,12 @@
 //! has it turned on (asked once the prompt is approved), else the vault
 //! password typed in the prompt when the site requires verification. A click
 //! alone is user presence only, UV = 0. Once the password was typed, the vault
-//! counts as verified for the confirmation session's length (`nmh_session_minutes`,
-//! `Grants::verify_if`): later requests that require verification do not ask
-//! it again until then, or until a lock or settings change ends it.
+//! counts as verified for that site and extension for the confirmation
+//! session's length (`nmh_session_minutes`, `Grants::verify_if`): later
+//! requests from them that require verification do not ask it again until
+//! then, or until a lock, a settings change or a new master password ends it.
+//! They still show the prompt: a remembered site skips it only without
+//! verification or with Touch ID / Windows Hello.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Mutex};
@@ -676,7 +679,9 @@ struct VaultView {
 
 /// Every open vault (plus the tabs restored locked) with how it would verify
 /// the user. `Err` when none can be read: `locked` (or `no_vault`).
-fn vault_views(app: &tauri::AppHandle, policy: UvPolicy) -> Result<Vec<VaultView>, Fail> {
+/// `scope`: the extension origin and the site (eTLD+1) of a request that can
+/// use a verification window; `None` for lookups that sign nothing.
+fn vault_views(app: &tauri::AppHandle, policy: UvPolicy, scope: Option<(&str, &str)>) -> Result<Vec<VaultView>, Fail> {
     let st = app.state::<crate::state::AppState>();
     let (states, keyfile): (Vec<(String, VaultState)>, Vec<bool>) = {
         let mut reg = st.sessions.lock().map_err(|_| fail(codes::LOCKED, "vault session is unavailable"))?;
@@ -705,7 +710,11 @@ fn vault_views(app: &tauri::AppHandle, policy: UvPolicy) -> Result<Vec<VaultView
             let needs_keyfile = states.iter().zip(&keyfile).any(|((sid, _), k)| sid == &id && *k);
             let uv = if readable {
                 match uv_mode(policy, gate_here && crate::gated_unlock::has(&id), needs_keyfile) {
-                    UvMode::Password if st.nmh.grants.is_verified(&id, now) => UvMode::Recent,
+                    UvMode::Password
+                        if scope.is_some_and(|(origin, domain)| st.nmh.grants.is_verified(&id, origin, domain, now)) =>
+                    {
+                        UvMode::Recent
+                    }
                     mode => mode,
                 }
             } else {
@@ -837,16 +846,17 @@ fn denied(app: &tauri::AppHandle, req: &Request, vault_id: Option<&str>, rp_id: 
     Response::err(&req.id, codes::DENIED, "the passkey request was not approved")
 }
 
-/// Whether `vault_id`'s verification window is open now.
-fn recently_verified(app: &tauri::AppHandle, vault_id: &str) -> bool {
-    app.state::<crate::state::AppState>().nmh.grants.is_verified(vault_id, Instant::now())
+/// Whether the verification window of `vault_id` for this extension and site
+/// is open now.
+fn recently_verified(app: &tauri::AppHandle, vault_id: &str, ext_origin: &str, domain: &str) -> bool {
+    app.state::<crate::state::AppState>().nmh.grants.is_verified(vault_id, ext_origin, domain, Instant::now())
 }
 
 /// After a request signed with the vault password typed in its prompt: the
 /// vault counts as verified for the session length, unless a lock, a settings
 /// change or a cancel came in meanwhile (`Limits::check`, and the grant
 /// generation read when the request came in).
-fn note_verified(app: &tauri::AppHandle, limits: &Limits, view: &VaultView) {
+fn note_verified(app: &tauri::AppHandle, limits: &Limits, view: &VaultView, ext_origin: &str, domain: &str) {
     if view.uv != UvMode::Password || limits.check(app).is_err() {
         return;
     }
@@ -855,7 +865,7 @@ fn note_verified(app: &tauri::AppHandle, limits: &Limits, view: &VaultView) {
     app.state::<crate::state::AppState>()
         .nmh
         .grants
-        .verify_if(limits.grant_generation, &view.id, ttl, Instant::now());
+        .verify_if(limits.grant_generation, &view.id, ext_origin, domain, ttl, Instant::now());
 }
 
 /// Borrows `vault_id`'s open vault for a write, runs `f`, and gives it back.
@@ -901,17 +911,18 @@ struct EntryOption {
 /// of `excludeCredentials`. Otherwise the prompt offers the unlocked vaults
 /// and, in each, the logins saved for this site plus "new login" (titled with
 /// the site's name, the user name as Username, the origin as URL).
-pub fn create(app: &tauri::AppHandle, req: &Request) -> Response {
-    match create_inner(app, req) {
+pub fn create(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Response {
+    match create_inner(app, req, ext_origin) {
         Ok(r) => r,
         Err((code, msg)) => Response::err(&req.id, code, &msg),
     }
 }
 
-fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail> {
+fn create_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<Response, Fail> {
     let limits = Limits::of(app, &req.payload);
     let args = create_args(&req.payload)?;
-    let views = vault_views(app, args.uv)?;
+    let domain = handlers::domain_for(Some(&args.site.origin), None);
+    let views = vault_views(app, args.uv, Some((ext_origin, &domain)))?;
     let rp_id = args.site.rp_id.clone();
 
     let mut entries: Vec<EntryOption> = Vec::new();
@@ -966,7 +977,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
             return Ok(denied(app, req, Some(&view.id), &rp_id));
         }
     }
-    let Some(uv) = verify_user(view, &answer, recently_verified(app, &view.id)) else {
+    let Some(uv) = verify_user(view, &answer, recently_verified(app, &view.id, ext_origin, &domain)) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
 
@@ -1024,7 +1035,7 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
     })
     .map_err(after_approval)?;
 
-    note_verified(app, &limits, view);
+    note_verified(app, &limits, view, ext_origin, &domain);
     handlers::audit_event_in(app, &view.id, "passkey_created", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
     let mut out = json!({
@@ -1075,11 +1086,11 @@ pub fn probe(app: &tauri::AppHandle, req: &Request) -> Response {
         let p = &req.payload;
         if str_of(p, "purpose") == Some("create") {
             let site = site(p, str_of(p, "rpId"))?;
-            vault_views(app, uv_policy(str_of(p, "userVerification")))?;
+            vault_views(app, uv_policy(str_of(p, "userVerification")), None)?;
             return Ok(Response::ok(&req.id, json!({ "rpId": site.rp_id })));
         }
         let args = lookup_args(p, Vec::new())?;
-        let views = vault_views(app, args.uv)?;
+        let views = vault_views(app, args.uv, None)?;
         if matching_passkeys(app, &views, &args)?.is_empty() {
             return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
         }
@@ -1097,7 +1108,7 @@ pub fn probe(app: &tauri::AppHandle, req: &Request) -> Response {
 pub fn list(app: &tauri::AppHandle, req: &Request) -> Response {
     let run = || -> Result<Response, Fail> {
         let args = lookup_args(&req.payload, Vec::new())?;
-        let views = vault_views(app, args.uv)?;
+        let views = vault_views(app, args.uv, None)?;
         let found = matching_passkeys(app, &views, &args)?;
         let passkeys: Vec<Value> = found
             .into_iter()
@@ -1300,7 +1311,9 @@ fn granted_pick(
 ) -> Option<Answer> {
     let [only] = found else { return None };
     let view = views.iter().find(|v| v.id == only.vault_id && !v.locked)?;
-    if !matches!(view.uv, UvMode::None | UvMode::Gate | UvMode::Recent) {
+    // Not `Recent`: a password typed earlier lets the user skip typing it
+    // again, never the prompt itself.
+    if !matches!(view.uv, UvMode::None | UvMode::Gate) {
         return None;
     }
     handlers::read_granted(app, "passkey_get", &view.id, ext_origin, domain).then(|| Answer {
@@ -1314,16 +1327,16 @@ fn granted_pick(
 fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<Response, Fail> {
     let limits = Limits::of(app, &req.payload);
     let args = get_args(&req.payload)?;
-    let views = vault_views(app, args.uv)?;
+    // The grant is the site's, as for `get_secret`: one permission covers its
+    // passwords and its passkeys. So is a verification window.
+    let domain = handlers::domain_for(Some(&args.site.origin), None);
+    let views = vault_views(app, args.uv, Some((ext_origin, &domain)))?;
     let rp_id = args.site.rp_id.clone();
     let found = matching_passkeys(app, &views, &args)?;
     let Some(first) = found.first() else {
         return Err(fail(NO_CREDENTIAL, "no passkey for this site"));
     };
     let default_vault = first.vault_id.clone();
-    // The grant is the site's, as for `get_secret`: one permission covers its
-    // passwords and its passkeys.
-    let domain = handlers::domain_for(Some(&args.site.origin), None);
 
     let (answer, prompted) = match granted_pick(app, &views, &found, ext_origin, &domain) {
         Some(answer) => (answer, false),
@@ -1355,7 +1368,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     let Some((view, passkey_id)) = picked else {
         return Ok(denied(app, req, Some(&default_vault), &rp_id));
     };
-    let Some(uv) = verify_user(view, &answer, recently_verified(app, &view.id)) else {
+    let Some(uv) = verify_user(view, &answer, recently_verified(app, &view.id, ext_origin, &domain)) else {
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
@@ -1395,7 +1408,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     if prompted && limits.check(app).is_ok() {
         handlers::record_read_grant(app, limits.grant_generation, "passkey_get", &view.id, ext_origin, &domain, answer.remember);
     }
-    note_verified(app, &limits, view);
+    note_verified(app, &limits, view, ext_origin, &domain);
     handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
     let mut out = json!({

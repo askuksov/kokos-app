@@ -726,7 +726,7 @@ pub fn dispatch(
         "login_password_matches" => handlers::login_password_matches(app, &req, scope),
         "generate_password" => handlers::generate_password(app, &req),
         "request_unlock" => handlers::request_unlock(app, &req),
-        "passkey_create" => passkey::create(app, &req),
+        "passkey_create" => passkey::create(app, &req, &caller.origin),
         "passkey_get" => passkey::get(app, &req, &caller.origin),
         "passkey_probe" => passkey::probe(app, &req),
         "passkey_list" => passkey::list(app, &req),
