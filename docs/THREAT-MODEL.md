@@ -580,7 +580,16 @@ content script → extension background → `kokos-nmh` → app
   user can show it again; a malformed accepted list is refused whole. The UV flag is set only after Touch ID / Windows Hello (when the vault
   has it) or the vault password typed in the prompt and checked by the backend
   (`vault::PasswordCheck`); the WebView cannot claim it. A click alone is user
-  presence (UP) only.
+  presence (UP) only. Once the password was checked in a passkey prompt and the
+  request signed, that vault counts as verified for the confirmation session
+  length (`nmh_session_minutes`, `Grants::verify_if`): later requests that
+  require UV are answered with UV = 1 without asking again, still after the
+  user's click (or a site grant). The window is never extended by its use,
+  is re-checked after the prompt, and ends with every grant on a lock, close,
+  integration toggle or confirmation-mode change (`invalidate_confirms`).
+  Accepted residual: within that window, a person at the unlocked computer, or
+  the site's own page with a grant, gets UV = 1 (and PRF results) without the
+  password, as the session grant already allows sign-ins without a prompt.
 - **Authenticator properties.** ES256 or EdDSA (Ed25519), the first the site
   lists; RS256 is not made. Attestation `none`, signature
   counter always 0, backup flags BE=1/BS=1 (the vault file is a synced copy).
@@ -590,8 +599,11 @@ content script → extension background → `kokos-nmh` → app
   verification as the signature, bound to the passkey used and so to its
   rpId. The secret never leaves the app; the page gets the results for its
   own inputs only, as from a security key's `hmac-secret`. One secret serves
-  requests with and without UV, so a site gets the same result however the
-  user was checked. Passkeys without a secret (made before PRF, imported)
+  every request, so results are given only with UV: a request carrying PRF
+  inputs is handled as `userVerification: "required"` (Touch ID / Windows
+  Hello, else the vault password; a remembered site does not skip that), and
+  the results are computed only when the user was verified. A click alone, or
+  a page that asks without verification, never gets them. Passkeys without a secret (made before PRF, imported)
   answer with no results; none is created later, so a site never sees a
   passkey's PRF change. The JSON export carries the secret like the private
   key.
