@@ -601,6 +601,7 @@ mod tests {
             private_key: crate::passkey::new_es256().0,
             discoverable: true,
             created_at: Some(created_at),
+            hidden_at: None,
         }
     }
 
@@ -627,6 +628,18 @@ mod tests {
         let second = import_bundle(&dst, &bundle, None, NOW).unwrap().copied[0].clone();
         assert!(store::list_for_entry(&dst, &second).unwrap().is_empty());
         assert_eq!(store::list_for_rp(&dst, "example.com").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_copy_keeps_a_hidden_passkey_hidden() {
+        use crate::passkey::store;
+        let (src, dst) = vaults();
+        let id = seed_login(&src, "Example", None);
+        let pk_id = store::insert(&src, &id, &passkey("example.com", b"cred-1", 42), NOW).unwrap().unwrap();
+        store::set_hidden(&src, &pk_id, Some(77)).unwrap();
+        let bundle = snapshot(&src, &[id]).unwrap();
+        let copied = import_bundle(&dst, &bundle, None, NOW).unwrap().copied[0].clone();
+        assert_eq!(store::list_for_entry(&dst, &copied).unwrap()[0].hidden_at, Some(77));
     }
 
     #[test]

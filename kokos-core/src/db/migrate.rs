@@ -59,6 +59,11 @@ pub fn migrate(conn: &Connection) -> Result<bool> {
 
     conn.execute_batch(schema::TARGET_SCHEMA)?;
 
+    // v12: a passkey the site said it no longer knows is hidden, not deleted.
+    if !column_exists(conn, "entry_passkeys", "hidden_at")? {
+        conn.execute("ALTER TABLE entry_passkeys ADD COLUMN hidden_at INTEGER", [])?;
+    }
+
     super::populate_defaults(conn, super::now_unix())?;
 
     if !entry_fields_field_type_check_allows_phone(conn)? {

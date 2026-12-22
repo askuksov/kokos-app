@@ -162,6 +162,7 @@ pub fn run() {
             commands::nmh_passkey_reply,
             commands::list_entry_passkeys,
             commands::delete_passkey,
+            commands::restore_passkey,
             commands::nmh_unlock_reply,
             commands::nmh_status,
             commands::nmh_set_enabled,

@@ -237,6 +237,7 @@ fn new_passkey(rp_id: &str, cred: &[u8]) -> NewPasskey {
         private_key,
         discoverable: true,
         created_at: None,
+        hidden_at: None,
     }
 }
 
@@ -385,4 +386,88 @@ fn list_for_rp_puts_the_last_used_first() {
     assert_eq!(store::list_for_rp(&conn, "example.com").unwrap()[0].id, new);
     store::touch(&conn, &old, 30).unwrap();
     assert_eq!(store::list_for_rp(&conn, "example.com").unwrap()[0].id, old);
+}
+
+// --- Signal API ---
+
+fn hidden_of(conn: &rusqlite::Connection, id: &str) -> Option<i64> {
+    store::get(conn, id).unwrap().unwrap().hidden_at
+}
+
+#[test]
+fn an_unknown_credential_is_hidden_not_deleted() {
+    let conn = crate::db::create_fresh().unwrap();
+    seed_login(&conn, "e1");
+    let id = store::insert(&conn, "e1", &new_passkey("example.com", b"gone"), 1).unwrap().unwrap();
+
+    let out = store::hide_unknown(&conn, "example.com", b"gone", 50).unwrap();
+    assert_eq!(out.hidden, 1);
+    assert_eq!(hidden_of(&conn, &id), Some(50));
+    assert!(store::list_for_rp(&conn, "example.com").unwrap().is_empty(), "not offered");
+    assert!(store::matching(&conn, "example.com", &[]).unwrap().is_empty());
+    assert!(store::holds_any(&conn, "example.com", &[b"gone".to_vec()]).unwrap(), "still excluded");
+    assert_eq!(store::list_for_entry(&conn, "e1").unwrap().len(), 1, "the entry still shows it");
+
+    // Again, another site, or an unknown id: nothing changes.
+    assert!(!store::hide_unknown(&conn, "example.com", b"gone", 60).unwrap().changed());
+    assert!(!store::hide_unknown(&conn, "other.example", b"gone", 60).unwrap().changed());
+    assert!(!store::hide_unknown(&conn, "example.com", b"", 60).unwrap().changed());
+    assert_eq!(hidden_of(&conn, &id), Some(50));
+
+    assert!(store::set_hidden(&conn, &id, None).unwrap());
+    assert_eq!(store::list_for_rp(&conn, "example.com").unwrap().len(), 1, "restored by the user");
+}
+
+#[test]
+fn all_accepted_hides_the_rest_of_the_account_and_brings_listed_ones_back() {
+    let conn = crate::db::create_fresh().unwrap();
+    seed_login(&conn, "e1");
+    let keep = store::insert(&conn, "e1", &new_passkey("example.com", b"keep"), 1).unwrap().unwrap();
+    let drop_ = store::insert(&conn, "e1", &new_passkey("example.com", b"drop"), 1).unwrap().unwrap();
+    let mut other_user = new_passkey("example.com", b"other-user");
+    other_user.user_handle = Some(vec![9, 9]);
+    let other = store::insert(&conn, "e1", &other_user, 1).unwrap().unwrap();
+
+    let out = store::sync_accepted(&conn, "example.com", &[1, 2, 3], &[b"keep".to_vec()], 70).unwrap();
+    assert_eq!((out.hidden, out.restored), (1, 0));
+    assert_eq!(hidden_of(&conn, &keep), None);
+    assert_eq!(hidden_of(&conn, &drop_), Some(70));
+    assert_eq!(hidden_of(&conn, &other), None, "another account is untouched");
+
+    let out = store::sync_accepted(&conn, "example.com", &[1, 2, 3], &[b"keep".to_vec(), b"drop".to_vec()], 80).unwrap();
+    assert_eq!((out.hidden, out.restored), (0, 1));
+    assert_eq!(hidden_of(&conn, &drop_), None);
+
+    // No user handle: nothing to match on.
+    assert!(!store::sync_accepted(&conn, "example.com", &[], &[], 90).unwrap().changed());
+}
+
+#[test]
+fn current_user_details_rename_the_account() {
+    let conn = crate::db::create_fresh().unwrap();
+    seed_login(&conn, "e1");
+    let id = store::insert(&conn, "e1", &new_passkey("example.com", b"c"), 1).unwrap().unwrap();
+
+    let out = store::update_user_details(&conn, "example.com", &[1, 2, 3], "new@example.com", "").unwrap();
+    assert_eq!(out.renamed, 1);
+    let m = store::get(&conn, &id).unwrap().unwrap();
+    assert_eq!(m.user_name.as_deref(), Some("new@example.com"));
+    assert_eq!(m.user_display_name.as_deref(), Some("Quokka"), "an empty value keeps the old one");
+
+    assert!(!store::update_user_details(&conn, "example.com", &[1, 2, 3], "new@example.com", "Quokka").unwrap().changed(), "same values");
+    assert!(!store::update_user_details(&conn, "example.com", &[7], "x", "y").unwrap().changed(), "another account");
+    let long = "x".repeat(store::MAX_NAME_LEN + 1);
+    assert!(!store::update_user_details(&conn, "example.com", &[1, 2, 3], &long, "").unwrap().changed());
+}
+
+#[test]
+fn a_trashed_login_is_not_touched_by_signals() {
+    let conn = crate::db::create_fresh().unwrap();
+    seed_login(&conn, "e1");
+    let id = store::insert(&conn, "e1", &new_passkey("example.com", b"c"), 1).unwrap().unwrap();
+    conn.execute("UPDATE entries SET is_deleted = 1 WHERE id = 'e1'", []).unwrap();
+    assert!(!store::hide_unknown(&conn, "example.com", b"c", 5).unwrap().changed());
+    assert!(!store::sync_accepted(&conn, "example.com", &[1, 2, 3], &[], 5).unwrap().changed());
+    assert!(!store::update_user_details(&conn, "example.com", &[1, 2, 3], "n", "d").unwrap().changed());
+    assert_eq!(hidden_of(&conn, &id), None);
 }

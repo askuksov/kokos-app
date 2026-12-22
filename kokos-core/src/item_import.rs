@@ -773,6 +773,7 @@ fn new_passkey(p: &ImportPasskey) -> crate::passkey::store::NewPasskey {
         private_key: Zeroizing::new(p.private_key.clone()),
         discoverable: p.discoverable,
         created_at: p.created_at,
+        hidden_at: None,
     }
 }
 

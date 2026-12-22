@@ -995,7 +995,7 @@ mod tests {
         assert!(!again.migrated && again.migrated_from.is_none() && again.migration_backup_path().is_none());
     }
 
-    /// A vault saved by 0.4.0 (schema 10) is migrated to 11 on open and keeps
+    /// A vault saved by 0.4.0 (schema 10) is migrated on open and keeps
     /// a `.bak-schema10` copy of the file as it was.
     #[test]
     fn a_schema_10_vault_keeps_a_bak_schema10_copy() {

@@ -16,6 +16,7 @@ import {
   deleteAttachment,
   deleteEntry,
   deletePasskey,
+  restorePasskey,
   deleteRelation,
   downloadAttachment,
   getEntry,
@@ -1137,6 +1138,20 @@ export function EntryDetail({
     }
   }
 
+  async function handleRestorePasskey(id: string) {
+    if (passkeyBusy) return;
+    setPasskeyBusy(id);
+    try {
+      await restorePasskey(id, vaultId ?? undefined);
+      setPasskeys((prev) => prev.map((p) => (p.id === id ? { ...p, hidden_at: null } : p)));
+    } catch (e) {
+      console.error("restore_passkey failed:", e);
+      setSaveError(String(e));
+    } finally {
+      setPasskeyBusy(null);
+    }
+  }
+
   async function handleDeleteRelation(relationId: string) {
     try {
       await deleteRelation(relationId);
@@ -1470,6 +1485,9 @@ export function EntryDetail({
                           <span className="kv-attach-meta">
                             {[
                               user || null,
+                              p.hidden_at != null
+                                ? t("detail.passkeyHidden", { date: formatDateTimeSec(p.hidden_at) })
+                                : null,
                               t("detail.passkeyCreated", { date: formatDateTimeSec(p.created_at) }),
                               p.last_used_at != null
                                 ? t("detail.passkeyLastUsed", { date: formatDateTimeSec(p.last_used_at) })
@@ -1497,6 +1515,17 @@ export function EntryDetail({
                             </span>
                           ) : null}
                         </div>
+                        {passkeyConfirm === p.id || p.hidden_at == null ? null : (
+                          <button
+                            type="button"
+                            className="kv-btn is-ghost"
+                            title={t("detail.passkeyRestoreHint")}
+                            disabled={passkeyBusy != null}
+                            onClick={() => void handleRestorePasskey(p.id)}
+                          >
+                            {t("detail.passkeyRestore")}
+                          </button>
+                        )}
                         {passkeyConfirm === p.id ? null : (
                           <button
                             type="button"

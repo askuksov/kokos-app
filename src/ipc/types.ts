@@ -43,6 +43,8 @@ export interface PasskeyInfo {
   user_display_name: string | null;
   created_at: number;
   last_used_at: number | null;
+  /** The site said it no longer knows this passkey: offered nowhere. */
+  hidden_at: number | null;
 }
 
 export interface EntrySummary {

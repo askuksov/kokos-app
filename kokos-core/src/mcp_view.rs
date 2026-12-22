@@ -627,6 +627,7 @@ mod tests {
                 private_key: crate::passkey::new_es256().0,
                 discoverable: true,
                 created_at: None,
+                hidden_at: None,
             },
             1,
         )

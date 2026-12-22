@@ -1007,7 +1007,7 @@ pub struct VaultChoice {
 /// does not silently start capturing grants just because someone forgot to
 /// extend a blacklist instead.
 fn should_capture_grant(action: &str, mode: &str, allowed: bool) -> bool {
-    allowed && mode == "session_domain" && matches!(action, "get_secret" | "get_totp")
+    allowed && mode == "session_domain" && matches!(action, "get_secret" | "get_totp" | "passkey_get")
 }
 
 /// Whether an ALLOWED confirmation, with the human's "remember this site"
@@ -1030,7 +1030,7 @@ fn should_capture_grant(action: &str, mode: &str, allowed: bool) -> bool {
 /// Deny) never stores anything regardless of `remember`: a denial is not a
 /// decision to trust the site, whatever box was ticked alongside it.
 fn should_persist_grant(action: &str, mode: &str, allowed: bool, remember: bool) -> bool {
-    allowed && remember && mode == "remember_site" && matches!(action, "get_secret" | "get_totp")
+    allowed && remember && mode == "remember_site" && matches!(action, "get_secret" | "get_totp" | "passkey_get")
 }
 
 /// Converts the user-facing `nmh_session_minutes` setting into the `Duration`
@@ -1101,50 +1101,11 @@ fn confirm_answer(app: &tauri::AppHandle, r: ConfirmReq<'_>) -> super::grants::C
         .grants
         .is_granted(vault_id, r.origin, r.domain, std::time::Instant::now());
 
-    let persistent_granted = if mode == "remember_site" {
-        match st.sessions.lock() {
-            Ok(mut reg) => {
-                let granted = if let Some(s) = reg.get_mut(vault_id) {
-                    if let Access::Open = classify_access(s) {
-                        let v = s
-                            .vault
-                            .as_ref()
-                            .expect("Access::Open guarantees a vault is present");
-                        kokos_core::nmh_grants::is_granted(&v.conn, r.origin, r.domain)
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                drop(reg);
-                granted
-            }
-            Err(_) => false,
-        }
-    } else {
-        false
-    };
+    let persistent_granted = mode == "remember_site" && persistent_grant_in(app, vault_id, r.origin, r.domain);
 
     if !super::grants::needs_confirm(r.action, &mode, session_granted, persistent_granted) {
         if mode == "remember_site" {
-            if let Ok(mut reg) = st.sessions.lock() {
-                if let Some(s) = reg.get_mut(vault_id) {
-                    if let Access::Open = classify_access(s) {
-                        let v = s
-                            .vault
-                            .as_ref()
-                            .expect("Access::Open guarantees a vault is present");
-                        let _ = kokos_core::nmh_grants::touch(
-                            &v.conn,
-                            r.origin,
-                            r.domain,
-                            kokos_core::db::now_unix(),
-                        );
-                    }
-                }
-            }
+            touch_persistent_grant(app, vault_id, r.origin, r.domain);
         }
         super::audit_grant_release(app, vault_id, r.action, r.domain);
         return super::grants::ConfirmAnswer {
@@ -1236,41 +1197,129 @@ fn confirm_answer(app: &tauri::AppHandle, r: ConfirmReq<'_>) -> super::grants::C
     }
 
     if should_persist_grant(r.action, &mode, allowed, answer.remember) {
-        let borrowed = match st.sessions.lock() {
-            Ok(mut reg) => match reg.get_mut(vault_id) {
-                Some(s) => match classify_access(s) {
-                    Access::Open => s.begin_borrow().map(|v| (vault_id.to_string(), v)),
-                    Access::Locked | Access::NoVault => None,
-                },
-                None => None,
-            },
-            Err(_) => None,
-        };
-        let persisted = match borrowed {
-            Some((vid, mut v)) => {
-                let ok = kokos_core::nmh_grants::upsert(
-                    &v.conn,
-                    r.origin,
-                    r.domain,
-                    kokos_core::db::now_unix(),
-                )
-                .and_then(|_| kokos_core::vault::save(&mut v))
-                .is_ok();
-                if let Ok(mut reg) = st.sessions.lock() {
-                    if let Some(s) = reg.get_mut(&vid) {
-                        s.end_borrow(v);
-                    }
-                }
-                ok
-            }
-            None => false,
-        };
-        if persisted {
-            audit_event_in(app, vault_id, "extension_grant_added", Some(r.domain));
-        }
+        persist_grant(app, vault_id, r.origin, r.domain);
     }
 
     answer
+}
+
+/// The confirmation mode (`nmh_confirm_mode`) and the session grant length in
+/// minutes; "always" when the settings cannot be read.
+pub(super) fn confirm_mode(app: &tauri::AppHandle) -> (String, u32) {
+    use tauri::Manager;
+    match app.state::<crate::state::AppState>().settings.lock() {
+        Ok(s) => (s.nmh_confirm_mode.clone(), s.nmh_session_minutes),
+        Err(_) => ("always".to_string(), 5),
+    }
+}
+
+/// Whether `vault_id`, open, holds a persistent (`remember_site`) grant for
+/// `(origin, domain)`. False when it is locked, closed, or cannot be read.
+pub(super) fn persistent_grant_in(app: &tauri::AppHandle, vault_id: &str, origin: &str, domain: &str) -> bool {
+    use tauri::Manager;
+    let st = app.state::<crate::state::AppState>();
+    let Ok(mut reg) = st.sessions.lock() else { return false };
+    let Some(s) = reg.get_mut(vault_id) else { return false };
+    if !matches!(classify_access(s), Access::Open) {
+        return false;
+    }
+    s.vault
+        .as_ref()
+        .is_some_and(|v| kokos_core::nmh_grants::is_granted(&v.conn, origin, domain).unwrap_or(false))
+}
+
+/// Records that a persistent grant was just used (its "last used" date).
+pub(super) fn touch_persistent_grant(app: &tauri::AppHandle, vault_id: &str, origin: &str, domain: &str) {
+    use tauri::Manager;
+    let st = app.state::<crate::state::AppState>();
+    let Ok(mut reg) = st.sessions.lock() else { return };
+    let Some(s) = reg.get_mut(vault_id) else { return };
+    if let Access::Open = classify_access(s) {
+        if let Some(v) = s.vault.as_ref() {
+            let _ = kokos_core::nmh_grants::touch(&v.conn, origin, domain, kokos_core::db::now_unix());
+        }
+    }
+}
+
+/// Stores a persistent grant in `vault_id` and saves the vault; audited when
+/// it was stored. Nothing happens when the vault is locked or closed.
+pub(super) fn persist_grant(app: &tauri::AppHandle, vault_id: &str, origin: &str, domain: &str) {
+    use tauri::Manager;
+    let st = app.state::<crate::state::AppState>();
+    let borrowed = match st.sessions.lock() {
+        Ok(mut reg) => match reg.get_mut(vault_id) {
+            Some(s) => match classify_access(s) {
+                Access::Open => s.begin_borrow().map(|v| (vault_id.to_string(), v)),
+                Access::Locked | Access::NoVault => None,
+            },
+            None => None,
+        },
+        Err(_) => None,
+    };
+    let persisted = match borrowed {
+        Some((vid, mut v)) => {
+            let ok = kokos_core::nmh_grants::upsert(&v.conn, origin, domain, kokos_core::db::now_unix())
+                .and_then(|_| kokos_core::vault::save(&mut v))
+                .is_ok();
+            if let Ok(mut reg) = st.sessions.lock() {
+                if let Some(s) = reg.get_mut(&vid) {
+                    s.end_borrow(v);
+                }
+            }
+            ok
+        }
+        None => false,
+    };
+    if persisted {
+        audit_event_in(app, vault_id, "extension_grant_added", Some(domain));
+    }
+}
+
+/// A read covered by grants (`passkey_get` from the passkey prompt): whether
+/// the confirmation mode lets it through without a prompt for
+/// `(vault_id, origin, domain)`. A grant that is used is touched and audited,
+/// as for `get_secret`.
+pub(super) fn read_granted(app: &tauri::AppHandle, action: &str, vault_id: &str, origin: &str, domain: &str) -> bool {
+    use tauri::Manager;
+    let (mode, _) = confirm_mode(app);
+    let st = app.state::<crate::state::AppState>();
+    let session = st.nmh.grants.is_granted(vault_id, origin, domain, std::time::Instant::now());
+    let persistent = mode == "remember_site" && persistent_grant_in(app, vault_id, origin, domain);
+    if super::grants::needs_confirm(action, &mode, session, persistent) {
+        return false;
+    }
+    if mode == "remember_site" {
+        touch_persistent_grant(app, vault_id, origin, domain);
+    }
+    super::audit_grant_release(app, vault_id, action, domain);
+    true
+}
+
+/// After the human approved a grant-covered read in its own prompt: mints the
+/// session grant (`session_domain`) or, with "remember" ticked, the persistent
+/// one (`remember_site`), exactly as `confirm` does.
+pub(super) fn record_read_grant(
+    app: &tauri::AppHandle,
+    action: &str,
+    vault_id: &str,
+    origin: &str,
+    domain: &str,
+    remember: bool,
+) {
+    use tauri::Manager;
+    let (mode, minutes) = confirm_mode(app);
+    if should_capture_grant(action, &mode, true) {
+        app.state::<crate::state::AppState>().nmh.grants.allow(
+            vault_id,
+            origin,
+            domain,
+            grant_ttl(minutes),
+            std::time::Instant::now(),
+        );
+    }
+    if should_persist_grant(action, &mode, true, remember) {
+        persist_grant(app, vault_id, origin, domain);
+    }
 }
 
 /// `entry_id`: missing or not a non-empty string → `bad_request`.
@@ -3737,6 +3786,8 @@ mod anchor_tests {
     fn should_capture_grant_is_true_only_for_reads_allowed_in_session_domain_mode() {
         assert!(should_capture_grant("get_secret", "session_domain", true));
         assert!(should_capture_grant("get_totp", "session_domain", true));
+        assert!(should_capture_grant("passkey_get", "session_domain", true));
+        assert!(!should_capture_grant("passkey_create", "session_domain", true), "a registration is never remembered");
     }
 
     #[test]
