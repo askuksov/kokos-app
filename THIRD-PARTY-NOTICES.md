@@ -1969,6 +1969,82 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### BSD 3-Clause "New" or "Revised" License
 
 Used by:
+- curve25519-dalek 5.1.0
+
+```
+Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+```
+
+### BSD 3-Clause "New" or "Revised" License
+
+Used by:
+- ed25519-dalek 3.0.0
+
+```
+Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+
+```
+
+### BSD 3-Clause "New" or "Revised" License
+
+Used by:
 - alloc-stdlib 0.3.0
 
 ```
@@ -6049,6 +6125,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - ecdsa 0.17.1
+- ed25519 3.0.0
 - rfc6979 0.6.0
 - signature 3.0.0
 
@@ -7769,6 +7846,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - synstructure 0.13.2
+- synstructure 0.14.0
 
 ```
 Copyright 2016 Nika Layzell
@@ -9650,6 +9728,7 @@ Used by:
 - cargo-platform 0.3.3
 - cargo_metadata 0.23.1
 - concurrent-queue 2.5.0
+- curve25519-dalek-derive 0.1.1
 - daachorse 3.0.3
 - dary_heap 0.3.9
 - displaydoc 0.2.6
@@ -9687,7 +9766,7 @@ Used by:
 - serde_core 1.0.228
 - serde_derive 1.0.228
 - serde_derive_internals 0.29.1
-- serde_json 1.0.150
+- serde_json 1.0.157
 - serde_repr 0.1.20
 - servo_arc 0.5.0
 - syn 2.0.119
@@ -12154,24 +12233,24 @@ authorization of the copyright holder.
 ### Unicode License v3
 
 Used by:
-- icu_collections 2.2.0
-- icu_locale_core 2.2.0
-- icu_normalizer 2.2.0
-- icu_normalizer_data 2.2.0
-- icu_properties 2.2.0
-- icu_properties_data 2.2.0
-- icu_provider 2.2.0
+- icu_collections 2.4.0
+- icu_locale_core 2.4.0
+- icu_normalizer 2.4.0
+- icu_normalizer_data 2.4.0
+- icu_properties 2.4.0
+- icu_properties_data 2.4.0
+- icu_provider 2.4.0
 - litemap 0.8.2
 - potential_utf 0.1.5
-- tinystr 0.8.3
-- writeable 0.6.3
-- yoke-derive 0.8.2
-- yoke 0.8.3
+- tinystr 0.8.5
+- writeable 0.6.4
+- yoke-derive 0.8.4
+- yoke 0.8.4
 - zerofrom-derive 0.1.7
 - zerofrom 0.1.8
-- zerotrie 0.2.4
-- zerovec-derive 0.11.6
-- zerovec 0.11.8
+- zerotrie 0.2.5
+- zerovec-derive 0.11.7
+- zerovec 0.11.9
 
 ```
 UNICODE LICENSE V3
