@@ -971,6 +971,7 @@ export const en: Record<string, string> = {
   "passkey.passwordHint": "{domain} asks Kokos to verify it is you. Enter the vault password.",
   "passkey.wrongPassword": "Wrong password.",
   "passkey.gateHint": "Next, confirm with Touch ID or Windows Hello.",
+  "passkey.recentHint": "You entered the vault password recently, so Kokos won't ask for it again.",
   "passkey.betaHint": "Passkeys in Kokos are in beta. Keep another way to sign in to this site.",
   "passkey.save": "Save passkey",
   "passkey.signIn": "Sign in",
