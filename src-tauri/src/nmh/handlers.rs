@@ -1095,6 +1095,9 @@ fn confirm_answer(app: &tauri::AppHandle, r: ConfirmReq<'_>) -> super::grants::C
     };
 
     let vault_id: &str = r.vault_id;
+    // Read before the prompt: a grant from this answer is minted only if no
+    // lock or settings change cleared the grants while it was open.
+    let grant_generation = st.nmh.grants.generation();
 
     let session_granted = st
         .nmh
@@ -1187,7 +1190,8 @@ fn confirm_answer(app: &tauri::AppHandle, r: ConfirmReq<'_>) -> super::grants::C
     };
 
     if should_capture_grant(r.action, &mode, allowed) {
-        st.nmh.grants.allow(
+        st.nmh.grants.allow_if(
+            grant_generation,
             vault_id,
             r.origin,
             r.domain,
@@ -1196,7 +1200,7 @@ fn confirm_answer(app: &tauri::AppHandle, r: ConfirmReq<'_>) -> super::grants::C
         );
     }
 
-    if should_persist_grant(r.action, &mode, allowed, answer.remember) {
+    if should_persist_grant(r.action, &mode, allowed, answer.remember) && st.nmh.grants.generation() == grant_generation {
         persist_grant(app, vault_id, r.origin, r.domain);
     }
 
@@ -1297,9 +1301,12 @@ pub(super) fn read_granted(app: &tauri::AppHandle, action: &str, vault_id: &str,
 
 /// After the human approved a grant-covered read in its own prompt: mints the
 /// session grant (`session_domain`) or, with "remember" ticked, the persistent
-/// one (`remember_site`), exactly as `confirm` does.
+/// one (`remember_site`), exactly as `confirm` does. `generation` is
+/// `Grants::generation` read before the prompt: nothing is minted for a
+/// session that a lock or settings change ended since.
 pub(super) fn record_read_grant(
     app: &tauri::AppHandle,
+    generation: u64,
     action: &str,
     vault_id: &str,
     origin: &str,
@@ -1308,8 +1315,13 @@ pub(super) fn record_read_grant(
 ) {
     use tauri::Manager;
     let (mode, minutes) = confirm_mode(app);
+    let st = app.state::<crate::state::AppState>();
+    if st.nmh.grants.generation() != generation {
+        return;
+    }
     if should_capture_grant(action, &mode, true) {
-        app.state::<crate::state::AppState>().nmh.grants.allow(
+        st.nmh.grants.allow_if(
+            generation,
             vault_id,
             origin,
             domain,
