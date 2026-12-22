@@ -396,8 +396,10 @@ fn kpex_passkey(e: &KdbxEntry) -> Option<crate::passkey::store::NewPasskey> {
         user_handle: attr("USER_HANDLE").and_then(b64).filter(|h| !h.is_empty()),
         user_name: attr("USERNAME").map(str::to_string),
         user_display_name: None,
-        algorithm: crate::passkey::COSE_ES256,
+        // KeePassXC names no algorithm: the key says which (ES256 or EdDSA).
+        algorithm: crate::passkey::alg_of_key(&key).unwrap_or(crate::passkey::COSE_ES256),
         private_key: zeroize::Zeroizing::new(key),
+        prf_secret: None,
         discoverable: true,
         created_at: None,
         hidden_at: None,
@@ -734,6 +736,19 @@ mod tests {
         assert_eq!(kpex, 0, "the attributes do not stay as fields");
         let other: i64 = conn.query_row("SELECT count(*) FROM entry_fields WHERE name = 'Recovery'", [], |r| r.get(0)).unwrap();
         assert_eq!(other, 1);
+    }
+
+    #[test]
+    fn keepassxc_eddsa_passkey_is_imported_as_eddsa() {
+        let conn = db::create_fresh().unwrap();
+        let (key, _, _) = crate::passkey::new_ed25519();
+        let mut e = entry("Forum");
+        e.custom = kpex_fields(&pem_of(&key), "AAECAwQFBgcICQoLDA0ODw");
+        let rep = import(&conn, &one(vec![e], vec![]), 1_000).unwrap();
+        assert_eq!((rep.passkeys, rep.passkeys_skipped), (1, 0));
+        let stored = crate::passkey::store::list_for_rp(&conn, "forum.example").unwrap();
+        assert_eq!(stored[0].algorithm, crate::passkey::COSE_EDDSA);
+        assert_eq!(crate::passkey::store::private_key(&conn, &stored[0].id).unwrap().unwrap().as_slice(), key.as_slice());
     }
 
     #[test]

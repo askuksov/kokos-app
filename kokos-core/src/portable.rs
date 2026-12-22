@@ -92,8 +92,8 @@ pub struct ExportField {
     pub sort_order: i32,
 }
 /// One passkey. Binary values are base64url without padding; `private_key` is
-/// the PKCS#8 DER key, as secret as a password (wiped on drop, never in
-/// `Debug`).
+/// the PKCS#8 DER key and `prf_secret` the PRF secret, both as secret as a
+/// password (wiped on drop, never in `Debug`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ExportPasskey {
     pub credential_id: String,
@@ -117,10 +117,15 @@ pub struct ExportPasskey {
     /// Hidden by the site (WebAuthn Signal API). Absent in older exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_at: Option<i64>,
+    /// The WebAuthn PRF secret. Absent in older exports and for passkeys
+    /// without PRF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_secret: Option<String>,
 }
 impl Drop for ExportPasskey {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.private_key);
+        zeroize::Zeroize::zeroize(&mut self.prf_secret);
     }
 }
 impl std::fmt::Debug for ExportPasskey {
@@ -352,7 +357,7 @@ fn read_passkeys(conn: &Connection, entry_id: &str) -> Result<Vec<ExportPasskey>
     use crate::passkey::b64u;
     Ok(crate::passkey::store::full_for_entry(conn, entry_id)?
         .into_iter()
-        .map(|(m, key)| ExportPasskey {
+        .map(|(m, secrets)| ExportPasskey {
             credential_id: b64u(&m.credential_id),
             rp_id: m.rp_id,
             rp_name: m.rp_name,
@@ -360,11 +365,12 @@ fn read_passkeys(conn: &Connection, entry_id: &str) -> Result<Vec<ExportPasskey>
             user_name: m.user_name,
             user_display_name: m.user_display_name,
             algorithm: m.algorithm,
-            private_key: b64u(&key),
+            private_key: b64u(&secrets.private_key),
             discoverable: m.discoverable,
             created_at: Some(m.created_at),
             last_used_at: m.last_used_at,
             hidden_at: m.hidden_at,
+            prf_secret: secrets.prf_secret.as_deref().map(|s| b64u(s)),
         })
         .collect())
 }
@@ -387,6 +393,10 @@ fn import_passkeys(tx: &Connection, entry_id: &str, passkeys: &[ExportPasskey], 
                 user_display_name: p.user_display_name.clone(),
                 algorithm: p.algorithm,
                 private_key: zeroize::Zeroizing::new(from_b64u(&p.private_key)?),
+                prf_secret: match &p.prf_secret {
+                    Some(s) => Some(zeroize::Zeroizing::new(from_b64u(s)?)),
+                    None => None,
+                },
                 discoverable: p.discoverable,
                 created_at: p.created_at,
                 hidden_at: p.hidden_at,
@@ -1599,6 +1609,7 @@ mod tests {
                 user_display_name: None,
                 algorithm: crate::passkey::COSE_ES256,
                 private_key: crate::passkey::new_es256().0,
+                prf_secret: None,
                 discoverable: true,
                 created_at: Some(20),
                 hidden_at: None,
@@ -1637,6 +1648,47 @@ mod tests {
     }
 
     #[test]
+    fn an_eddsa_passkey_keeps_its_prf_secret_through_a_bundle() {
+        let src = db::create_fresh().unwrap();
+        let (entry, _) = login_with_passkey(&src, b"cred-1");
+        let (key, _, _) = crate::passkey::new_ed25519();
+        let secret = crate::passkey::new_prf_secret();
+        crate::passkey::store::insert(
+            &src,
+            &entry,
+            &crate::passkey::store::NewPasskey {
+                credential_id: b"cred-2".to_vec(),
+                rp_id: "example.com".into(),
+                rp_name: None,
+                user_handle: Some(vec![7]),
+                user_name: None,
+                user_display_name: None,
+                algorithm: crate::passkey::COSE_EDDSA,
+                private_key: key.clone(),
+                prf_secret: Some(secret.clone()),
+                discoverable: true,
+                created_at: Some(21),
+                hidden_at: None,
+            },
+            21,
+        )
+        .unwrap()
+        .unwrap();
+        let json = to_json(&export(&src, None, "0.6.0", 1).unwrap()).unwrap();
+        assert_eq!(json.matches("\"prf_secret\"").count(), 1, "only the passkey with PRF carries one");
+
+        let dst = db::create_fresh().unwrap();
+        assert_eq!(import(&dst, &parse(&json).unwrap(), 2).unwrap().passkeys, 2);
+        let got = crate::passkey::store::list_for_rp(&dst, "example.com").unwrap();
+        let m = got.iter().find(|m| m.credential_id == b"cred-2").unwrap();
+        assert_eq!(m.algorithm, crate::passkey::COSE_EDDSA);
+        assert_eq!(crate::passkey::store::private_key(&dst, &m.id).unwrap().unwrap(), key);
+        assert_eq!(crate::passkey::store::prf_secret(&dst, &m.id).unwrap().unwrap(), secret);
+        let p = got.iter().find(|m| m.credential_id == b"cred-1").unwrap();
+        assert!(crate::passkey::store::prf_secret(&dst, &p.id).unwrap().is_none());
+    }
+
+    #[test]
     fn a_hidden_passkey_stays_hidden_through_a_bundle() {
         let src = db::create_fresh().unwrap();
         let (_, pk) = login_with_passkey(&src, b"cred-1");
@@ -1668,12 +1720,16 @@ mod tests {
         let mut bad_key = good.clone();
         bad_key.credential_id = "AAAA".into();
         bad_key.private_key = "AQID".into();
-        let mut eddsa = good.clone();
-        eddsa.credential_id = "BBBB".into();
-        eddsa.algorithm = -8;
+        // A P-256 key labelled EdDSA.
+        let mut mislabelled = good.clone();
+        mislabelled.credential_id = "BBBB".into();
+        mislabelled.algorithm = -8;
         let mut not_b64 = good.clone();
         not_b64.credential_id = "!!".into();
-        b.data.entries[0].passkeys = vec![bad_key, eddsa, not_b64];
+        let mut short_prf = good.clone();
+        short_prf.credential_id = "CCCC".into();
+        short_prf.prf_secret = Some("AQID".into());
+        b.data.entries[0].passkeys = vec![bad_key, mislabelled, not_b64, short_prf];
         let mut note = b.data.entries[0].clone();
         note.id = "note".into();
         note.entry_type = "secure_note".into();
@@ -1681,7 +1737,7 @@ mod tests {
         b.data.entries.push(note);
         let dst = db::create_fresh().unwrap();
         let rep = import(&dst, &b, 2).unwrap();
-        assert_eq!((rep.entries, rep.passkeys, rep.passkeys_skipped), (2, 0, 4));
+        assert_eq!((rep.entries, rep.passkeys, rep.passkeys_skipped), (2, 0, 5));
     }
 
     #[test]
