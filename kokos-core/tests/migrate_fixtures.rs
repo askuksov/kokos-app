@@ -277,14 +277,14 @@ fn fresh_db_rejects_bad_entry_field_type_at_db() {
 #[test]
 fn refuses_a_future_schema_version_without_stamping_it_down() {
     let c = kokos_core::db::create_fresh().unwrap();
-    c.execute("UPDATE metadata SET value = '12' WHERE key = 'schema_version'", []).unwrap();
+    c.execute("UPDATE metadata SET value = '13' WHERE key = 'schema_version'", []).unwrap();
 
     let err = migrate(&c).unwrap_err();
-    assert!(matches!(err, kokos_core::VaultError::UnsupportedVersion { found: 12 }));
+    assert!(matches!(err, kokos_core::VaultError::UnsupportedVersion { found: 13 }));
 
     let v: String =
         c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "12", "a refused future-version migration must not touch the stored version");
+    assert_eq!(v, "13", "a refused future-version migration must not touch the stored version");
 }
 
 #[test]
@@ -618,7 +618,7 @@ fn migrating_v10_adds_entry_passkeys_and_leaves_entries_alone() {
     assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_fields"), 1);
     assert_eq!(count(&c, "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'Mailbox'"), 1);
     let v: String = c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "11");
+    assert_eq!(v, kokos_core::db::SCHEMA_VERSION);
 
     // The table is usable and cascades with its entry.
     c.execute(
@@ -638,6 +638,47 @@ fn migrating_v10_adds_entry_passkeys_and_leaves_entries_alone() {
     assert_eq!(count(&c, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
 }
 
+/// Turns a fresh (current) database back into a schema-11 one: no
+/// `entry_passkeys.hidden_at`, version "11".
+fn downgrade_to_v11(c: &rusqlite::Connection) {
+    c.execute_batch("ALTER TABLE entry_passkeys DROP COLUMN hidden_at;").unwrap();
+    c.execute("UPDATE metadata SET value = '11' WHERE key = 'schema_version'", []).unwrap();
+}
+
+fn has_column(c: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    c.prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .any(|n| n.unwrap() == column)
+}
+
+#[test]
+fn migrating_v11_adds_hidden_at_and_keeps_the_passkeys() {
+    let c = kokos_core::db::create_fresh().unwrap();
+    c.execute_batch(
+        "INSERT INTO entries (id, folder_id, title, entry_type, created_at, updated_at)
+             VALUES ('e_login', 'root', 'Mailbox', 'login', 10, 11);
+         INSERT INTO entry_passkeys (id, entry_id, credential_id, rp_id, algorithm, private_key, created_at)
+             VALUES ('p1', 'e_login', X'0102', 'example.com', -7, X'00', 20);",
+    )
+    .unwrap();
+    downgrade_to_v11(&c);
+    assert!(!has_column(&c, "entry_passkeys", "hidden_at"), "pre-state must lack the column");
+    let entries_before = entries_sql(&c);
+
+    assert!(migrate(&c).unwrap());
+
+    assert!(has_column(&c, "entry_passkeys", "hidden_at"));
+    assert_eq!(entries_sql(&c), entries_before, "entries is not rebuilt");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM entry_passkeys WHERE id = 'p1' AND hidden_at IS NULL"), 1);
+    let v: String = c.query_row("SELECT value FROM metadata WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, "12");
+    let changes = c.total_changes();
+    assert!(!migrate(&c).unwrap(), "a second run is a no-op");
+    assert_eq!(c.total_changes(), changes);
+}
+
 #[test]
 fn migrating_v10_twice_is_a_no_op_the_second_time() {
     let c = kokos_core::db::create_fresh().unwrap();
@@ -654,6 +695,7 @@ fn a_current_vault_opens_without_a_migration() {
     assert!(entries_sql(&c).contains("'ssh_key'"), "a fresh vault is born with the v10 CHECK");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entry_passkeys'"), 1,
         "and with the v11 passkeys table");
+    assert!(has_column(&c, "entry_passkeys", "hidden_at"), "and the v12 hidden_at column");
     c.execute(
         "INSERT INTO entries (id, folder_id, title, entry_type, created_at, updated_at)
          VALUES ('e1', 'root', 'Deploy key', 'ssh_key', 1, 1)",

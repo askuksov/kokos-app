@@ -5,6 +5,11 @@
 //! it for good removes them (`ON DELETE CASCADE`). The private key is read
 //! only through `private_key`, which returns it zeroized on drop; every other
 //! read returns `PasskeyMeta`, which has no key material.
+//!
+//! A site can say through the WebAuthn Signal API that it no longer knows a
+//! passkey (`hide_unknown`, `sync_accepted`). Such a passkey is hidden, not
+//! deleted: it is offered nowhere, and it comes back when the site lists it
+//! again or the user restores it (`set_hidden`).
 
 use std::collections::HashSet;
 
@@ -35,6 +40,8 @@ pub struct PasskeyMeta {
     pub discoverable: bool,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// When the site said it no longer knows this passkey; `None` = shown.
+    pub hidden_at: Option<i64>,
 }
 
 /// A passkey to store: a new one from `make_credential`, or one from an import.
@@ -51,10 +58,12 @@ pub struct NewPasskey {
     pub discoverable: bool,
     /// When it was made; `None` = now (imports keep the source's date).
     pub created_at: Option<i64>,
+    /// Hidden by a site's signal (copies and exports keep it).
+    pub hidden_at: Option<i64>,
 }
 
 const META_COLUMNS: &str = "p.id, p.entry_id, p.credential_id, p.rp_id, p.rp_name, p.user_handle, p.user_name,
-     p.user_display_name, p.algorithm, p.discoverable, p.created_at, p.last_used_at";
+     p.user_display_name, p.algorithm, p.discoverable, p.created_at, p.last_used_at, p.hidden_at";
 
 fn map_meta(r: &rusqlite::Row) -> rusqlite::Result<PasskeyMeta> {
     Ok(PasskeyMeta {
@@ -70,6 +79,7 @@ fn map_meta(r: &rusqlite::Row) -> rusqlite::Result<PasskeyMeta> {
         discoverable: r.get::<_, i64>(9)? != 0,
         created_at: r.get(10)?,
         last_used_at: r.get(11)?,
+        hidden_at: r.get(12)?,
     })
 }
 
@@ -123,8 +133,8 @@ pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Re
     let id = uuid::Uuid::new_v4().to_string();
     let n = conn.execute(
         "INSERT INTO entry_passkeys (id, entry_id, credential_id, rp_id, rp_name, user_handle, user_name,
-             user_display_name, algorithm, private_key, sign_count, discoverable, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)
+             user_display_name, algorithm, private_key, sign_count, discoverable, created_at, hidden_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13)
          ON CONFLICT (rp_id, credential_id) DO NOTHING",
         params![
             id,
@@ -139,6 +149,7 @@ pub fn insert(conn: &Connection, entry_id: &str, p: &NewPasskey, now: i64) -> Re
             p.private_key.as_slice(),
             p.discoverable as i64,
             p.created_at.unwrap_or(now),
+            p.hidden_at,
         ],
     )?;
     Ok((n > 0).then_some(id))
@@ -153,9 +164,15 @@ pub fn list_for_entry(conn: &Connection, entry_id: &str) -> Result<Vec<PasskeyMe
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Passkeys for `rp_id` on live (not trashed) entries, most recently used
-/// first. `rp_id` must already be normalized (`check_rp_id`).
+/// Passkeys for `rp_id` on live (not trashed) entries that are not hidden,
+/// most recently used first. `rp_id` must already be normalized
+/// (`check_rp_id`).
 pub fn list_for_rp(conn: &Connection, rp_id: &str) -> Result<Vec<PasskeyMeta>> {
+    Ok(list_for_rp_all(conn, rp_id)?.into_iter().filter(|p| p.hidden_at.is_none()).collect())
+}
+
+/// `list_for_rp` with the hidden passkeys too.
+fn list_for_rp_all(conn: &Connection, rp_id: &str) -> Result<Vec<PasskeyMeta>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {META_COLUMNS} FROM entry_passkeys p JOIN entries e ON e.id = p.entry_id
          WHERE p.rp_id = ?1 AND COALESCE(e.is_deleted, 0) = 0
@@ -178,12 +195,13 @@ pub fn matching(conn: &Connection, rp_id: &str, allow: &[Vec<u8>]) -> Result<Vec
 }
 
 /// True when a live entry already holds one of `ids` for `rp_id` (a
-/// request's `excludeCredentials`).
+/// request's `excludeCredentials`), hidden or not: the site names it, so it
+/// still knows it.
 pub fn holds_any(conn: &Connection, rp_id: &str, ids: &[Vec<u8>]) -> Result<bool> {
     if ids.is_empty() {
         return Ok(false);
     }
-    Ok(list_for_rp(conn, rp_id)?.iter().any(|p| ids.contains(&p.credential_id)))
+    Ok(list_for_rp_all(conn, rp_id)?.iter().any(|p| ids.contains(&p.credential_id)))
 }
 
 /// One passkey by id, trashed entry or not.
@@ -240,6 +258,100 @@ pub fn touch(conn: &Connection, id: &str, now: i64) -> Result<bool> {
     Ok(conn.execute("UPDATE entry_passkeys SET last_used_at = ?1 WHERE id = ?2", params![now, id])? > 0)
 }
 
+/// Hides a passkey (`Some(when)`) or shows it again (`None`). Returns whether
+/// it exists.
+pub fn set_hidden(conn: &Connection, id: &str, hidden_at: Option<i64>) -> Result<bool> {
+    Ok(conn.execute("UPDATE entry_passkeys SET hidden_at = ?1 WHERE id = ?2", params![hidden_at, id])? > 0)
+}
+
+/// What a Signal API call changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SignalOutcome {
+    pub hidden: usize,
+    pub restored: usize,
+    pub renamed: usize,
+}
+
+impl SignalOutcome {
+    pub fn changed(&self) -> bool {
+        self.hidden + self.restored + self.renamed > 0
+    }
+}
+
+/// `signalUnknownCredential`: the site no longer knows this passkey. Hides it
+/// on live entries. `rp_id` must already be normalized.
+pub fn hide_unknown(conn: &Connection, rp_id: &str, credential_id: &[u8], now: i64) -> Result<SignalOutcome> {
+    if credential_id.is_empty() {
+        return Ok(SignalOutcome::default());
+    }
+    let hidden = conn.execute(
+        "UPDATE entry_passkeys SET hidden_at = ?3
+         WHERE rp_id = ?1 AND credential_id = ?2 AND hidden_at IS NULL
+           AND entry_id IN (SELECT id FROM entries WHERE COALESCE(is_deleted, 0) = 0)",
+        params![rp_id, credential_id, now],
+    )?;
+    Ok(SignalOutcome { hidden, ..Default::default() })
+}
+
+/// `signalAllAcceptedCredentials`: `accepted` is every passkey the site still
+/// knows for the account `user_handle`. The account's other passkeys on live
+/// entries are hidden, and hidden ones the site lists again come back.
+/// `rp_id` must already be normalized.
+pub fn sync_accepted(
+    conn: &Connection,
+    rp_id: &str,
+    user_handle: &[u8],
+    accepted: &[Vec<u8>],
+    now: i64,
+) -> Result<SignalOutcome> {
+    let mut out = SignalOutcome::default();
+    if user_handle.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<(String, Vec<u8>, Option<i64>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.credential_id, p.hidden_at FROM entry_passkeys p JOIN entries e ON e.id = p.entry_id
+             WHERE p.rp_id = ?1 AND p.user_handle = ?2 AND COALESCE(e.is_deleted, 0) = 0",
+        )?;
+        let rows = stmt.query_map(params![rp_id, user_handle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, cred, hidden_at) in rows {
+        let listed = accepted.contains(&cred);
+        if listed && hidden_at.is_some() {
+            out.restored += usize::from(set_hidden(conn, &id, None)?);
+        } else if !listed && hidden_at.is_none() {
+            out.hidden += usize::from(set_hidden(conn, &id, Some(now))?);
+        }
+    }
+    Ok(out)
+}
+
+/// `signalCurrentUserDetails`: the account's current name and display name.
+/// Empty values keep what is stored. `rp_id` must already be normalized.
+pub fn update_user_details(
+    conn: &Connection,
+    rp_id: &str,
+    user_handle: &[u8],
+    name: &str,
+    display_name: &str,
+) -> Result<SignalOutcome> {
+    if user_handle.is_empty() || name.len() > MAX_NAME_LEN || display_name.len() > MAX_NAME_LEN {
+        return Ok(SignalOutcome::default());
+    }
+    let renamed = conn.execute(
+        "UPDATE entry_passkeys
+         SET user_name = COALESCE(NULLIF(?3, ''), user_name),
+             user_display_name = COALESCE(NULLIF(?4, ''), user_display_name)
+         WHERE rp_id = ?1 AND user_handle = ?2
+           AND entry_id IN (SELECT id FROM entries WHERE COALESCE(is_deleted, 0) = 0)
+           AND (COALESCE(user_name, '') <> COALESCE(NULLIF(?3, ''), user_name, '')
+             OR COALESCE(user_display_name, '') <> COALESCE(NULLIF(?4, ''), user_display_name, ''))",
+        params![rp_id, user_handle, name, display_name],
+    )?;
+    Ok(SignalOutcome { renamed, ..Default::default() })
+}
+
 /// Deletes one passkey for good.
 pub fn delete(conn: &Connection, id: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM entry_passkeys WHERE id = ?1", [id])? > 0)
@@ -266,7 +378,7 @@ pub(crate) fn full_for_entry(conn: &Connection, entry_id: &str) -> Result<Vec<(P
     let mut stmt = conn.prepare(&format!(
         "SELECT {META_COLUMNS}, p.private_key FROM entry_passkeys p WHERE p.entry_id = ?1 ORDER BY p.created_at, p.rowid"
     ))?;
-    let rows = stmt.query_map([entry_id], |r| Ok((map_meta(r)?, Zeroizing::new(r.get::<_, Vec<u8>>(12)?))))?;
+    let rows = stmt.query_map([entry_id], |r| Ok((map_meta(r)?, Zeroizing::new(r.get::<_, Vec<u8>>(13)?))))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -284,6 +396,7 @@ impl NewPasskey {
             private_key,
             discoverable: meta.discoverable,
             created_at: Some(meta.created_at),
+            hidden_at: meta.hidden_at,
         }
     }
 }

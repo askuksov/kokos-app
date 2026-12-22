@@ -3811,6 +3811,8 @@ pub struct PasskeyDto {
     pub user_display_name: Option<String>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// When the site said it no longer knows this passkey (Signal API).
+    pub hidden_at: Option<i64>,
 }
 
 #[tauri::command]
@@ -3830,6 +3832,7 @@ pub fn list_entry_passkeys(state: State<'_, AppState>, vault_id: Option<String>,
             user_display_name: p.user_display_name,
             created_at: p.created_at,
             last_used_at: p.last_used_at,
+            hidden_at: p.hidden_at,
         })
         .collect())
 }
@@ -3854,6 +3857,40 @@ pub async fn delete_passkey(state: State<'_, AppState>, vault_id: Option<String>
             let rp_id = kokos_core::passkey::store::get(&v.conn, &id)?.map(|p| p.rp_id);
             if kokos_core::passkey::store::delete(&v.conn, &id)? {
                 v.audit("passkey_deleted", rp_id.as_deref())?;
+            }
+            Ok(())
+        });
+        (v, outcome)
+    })
+    .await
+    .map_err(borrow_lost(&state, &vid))?;
+    let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+    reg.get_mut(&vid)
+        .ok_or_else(|| "no_vault".to_string())?
+        .end_borrow(v);
+    drop(reg);
+    result.map_err(|e| e.to_string())
+}
+
+/// Shows a passkey again that a site hid (WebAuthn Signal API), and records
+/// it in the activity log with the site's rpId.
+#[tauri::command]
+pub async fn restore_passkey(state: State<'_, AppState>, vault_id: Option<String>, id: String) -> CmdResult<()> {
+    let (vid, mut v) = {
+        let mut reg = state.sessions.lock().map_err(|e| e.to_string())?;
+        let vid = resolve_vault_id(&reg, vault_id.as_deref())?;
+        let v = reg
+            .get_mut(&vid)
+            .ok_or_else(|| "no_vault".to_string())?
+            .begin_borrow()
+            .ok_or(VaultError::NoVaultOpen.to_string())?;
+        (vid, v)
+    };
+    let (v, result) = tauri::async_runtime::spawn_blocking(move || {
+        let outcome = vault::save_or_restore(&mut v, |v| {
+            let rp_id = kokos_core::passkey::store::get(&v.conn, &id)?.map(|p| p.rp_id);
+            if kokos_core::passkey::store::set_hidden(&v.conn, &id, None)? {
+                v.audit("passkey_restored", rp_id.as_deref())?;
             }
             Ok(())
         });
@@ -5255,6 +5292,7 @@ pub async fn nmh_passkey_reply(
     vault_id: Option<String>,
     choice: Option<String>,
     password: Option<String>,
+    remember: Option<bool>,
 ) -> CmdResult<()> {
     let password = password.map(Zeroizing::new);
     let mut password_verified = false;
@@ -5281,7 +5319,14 @@ pub async fn nmh_passkey_reply(
     }
     state.nmh.passkeys.reply(
         &req_id,
-        crate::nmh::passkey::Answer { allowed, vault_id, choice, password_verified, cancelled: false },
+        crate::nmh::passkey::Answer {
+            allowed,
+            vault_id,
+            choice,
+            password_verified,
+            remember: remember.unwrap_or(false),
+            cancelled: false,
+        },
     );
     Ok(())
 }

@@ -254,8 +254,9 @@ impl Default for Grants {
 /// Pure confirmation-mode decision, covering all four `nmh_confirm_mode`
 /// values. `save_login`/`update_login` always confirm in EVERY mode,
 /// including `trust_extension` -- a write is never covered by a
-/// grant, session or persistent. This is enforced by WHITELISTING the two
-/// known reads (`get_secret`/`get_totp`) rather than blacklisting the two
+/// grant, session or persistent. This is enforced by WHITELISTING the known
+/// reads (`get_secret`/`get_totp`, and `passkey_get`, a sign-in with a stored
+/// passkey that the passkey prompt confirms) rather than blacklisting the two
 /// known writes: any action this predicate has not been taught about -- a
 /// write added later, or a read added later before this function learns of
 /// it -- falls through to `true`, fail closed, with nothing here needing an
@@ -286,7 +287,7 @@ pub fn needs_confirm(
     session_granted: bool,
     persistent_granted: bool,
 ) -> bool {
-    if !matches!(action, "get_secret" | "get_totp") {
+    if !matches!(action, "get_secret" | "get_totp" | "passkey_get") {
         return true;
     }
     match mode {
@@ -692,7 +693,7 @@ mod tests {
 
     #[test]
     fn session_domain_consults_only_the_session_grant() {
-        for action in ["get_secret", "get_totp"] {
+        for action in ["get_secret", "get_totp", "passkey_get"] {
             assert!(!needs_confirm(action, "session_domain", true, false));
             assert!(!needs_confirm(action, "session_domain", true, true));
             assert!(
@@ -705,7 +706,7 @@ mod tests {
 
     #[test]
     fn remember_site_consults_only_the_persistent_grant() {
-        for action in ["get_secret", "get_totp"] {
+        for action in ["get_secret", "get_totp", "passkey_get"] {
             assert!(!needs_confirm(action, "remember_site", false, true));
             assert!(!needs_confirm(action, "remember_site", true, true));
             assert!(
@@ -718,7 +719,14 @@ mod tests {
 
     #[test]
     fn an_unknown_action_confirms_in_every_mode_even_when_both_grants_are_live() {
-        for action in ["get_logins", "future_read", "generate_password"] {
+        for action in [
+            "get_logins",
+            "future_read",
+            "generate_password",
+            "passkey_create",
+            "passkey_list",
+            "passkey_signal",
+        ] {
             for mode in ALL_MODES {
                 assert!(
                     needs_confirm(action, mode, true, true),

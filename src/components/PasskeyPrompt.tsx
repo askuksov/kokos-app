@@ -41,6 +41,10 @@ type PasskeyRequest = {
   default_entry?: string | null;
   // get
   passkeys?: PasskeyOption[];
+  /** The extension confirmation mode and the site a grant would cover. */
+  mode?: string;
+  session_minutes?: number;
+  domain?: string;
 };
 
 // Allow stays disabled this long after a prompt is shown, so a click aimed at
@@ -70,6 +74,8 @@ export function PasskeyPrompt() {
   const [passkey, setPasskey] = useState("");
   const [password, setPassword] = useState("");
   const [wrongPassword, setWrongPassword] = useState(false);
+  // Keyed by request, like the confirm prompt: a newer prompt never inherits it.
+  const [rememberFor, setRememberFor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [armedId, setArmedId] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(60);
@@ -78,6 +84,7 @@ export function PasskeyPrompt() {
 
   const reqId = req?.req_id ?? null;
   const armed = reqId != null && armedId === reqId;
+  const remember = reqId != null && rememberFor === reqId;
 
   function show(next: PasskeyRequest | null) {
     reqRef.current = next;
@@ -155,7 +162,14 @@ export function PasskeyPrompt() {
     setBusy(true);
     setWrongPassword(false);
     try {
-      await nmhPasskeyReply(current.req_id, true, vault, choice, needsPassword ? password : null);
+      await nmhPasskeyReply(
+        current.req_id,
+        true,
+        vault,
+        choice,
+        needsPassword ? password : null,
+        current.kind === "get" && remember,
+      );
       if (reqRef.current?.req_id === shownId) show(null);
     } catch (e) {
       if (reqRef.current?.req_id !== shownId) return;
@@ -329,6 +343,25 @@ export function PasskeyPrompt() {
             </div>
           )}
           {currentVault?.uv === "gate" && <p className="kv-nmh-hint">{t("passkey.gateHint")}</p>}
+          {!isCreate && req.mode === "session_domain" && (
+            <p className="kv-nmh-hint">
+              {t("passkey.grantHint", { domain: req.domain ?? req.rp_id, minutes: req.session_minutes ?? 0 })}
+            </p>
+          )}
+          {!isCreate && req.mode === "remember_site" && (
+            <>
+              <label key={req.req_id} className="kv-nmh-remember">
+                <input
+                  type="checkbox"
+                  checked={remember}
+                  disabled={!armed || busy}
+                  onChange={(ev) => setRememberFor(ev.target.checked ? req.req_id : null)}
+                />
+                {t("nmh.rememberSite")}
+              </label>
+              <p className="kv-nmh-hint">{t("passkey.rememberHint", { domain: req.domain ?? req.rp_id })}</p>
+            </>
+          )}
           <p className="kv-nmh-hint">{t("passkey.betaHint")}</p>
           <p className="kv-nmh-hint kv-nmh-expires">
             <span>{t("nmh.expiresIn")}</span>

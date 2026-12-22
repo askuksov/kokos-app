@@ -491,10 +491,10 @@ const GRANT_AUDIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5
 /// `DENY_AUDIT_WINDOW` (see `NmhState::last_granted`'s doc comment for why
 /// sharing would reopen the audit-flood hole).
 fn audit_grant_release(app: &tauri::AppHandle, vault_id: &str, action: &str, domain: &str) {
-    let event = if action == "get_totp" {
-        "extension_totp_granted"
-    } else {
-        "extension_secret_granted"
+    let event = match action {
+        "get_totp" => "extension_totp_granted",
+        "passkey_get" => "extension_passkey_granted",
+        _ => "extension_secret_granted",
     };
     let st = app.state::<crate::state::AppState>();
     let now = std::time::Instant::now();
@@ -727,8 +727,10 @@ pub fn dispatch(
         "generate_password" => handlers::generate_password(app, &req),
         "request_unlock" => handlers::request_unlock(app, &req),
         "passkey_create" => passkey::create(app, &req),
-        "passkey_get" => passkey::get(app, &req),
+        "passkey_get" => passkey::get(app, &req, &caller.origin),
         "passkey_probe" => passkey::probe(app, &req),
+        "passkey_list" => passkey::list(app, &req),
+        "passkey_signal" => passkey::signal(app, &req),
         "passkey_cancel" => passkey::cancel(app, &req),
         _ => Response::err(
             &req.id,
