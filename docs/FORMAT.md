@@ -691,11 +691,11 @@ default fields with an empty password.
 | `rp_name` | The site's display name, as the site gave it at registration |
 | `user_handle` | The site's user id (`user.id`) as raw bytes, at most 64 bytes |
 | `user_name`, `user_display_name` | The account name and display name, as the site gave them |
-| `algorithm` | COSE algorithm id. Kokos writes and uses only `-7` (ES256: ECDSA on P-256 with SHA-256) and MUST skip a row with any other value |
-| `private_key` | The private key, a DER-encoded PKCS#8 `PrivateKeyInfo` (the format Bitwarden and KeePassXC export) |
+| `algorithm` | COSE algorithm id: `-7` (ES256: ECDSA on P-256 with SHA-256) or `-8` (EdDSA, with Ed25519 only). A reader MUST skip a row with any other value, or whose key is not of that algorithm |
+| `private_key` | The private key, a DER-encoded PKCS#8 `PrivateKeyInfo` (the format Bitwarden and KeePassXC export): a P-256 key for `-7`, an Ed25519 key (RFC 8410, version 1 or 2) for `-8` |
 | `sign_count` | Always `0`; Kokos never increases it (see below) |
 | `discoverable` | `1` if the passkey may be offered without the site naming it (a username-less sign-in), `0` otherwise |
-| `prf_secret` | Reserved for the WebAuthn PRF extension; `NULL` |
+| `prf_secret` | The passkey's secret for the WebAuthn PRF extension, exactly 32 bytes; `NULL` = the passkey has no PRF (see below) |
 | `created_at`, `last_used_at` | Unix seconds of creation and of the last sign-in (`NULL` if never used) |
 | `hidden_at` | Unix seconds when the site said it no longer knows this passkey (WebAuthn Signal API); `NULL` = shown. Schema 12 |
 
@@ -709,8 +709,17 @@ default fields with an empty password.
   (`signalAllAcceptedCredentials`), or the user may show it again, which sets
   `hidden_at` back to `NULL`. It still counts as held when a site names it in
   `excludeCredentials`.
-- `private_key` is as sensitive as a password. Like every other value it is
-  plain inside the decrypted database (§6.1).
+- `private_key` and `prf_secret` are as sensitive as a password. Like every
+  other value they are plain inside the decrypted database (§6.1).
+- PRF: for an input `x` the site gives (`prf.eval.first` or `.second`, or the
+  entry of `prf.evalByCredential` for this passkey), the result is
+  `HMAC-SHA-256(prf_secret, SHA-256("WebAuthn PRF" ‖ 0x00 ‖ x))`: the salt a
+  browser sends a security key's `hmac-secret` extension, with one secret
+  whether or not the user was verified, so a synced copy always gives a site
+  the same result. Kokos gives every passkey it makes a `prf_secret`; passkeys
+  made by Kokos 0.5.0 and imported ones have none and answer without PRF
+  results. A reader MUST NOT invent a secret for a row that has none: the site
+  would get results it never saw before.
 - *Informative.* Kokos answers as a synced passkey would: signature counter
   `0` and the backup flags BE and BS set, because the same file can sit on
   several devices. Its attestation format is `none` and its AAGUID is
@@ -837,6 +846,8 @@ vault's existing permissions.
 | XChaCha20-Poly1305 | `chacha20poly1305` 0.10.1 (RustCrypto) |
 | SHA-256 | `sha2` 0.10.9 (RustCrypto) |
 | ECDSA P-256 (passkeys) | `p256` 0.14.0 (RustCrypto) |
+| Ed25519 (passkeys, from the release after 0.5.0) | `ed25519-dalek` 3.0.0 |
+| HMAC-SHA-256 (passkey PRF, from the release after 0.5.0) | `hmac` 0.12.1 (RustCrypto) |
 | SQLite | bundled SQLite 3.54.1 with FTS5, through `rusqlite` 0.43.0 (`serialize` feature) |
 
 ---
@@ -919,7 +930,7 @@ A reader MUST honour both version fields and the rules in §3.6, §4.2 and §8.
 
 | Document version | Date | Covers |
 |---|---|---|
-| 4 | 2026-12-22 | Container 3, schema 12: hidden passkeys (§7.10). |
+| 4 | 2026-12-22 | Container 3, schema 12: hidden passkeys, EdDSA passkeys and the PRF secret (§7.10). |
 | 3 | 2026-12-18 | Container 3, schema 11: passkeys (§7.10). |
 | 2 | 2026-12-13 | Container 3, schema 10. First version published in this repository. |
 | 1 | — | Container 3, schema 8 (not published). |

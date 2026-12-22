@@ -39,7 +39,7 @@ the project).
 | Argon2id-derived key | In memory only, while a vault is open (`OpenVault.key`, `kokos-core/src/vault.rs`) | `Zeroizing<[u8; 32]>` — wiped on drop/lock/close (`kokos-core/src/session.rs`); redacted in `Debug` (`OpenVault`'s hand-written `impl Debug`) |
 | Decrypted vault data (SQLite image) | In memory only, inside the `rusqlite::Connection` held by `OpenVault` | Never written to disk in plaintext (SQLite keeps its temporary data in memory too); re-encrypted and written atomically on every save (`kokos-core/src/format/atomic.rs`). SQLite's heap blocks are zeroed before they are freed (`kokos-core/src/db/wipe_alloc.rs`); for the limits see "Memory remnants after lock" under "Accepted / deferred risks" |
 | Optional key file | User-supplied file on disk; only its SHA-256 digest is mixed into the KDF input (`kokos-core/src/keyfile.rs`) | The file's raw bytes are read into a `Zeroizing<Vec<u8>>` and never stored by Kokos |
-| Passkey private keys | Inside the encrypted vault (`entry_passkeys`, P-256 PKCS#8 DER), read only by `kokos-core/src/passkey/store.rs::private_key` | `Zeroizing` on every read; never sent to the WebView, the extension or an AI client; the extension receives signatures only (boundary 11) |
+| Passkey private keys and PRF secrets | Inside the encrypted vault (`entry_passkeys`: P-256 or Ed25519 PKCS#8 DER, and a 32-byte PRF secret per new passkey), read only by `kokos-core/src/passkey/store.rs::private_key` and `::prf_secret` | `Zeroizing` on every read; never sent to the WebView, the extension or an AI client; the extension receives signatures and PRF results for the site's own inputs only (boundary 11) |
 | TOTP seeds | Inside the encrypted vault; decoded only in `kokos-core/src/totp.rs` | Display uses `totp_code`, which returns only the current 6/8-digit code, the remaining seconds and the period. The seed itself crosses the Rust↔JS IPC boundary when the user enters or saves it, and on an explicit "Reveal to edit" through `reveal_field` (protected fields of an unlocked vault only; see "Frontend XSS surface" under "Accepted / deferred risks") |
 | Saved master password (fast unlock, macOS only) | macOS Keychain, service `Kokos` (`src-tauri/src/keyring_store.rs`) | OS Keychain ACL, pinned to the calling binary's code signature (see boundary 7). Not offered on Windows and Linux, where the credential store has no per-app binding; copies saved there by older versions are deleted at startup (`src-tauri/src/legacy_fast_unlock.rs`) |
 | Google Drive refresh token | macOS Keychain / Windows Credential Manager / Linux Secret Service, service `Kokos`, account `gdrive:<vault path>` | macOS as above. Windows and Linux: readable by any process of the same user (accepted, see "Drive refresh token in the credential store" under "Accepted / deferred risks") |
@@ -581,8 +581,20 @@ content script → extension background → `kokos-nmh` → app
   has it) or the vault password typed in the prompt and checked by the backend
   (`vault::PasswordCheck`); the WebView cannot claim it. A click alone is user
   presence (UP) only.
-- **Authenticator properties.** ES256 only, attestation `none`, signature
+- **Authenticator properties.** ES256 or EdDSA (Ed25519), the first the site
+  lists; RS256 is not made. Attestation `none`, signature
   counter always 0, backup flags BE=1/BS=1 (the vault file is a synced copy).
+- **PRF.** Every new passkey gets a random 32-byte `prf_secret`; a `prf`
+  request is answered with `HMAC-SHA-256(prf_secret, SHA-256("WebAuthn PRF"
+  ‖ 0x00 ‖ input))`, computed in the app after the same approval and
+  verification as the signature, bound to the passkey used and so to its
+  rpId. The secret never leaves the app; the page gets the results for its
+  own inputs only, as from a security key's `hmac-secret`. One secret serves
+  requests with and without UV, so a site gets the same result however the
+  user was checked. Passkeys without a secret (made before PRF, imported)
+  answer with no results; none is created later, so a site never sees a
+  passkey's PRF change. The JSON export carries the secret like the private
+  key.
   A passkey on a trashed entry never signs. Passkeys never reach an AI client
   (`mcp_view`: a `has_passkey` flag at most).
 
