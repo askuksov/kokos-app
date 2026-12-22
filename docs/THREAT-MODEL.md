@@ -581,15 +581,17 @@ content script → extension background → `kokos-nmh` → app
   has it) or the vault password typed in the prompt and checked by the backend
   (`vault::PasswordCheck`); the WebView cannot claim it. A click alone is user
   presence (UP) only. Once the password was checked in a passkey prompt and the
-  request signed, that vault counts as verified for the confirmation session
-  length (`nmh_session_minutes`, `Grants::verify_if`): later requests that
-  require UV are answered with UV = 1 without asking again, still after the
-  user's click (or a site grant). The window is never extended by its use,
-  is re-checked after the prompt, and ends with every grant on a lock, close,
-  integration toggle or confirmation-mode change (`invalidate_confirms`).
-  Accepted residual: within that window, a person at the unlocked computer, or
-  the site's own page with a grant, gets UV = 1 (and PRF results) without the
-  password, as the session grant already allows sign-ins without a prompt.
+  request signed, that vault counts as verified for the same site (eTLD+1) and
+  extension for the confirmation session length (`nmh_session_minutes`,
+  `Grants::verify_if`): later requests from them that require UV are answered
+  with UV = 1 without the password field, but always after the user's click in
+  the prompt; a site grant never skips the prompt for them. A password typed
+  for one site never verifies another. The window is never extended by its
+  use, is re-checked after the prompt, and ends with every grant on a lock,
+  close, integration toggle, confirmation-mode change or new master password /
+  key file (`invalidate_confirms`). Accepted residual: within that window, a
+  person at the unlocked computer who clicks the prompt for that site gets
+  UV = 1 (and PRF results) without the password.
 - **Authenticator properties.** ES256 or EdDSA (Ed25519), the first the site
   lists; RS256 is not made. Attestation `none`, signature
   counter always 0, backup flags BE=1/BS=1 (the vault file is a synced copy).
