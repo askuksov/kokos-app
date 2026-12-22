@@ -571,8 +571,11 @@ content script → extension background → `kokos-nmh` → app
   no longer knows (`signalUnknownCredential`, `signalAllAcceptedCredentials`),
   bring back hidden ones it lists again, and rename the account
   (`signalCurrentUserDetails`). Same origin and rpId checks as every passkey
-  request, no prompt, 10 per tab per minute, unlocked vaults only, each change
-  audited (`passkey_hidden`, `passkey_restored`, `passkey_renamed`). Nothing is
+  request, no prompt, 10 per tab per minute in the extension and at most 20
+  changes per site per hour in the app (across tabs and browsers), unlocked
+  vaults only, one audit row per kind of change (`passkey_hidden`,
+  `passkey_restored`, `passkey_renamed`), so a page cannot flood the activity
+  log. Nothing is
   deleted or signed: a hidden passkey stays in the vault (`hidden_at`) and the
   user can show it again; a malformed accepted list is refused whole. The UV flag is set only after Touch ID / Windows Hello (when the vault
   has it) or the vault password typed in the prompt and checked by the backend
