@@ -158,19 +158,20 @@ fn cbor_lengths_use_the_shortest_head() {
 
 #[test]
 fn registration_and_assertion_verify_with_the_public_key() {
-    let reg = make_credential(SAME, "example.com", b"0123456789abcdef", true).unwrap();
-    assert_eq!(reg.rp_id, "example.com");
+    let reg = make_credential(SAME, "example.com", b"0123456789abcdef", COSE_ES256, true).unwrap();
+    assert_eq!((reg.rp_id.as_str(), reg.algorithm), ("example.com", COSE_ES256));
     assert_eq!(reg.credential_id.len(), CREDENTIAL_ID_LEN);
     assert_eq!(reg.authenticator_data[32], 0x5d, "UP|UV|BE|BS|AT");
     assert_eq!(&reg.authenticator_data[37..53], &AAGUID);
     assert_eq!(&reg.authenticator_data[55..71], reg.credential_id.as_slice());
     assert_eq!(attestation_object(&reg.authenticator_data), reg.attestation_object);
     assert!(reg.client_data_json.starts_with(r#"{"type":"webauthn.create","challenge":"MDEyMzQ1Njc4OWFiY2RlZg","origin":"https://login.example.com""#));
-    let (spki, cose) = public_of(&reg.private_key).unwrap();
+    let (spki, cose) = public_of(COSE_ES256, &reg.private_key).unwrap();
     assert_eq!(spki, reg.public_key);
     assert!(reg.authenticator_data.ends_with(&cose), "the attested key is the stored key");
+    assert_eq!(reg.prf_secret.len(), PRF_SECRET_LEN);
 
-    let a = get_assertion(SAME, "example.com", b"challenge-two-16", &reg.private_key, false).unwrap();
+    let a = get_assertion(SAME, "example.com", b"challenge-two-16", COSE_ES256, &reg.private_key, false).unwrap();
     assert_eq!(a.authenticator_data, auth_data("example.com", FLAG_UP | FLAG_BE | FLAG_BS, 0, None));
     let vk = VerifyingKey::from_public_key_der(&reg.public_key).unwrap();
     let mut msg = a.authenticator_data.clone();
@@ -197,17 +198,103 @@ fn signature_of_a_known_key_verifies() {
 #[test]
 fn requests_from_elsewhere_are_refused_before_any_key_is_used() {
     let (pkcs8, _, _) = new_es256();
+    let es = COSE_ES256;
     let cross = Caller { origin: "https://login.example.com", cross_origin: true };
-    assert_eq!(make_credential(cross, "example.com", b"c", true).err(), Some(PasskeyError::CrossOrigin));
-    assert_eq!(get_assertion(cross, "example.com", b"c", &pkcs8, true).err(), Some(PasskeyError::CrossOrigin));
+    assert_eq!(make_credential(cross, "example.com", b"c", es, true).err(), Some(PasskeyError::CrossOrigin));
+    assert_eq!(get_assertion(cross, "example.com", b"c", es, &pkcs8, true).err(), Some(PasskeyError::CrossOrigin));
     let http = Caller { origin: "http://login.example.com", cross_origin: false };
-    assert_eq!(make_credential(http, "example.com", b"c", true).err(), Some(PasskeyError::InsecureOrigin));
-    assert_eq!(get_assertion(SAME, "evil.com", b"c", &pkcs8, true).err(), Some(PasskeyError::NotSuffix));
-    assert_eq!(get_assertion(SAME, "com", b"c", &pkcs8, true).err(), Some(PasskeyError::PublicSuffix));
-    assert_eq!(get_assertion(SAME, "example.com", b"", &pkcs8, true).err(), Some(PasskeyError::BadChallenge));
+    assert_eq!(make_credential(http, "example.com", b"c", es, true).err(), Some(PasskeyError::InsecureOrigin));
+    assert_eq!(get_assertion(SAME, "evil.com", b"c", es, &pkcs8, true).err(), Some(PasskeyError::NotSuffix));
+    assert_eq!(get_assertion(SAME, "com", b"c", es, &pkcs8, true).err(), Some(PasskeyError::PublicSuffix));
+    assert_eq!(get_assertion(SAME, "example.com", b"", es, &pkcs8, true).err(), Some(PasskeyError::BadChallenge));
     let long = vec![0u8; MAX_CHALLENGE_LEN + 1];
-    assert_eq!(make_credential(SAME, "example.com", &long, true).err(), Some(PasskeyError::BadChallenge));
-    assert_eq!(get_assertion(SAME, "example.com", b"c", b"not a key", true).err(), Some(PasskeyError::BadKey));
+    assert_eq!(make_credential(SAME, "example.com", &long, es, true).err(), Some(PasskeyError::BadChallenge));
+    assert_eq!(get_assertion(SAME, "example.com", b"c", es, b"not a key", true).err(), Some(PasskeyError::BadKey));
+    // A key of one algorithm does not sign as the other; RS256 is not made.
+    assert_eq!(get_assertion(SAME, "example.com", b"c", COSE_EDDSA, &pkcs8, true).err(), Some(PasskeyError::BadKey));
+    assert_eq!(make_credential(SAME, "example.com", b"c", -257, true).err(), Some(PasskeyError::BadKey));
+}
+
+/// RFC 8032 §7.1 test 1: the Ed25519 seed and its public key.
+const RFC8032_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const RFC8032_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+/// The RFC 8032 key as a version 1 PKCS#8 document (RFC 8410), the form
+/// OpenSSL writes and KeePassXC stores in its PEM.
+fn rfc8032_pkcs8() -> Vec<u8> {
+    let mut der = hex("302e020100300506032b657004220420");
+    der.extend(hex(RFC8032_SEED));
+    der
+}
+
+#[test]
+fn ed25519_key_of_a_known_seed_gives_its_public_key() {
+    let pkcs8 = rfc8032_pkcs8();
+    assert_eq!(alg_of_key(&pkcs8), Some(COSE_EDDSA));
+    let (spki, cose) = public_of(COSE_EDDSA, &pkcs8).unwrap();
+    let mut want_spki = hex("302a300506032b6570032100");
+    want_spki.extend(hex(RFC8032_PUBLIC));
+    assert_eq!(spki, want_spki);
+    // {1: 1, 3: -8, -1: 6, -2: x}
+    let mut want_cose = hex("a4 01 01 03 27 20 06 21 58 20");
+    want_cose.extend(hex(RFC8032_PUBLIC));
+    assert_eq!(cose, want_cose);
+    assert!(public_of(COSE_ES256, &pkcs8).is_err());
+    assert_eq!(alg_of_key(&scalar_one().to_pkcs8_der().unwrap().as_bytes().to_vec()), Some(COSE_ES256));
+    assert_eq!(alg_of_key(b"not a key"), None);
+}
+
+#[test]
+fn eddsa_registration_and_assertion_verify_with_the_public_key() {
+    let reg = make_credential(SAME, "example.com", b"0123456789abcdef", COSE_EDDSA, true).unwrap();
+    assert_eq!(reg.algorithm, COSE_EDDSA);
+    let (spki, cose) = public_of(COSE_EDDSA, &reg.private_key).unwrap();
+    assert_eq!(spki, reg.public_key);
+    assert!(reg.authenticator_data.ends_with(&cose), "the attested key is the stored key");
+    assert_eq!(alg_of_key(&reg.private_key), Some(COSE_EDDSA));
+
+    let a = get_assertion(SAME, "example.com", b"challenge-two-16", COSE_EDDSA, &reg.private_key, true).unwrap();
+    assert_eq!(a.signature.len(), 64, "raw Ed25519 signature, not DER");
+    let x: [u8; 32] = cose[cose.len() - 32..].try_into().unwrap();
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&x).unwrap();
+    let mut msg = a.authenticator_data.clone();
+    msg.extend(Sha256::digest(a.client_data_json.as_bytes()));
+    let sig = ed25519_dalek::Signature::from_slice(&a.signature).unwrap();
+    vk.verify_strict(&msg, &sig).unwrap();
+    msg[0] ^= 1;
+    assert!(vk.verify_strict(&msg, &sig).is_err());
+
+    // The known RFC 8032 key signs too, and verifies with its published key.
+    let sig = sign(COSE_EDDSA, &rfc8032_pkcs8(), b"ad", b"{}").unwrap();
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&hex(RFC8032_PUBLIC).try_into().unwrap()).unwrap();
+    let mut msg = b"ad".to_vec();
+    msg.extend(Sha256::digest(b"{}"));
+    vk.verify_strict(&msg, &ed25519_dalek::Signature::from_slice(&sig).unwrap()).unwrap();
+}
+
+#[test]
+fn the_site_order_picks_the_algorithm() {
+    assert_eq!(pick_alg(&[]), Some(COSE_ES256), "the spec's default list starts with ES256");
+    assert_eq!(pick_alg(&[-8, -7, -257]), Some(COSE_EDDSA));
+    assert_eq!(pick_alg(&[-7, -8]), Some(COSE_ES256));
+    assert_eq!(pick_alg(&[-257, -8]), Some(COSE_EDDSA));
+    assert_eq!(pick_alg(&[-257, -35]), None);
+}
+
+#[test]
+fn prf_matches_the_webauthn_salt_and_hmac() {
+    // HMAC-SHA-256(0x00..0x1f, SHA-256("WebAuthn PRF" || 0x00 || input)),
+    // worked out independently.
+    let secret: Vec<u8> = (0..32).collect();
+    let got = prf_eval(&secret, b"kokos-prf-test");
+    assert_eq!(got.to_vec(), hex("aa5bde0f16b981ff34ab3b2aa4a15f0e8c5c3e97909e967fbee4d3d476744179"));
+
+    let both = prf_results(&secret, &PrfInputs { first: b"kokos-prf-test".to_vec(), second: Some(b"other".to_vec()) });
+    assert_eq!(*both.first, *got);
+    assert_ne!(*both.second.unwrap(), *got);
+    assert!(prf_results(&secret, &PrfInputs { first: b"x".to_vec(), second: None }).second.is_none());
+    // Each passkey has its own secret, so its own results.
+    assert_ne!(*prf_eval(&new_prf_secret(), b"x"), *prf_eval(&new_prf_secret(), b"x"));
 }
 
 #[test]
@@ -235,6 +322,7 @@ fn new_passkey(rp_id: &str, cred: &[u8]) -> NewPasskey {
         user_display_name: Some("Quokka".into()),
         algorithm: COSE_ES256,
         private_key,
+        prf_secret: None,
         discoverable: true,
         created_at: None,
         hidden_at: None,
@@ -255,7 +343,7 @@ fn insert_list_touch_and_delete() {
         assert!(store::entries_with_passkeys(&conn).unwrap().contains("pk-e1"));
 
         let key = store::private_key(&conn, &id).unwrap().unwrap();
-        assert!(public_of(&key).is_ok());
+        assert!(public_of(COSE_ES256, &key).is_ok());
         assert!(store::touch(&conn, &id, 200).unwrap());
         assert_eq!(store::get(&conn, &id).unwrap().unwrap().last_used_at, Some(200));
         let count: i64 = conn.query_row("SELECT sign_count FROM entry_passkeys WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
@@ -315,7 +403,11 @@ fn bad_passkeys_are_refused() {
     let conn = crate::db::create_fresh().unwrap();
     seed_login(&conn, "e1");
     let refused = |p: NewPasskey| matches!(store::insert(&conn, "e1", &p, 1), Err(VaultError::PasskeyInvalid));
-    assert!(refused(NewPasskey { algorithm: -8, ..new_passkey("example.com", b"c") }));
+    // A P-256 key labelled EdDSA, an algorithm Kokos does not sign with, a
+    // PRF secret of the wrong length.
+    assert!(refused(NewPasskey { algorithm: COSE_EDDSA, ..new_passkey("example.com", b"c") }));
+    assert!(refused(NewPasskey { algorithm: -257, ..new_passkey("example.com", b"c") }));
+    assert!(refused(NewPasskey { prf_secret: Some(Zeroizing::new(vec![0; 16])), ..new_passkey("example.com", b"c") }));
     assert!(refused(NewPasskey { private_key: Zeroizing::new(vec![1, 2, 3]), ..new_passkey("example.com", b"c") }));
     assert!(refused(new_passkey("example.com", b"")));
     assert!(refused(new_passkey("example.com", &[0u8; MAX_CREDENTIAL_ID_LEN + 1])));
@@ -470,4 +562,41 @@ fn a_trashed_login_is_not_touched_by_signals() {
     assert!(!store::sync_accepted(&conn, "example.com", &[1, 2, 3], &[], 5).unwrap().changed());
     assert!(!store::update_user_details(&conn, "example.com", &[1, 2, 3], "n", "d").unwrap().changed());
     assert_eq!(hidden_of(&conn, &id), None);
+}
+
+#[test]
+fn eddsa_passkeys_and_prf_secrets_are_stored() {
+    for (label, conn) in both_dbs() {
+        seed_login(&conn, "pk-ed");
+        let (key, _, _) = new_ed25519();
+        let secret = new_prf_secret();
+        let p = NewPasskey {
+            algorithm: COSE_EDDSA,
+            private_key: key.clone(),
+            prf_secret: Some(secret.clone()),
+            ..new_passkey("example.com", b"ed")
+        };
+        let id = store::insert(&conn, "pk-ed", &p, 1).unwrap().unwrap();
+        assert_eq!(store::get(&conn, &id).unwrap().unwrap().algorithm, COSE_EDDSA, "[{label}]");
+        assert_eq!(store::private_key(&conn, &id).unwrap().unwrap(), key, "[{label}]");
+        assert_eq!(store::prf_secret(&conn, &id).unwrap().unwrap(), secret, "[{label}]");
+
+        // Without a secret: no PRF.
+        let plain = store::insert(&conn, "pk-ed", &new_passkey("example.com", b"es"), 1).unwrap().unwrap();
+        assert!(store::prf_secret(&conn, &plain).unwrap().is_none(), "[{label}]");
+
+        // A copy keeps both secrets.
+        let full = store::full_for_entry(&conn, "pk-ed").unwrap();
+        let (meta, secrets) = full.into_iter().find(|(m, _)| m.id == id).unwrap();
+        let copy = NewPasskey::from_stored(&meta, secrets);
+        assert_eq!((copy.algorithm, copy.private_key, copy.prf_secret), (COSE_EDDSA, key, Some(secret)), "[{label}]");
+
+        // A secret of another length (a vault not written by Kokos) is none.
+        conn.execute("UPDATE entry_passkeys SET prf_secret = x'0102' WHERE id = ?1", [&plain]).unwrap();
+        assert!(store::prf_secret(&conn, &plain).unwrap().is_none(), "[{label}]");
+
+        // A trashed login gives no secret out.
+        conn.execute("UPDATE entries SET is_deleted = 1 WHERE id = 'pk-ed'", []).unwrap();
+        assert!(store::prf_secret(&conn, &id).unwrap().is_none(), "[{label}]");
+    }
 }

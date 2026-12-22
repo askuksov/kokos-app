@@ -20,6 +20,11 @@
 //! WebAuthn. `passkey_probe` answers the same question without signing
 //! anything, so the extension can decide what to offer before it asks.
 //!
+//! Algorithms: ES256 and EdDSA (Ed25519); a new passkey takes the first of
+//! them in the site's `pubKeyCredParams`. The PRF extension (`prf`) is
+//! answered from a secret every new passkey gets; passkeys made before it, or
+//! imported without one, answer with no PRF results.
+//!
 //! User verification (the UV flag): Touch ID or Windows Hello when the vault
 //! has it turned on (asked once the prompt is approved), else the vault
 //! password typed in the prompt when the site requires verification. A click
@@ -39,7 +44,7 @@ use super::handlers::{self, Access, VaultChoice, VaultState};
 
 /// No passkey for this site in any unlocked vault: the extension falls back.
 pub const NO_CREDENTIAL: &str = "no_credential";
-/// A request Kokos does not serve (no ES256, a security key asked for, a
+/// A request Kokos does not serve (no ES256 or EdDSA, a security key asked for, a
 /// cross-origin frame, verification it cannot do): the extension falls back.
 pub const NOT_SUPPORTED: &str = "not_supported";
 /// `excludeCredentials` names a passkey this vault already holds.
@@ -362,6 +367,104 @@ fn id_list(p: &Value, key: &str) -> Result<Vec<Vec<u8>>, Fail> {
         .collect())
 }
 
+/// Most `prf.evalByCredential` entries read; a site lists one per passkey in
+/// `allowCredentials`.
+const MAX_PRF_BY_CREDENTIAL: usize = 256;
+
+/// The PRF extension as a request asks for it. `requested` = the page sent
+/// `prf` at all: the answer then carries a `prf` member, with results only
+/// when there were inputs and the passkey has a PRF secret.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PrfAsk {
+    requested: bool,
+    eval: Option<pk::PrfInputs>,
+    by_credential: Vec<(Vec<u8>, pk::PrfInputs)>,
+}
+
+impl PrfAsk {
+    /// The inputs for the passkey `credential_id`: its own entry of
+    /// `evalByCredential`, else `eval`.
+    fn inputs_for(&self, credential_id: &[u8]) -> Option<&pk::PrfInputs> {
+        self.by_credential
+            .iter()
+            .find(|(id, _)| id == credential_id)
+            .map(|(_, i)| i)
+            .or(self.eval.as_ref())
+    }
+}
+
+/// PRF inputs Kokos does not take (too long, too many, malformed): the
+/// browser's own WebAuthn answers instead, with the spec's error if any. The
+/// request is never refused for them before Kokos knows it holds a passkey.
+fn bad_prf() -> Fail {
+    fail(NOT_SUPPORTED, "prf inputs must be base64url, at most 4096 bytes")
+}
+
+/// `{ first, second? }`, base64url.
+fn prf_inputs(v: &Value) -> Result<pk::PrfInputs, Fail> {
+    let one = |key: &str| -> Result<Option<Vec<u8>>, Fail> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => pk::from_b64u(s)
+                .filter(|b| b.len() <= pk::MAX_PRF_INPUT_LEN)
+                .map(Some)
+                .ok_or_else(bad_prf),
+            Some(_) => Err(bad_prf()),
+        }
+    };
+    Ok(pk::PrfInputs { first: one("first")?.ok_or_else(bad_prf)?, second: one("second")? })
+}
+
+/// `payload.prf`: `{ eval?, evalByCredential? }` (the extension sends the
+/// latter for sign-ins only, keyed by base64url credential id).
+fn prf_ask(p: &Value) -> Result<PrfAsk, Fail> {
+    let prf = match p.get("prf") {
+        None | Some(Value::Null) => return Ok(PrfAsk::default()),
+        Some(v) if v.is_object() => v,
+        Some(_) => return Err(bad_prf()),
+    };
+    let eval = match prf.get("eval") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(prf_inputs(v)?),
+    };
+    let mut by_credential = Vec::new();
+    match prf.get("evalByCredential") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            if map.len() > MAX_PRF_BY_CREDENTIAL {
+                return Err(bad_prf());
+            }
+            for (id, v) in map {
+                let id = pk::from_b64u(id).filter(|i| !i.is_empty()).ok_or_else(bad_prf)?;
+                by_credential.push((id, prf_inputs(v)?));
+            }
+        }
+        Some(_) => return Err(bad_prf()),
+    }
+    Ok(PrfAsk { requested: true, eval, by_credential })
+}
+
+/// The `prf` member of an answer: `{ enabled?, results? }`, or `None` when
+/// the page did not ask.
+fn prf_output(ask: &PrfAsk, enabled: Option<bool>, results: Option<&pk::PrfResults>) -> Option<Value> {
+    if !ask.requested {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(e) = enabled {
+        out.insert("enabled".into(), json!(e));
+    }
+    if let Some(r) = results {
+        let mut res = serde_json::Map::new();
+        res.insert("first".into(), json!(pk::b64u(r.first.as_slice())));
+        if let Some(s) = &r.second {
+            res.insert("second".into(), json!(pk::b64u(s.as_slice())));
+        }
+        out.insert("results".into(), Value::Object(res));
+    }
+    Some(Value::Object(out))
+}
+
 /// The trusted origin and the checked, normalized rpId.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Site {
@@ -448,6 +551,9 @@ struct CreateArgs {
     challenge: Vec<u8>,
     exclude: Vec<Vec<u8>>,
     uv: UvPolicy,
+    /// COSE algorithm of the new key (`pk::pick_alg`).
+    alg: i64,
+    prf: PrfAsk,
 }
 
 fn create_args(p: &Value) -> Result<CreateArgs, Fail> {
@@ -459,15 +565,20 @@ fn create_args(p: &Value) -> Result<CreateArgs, Fail> {
         .filter(|h| !h.is_empty() && h.len() <= store::MAX_USER_HANDLE_LEN)
         .ok_or_else(|| fail(codes::BAD_REQUEST, "user.id missing or too long"))?;
 
-    // An empty list means the spec's default (ES256 and RS256).
+    // In the site's order of preference; an empty list means the spec's
+    // default (ES256 and RS256).
     let params = p.get("pubKeyCredParams").and_then(Value::as_array).cloned().unwrap_or_default();
-    let es256 = params.is_empty()
-        || params.iter().any(|c| {
-            c.get("alg").and_then(Value::as_i64) == Some(pk::COSE_ES256)
-                && str_of(c, "type").is_none_or(|t| t == "public-key")
-        });
-    if !es256 {
-        return Err(fail(NOT_SUPPORTED, "ES256 is not offered"));
+    let offered: Vec<i64> = params
+        .iter()
+        .filter(|c| str_of(c, "type").is_none_or(|t| t == "public-key"))
+        .filter_map(|c| c.get("alg").and_then(Value::as_i64))
+        .collect();
+    // Only entries of another type: nothing Kokos can make.
+    let alg = if offered.is_empty() && !params.is_empty() { None } else { pk::pick_alg(&offered) };
+    let alg = alg.ok_or_else(|| fail(NOT_SUPPORTED, "neither ES256 nor EdDSA is offered"))?;
+    let prf = prf_ask(p)?;
+    if !prf.by_credential.is_empty() {
+        return Err(fail(codes::BAD_REQUEST, "evalByCredential is for sign-ins only"));
     }
     let sel = p.get("authenticatorSelection").cloned().unwrap_or(Value::Null);
     if str_of(&sel, "authenticatorAttachment") == Some("cross-platform") {
@@ -486,6 +597,8 @@ fn create_args(p: &Value) -> Result<CreateArgs, Fail> {
         exclude: id_list(p, "excludeCredentials")?,
         uv: uv_policy(str_of(&sel, "userVerification")),
         site,
+        alg,
+        prf,
     })
 }
 
@@ -496,6 +609,7 @@ struct GetArgs {
     uv: UvPolicy,
     /// The passkey the user already picked in the page (conditional UI).
     passkey_id: Option<String>,
+    prf: PrfAsk,
 }
 
 /// Longest passkey id read; Kokos makes UUIDs.
@@ -503,7 +617,8 @@ const MAX_PASSKEY_ID_LEN: usize = 64;
 
 fn get_args(p: &Value) -> Result<GetArgs, Fail> {
     let challenge = b64_of(p, "challenge").ok_or_else(|| fail(codes::BAD_REQUEST, "challenge missing"))?;
-    lookup_args(p, challenge)
+    let prf = prf_ask(p)?;
+    Ok(GetArgs { prf, ..lookup_args(p, challenge)? })
 }
 
 /// `get_args` without a challenge, for `passkey_probe`.
@@ -520,7 +635,14 @@ fn lookup_args(p: &Value, challenge: Vec<u8>) -> Result<GetArgs, Fail> {
         Some(Value::String(id)) if !id.is_empty() && id.len() <= MAX_PASSKEY_ID_LEN => Some(id.clone()),
         Some(_) => return Err(fail(codes::BAD_REQUEST, "passkeyId must be a passkey id")),
     };
-    Ok(GetArgs { site, challenge, allow, uv: uv_policy(str_of(p, "userVerification")), passkey_id })
+    Ok(GetArgs {
+        site,
+        challenge,
+        allow,
+        uv: uv_policy(str_of(p, "userVerification")),
+        passkey_id,
+        prf: PrfAsk::default(),
+    })
 }
 
 /// One open vault as the prompt offers it.
@@ -800,7 +922,9 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
     };
 
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
-    let reg = pk::make_credential(caller, &rp_id, &args.challenge, uv).map_err(rp_error)?;
+    let reg = pk::make_credential(caller, &rp_id, &args.challenge, args.alg, uv).map_err(rp_error)?;
+    // Results at creation, when the page asked for them (WebAuthn level 3).
+    let prf_results = args.prf.eval.as_ref().map(|i| pk::prf_results(&reg.prf_secret, i));
     let now = kokos_core::db::now_unix();
     let new_key = store::NewPasskey {
         credential_id: reg.credential_id.clone(),
@@ -809,8 +933,9 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
         user_handle: Some(args.user_handle.clone()),
         user_name: Some(args.user_name.clone()).filter(|n| !n.is_empty()),
         user_display_name: Some(args.user_display_name.clone()).filter(|n| !n.is_empty()),
-        algorithm: pk::COSE_ES256,
+        algorithm: reg.algorithm,
         private_key: Zeroizing::new(reg.private_key.to_vec()),
+        prf_secret: Some(Zeroizing::new(reg.prf_secret.to_vec())),
         discoverable: true,
         created_at: None,
         hidden_at: None,
@@ -851,19 +976,20 @@ fn create_inner(app: &tauri::AppHandle, req: &Request) -> Result<Response, Fail>
 
     handlers::audit_event_in(app, &view.id, "passkey_created", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
-    Ok(Response::ok(
-        &req.id,
-        json!({
-            "credentialId": pk::b64u(&reg.credential_id),
-            "clientDataJSON": pk::b64u(reg.client_data_json.as_bytes()),
-            "attestationObject": pk::b64u(&reg.attestation_object),
-            "authenticatorData": pk::b64u(&reg.authenticator_data),
-            "publicKey": pk::b64u(&reg.public_key),
-            "publicKeyAlgorithm": pk::COSE_ES256,
-            "transports": ["hybrid", "internal"],
-            "userVerified": uv,
-        }),
-    ))
+    let mut out = json!({
+        "credentialId": pk::b64u(&reg.credential_id),
+        "clientDataJSON": pk::b64u(reg.client_data_json.as_bytes()),
+        "attestationObject": pk::b64u(&reg.attestation_object),
+        "authenticatorData": pk::b64u(&reg.authenticator_data),
+        "publicKey": pk::b64u(&reg.public_key),
+        "publicKeyAlgorithm": reg.algorithm,
+        "transports": ["hybrid", "internal"],
+        "userVerified": uv,
+    });
+    if let Some(prf) = prf_output(&args.prf, Some(true), prf_results.as_ref()) {
+        out["prf"] = prf;
+    }
+    Ok(Response::ok(&req.id, out))
 }
 
 /// A passkey the prompt offers for a sign-in.
@@ -1182,7 +1308,7 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
         return Ok(denied(app, req, Some(&view.id), &rp_id));
     };
     let caller = Caller { origin: &args.site.origin, cross_origin: false };
-    let (assertion, meta) = with_vault(app, &view.id, |v| {
+    let (assertion, meta, prf_results) = with_vault(app, &view.id, |v| {
         limits.check(app)?;
         let unreadable = |_| fail(codes::INTERNAL, "failed to read the vault");
         let meta = store::get(&v.conn, passkey_id)
@@ -1193,11 +1319,19 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
         let key = store::private_key(&v.conn, passkey_id)
             .map_err(unreadable)?
             .ok_or_else(|| fail(NO_CREDENTIAL, "the passkey is gone"))?;
-        let assertion = pk::get_assertion(caller, &rp_id, &args.challenge, &key, uv).map_err(rp_error)?;
+        let assertion =
+            pk::get_assertion(caller, &rp_id, &args.challenge, meta.algorithm, &key, uv).map_err(rp_error)?;
+        // A passkey without a PRF secret answers with no results.
+        let prf_results = match args.prf.inputs_for(&meta.credential_id) {
+            Some(inputs) => store::prf_secret(&v.conn, passkey_id)
+                .map_err(unreadable)?
+                .map(|secret| pk::prf_results(&secret, inputs)),
+            None => None,
+        };
         // The sign-in date is a convenience: a failed save does not undo it.
         let now = kokos_core::db::now_unix();
         let _ = kokos_core::vault::save_or_restore(v, |v| store::touch(&v.conn, passkey_id, now));
-        Ok((assertion, meta))
+        Ok((assertion, meta, prf_results))
     })
     .map_err(after_approval)?;
 
@@ -1210,17 +1344,18 @@ fn get_inner(app: &tauri::AppHandle, req: &Request, ext_origin: &str) -> Result<
     }
     handlers::audit_event_in(app, &view.id, "passkey_used", Some(&rp_id));
     let _ = app.emit("vault-changed", json!({ "vault_id": view.id }));
-    Ok(Response::ok(
-        &req.id,
-        json!({
-            "credentialId": pk::b64u(&meta.credential_id),
-            "clientDataJSON": pk::b64u(assertion.client_data_json.as_bytes()),
-            "authenticatorData": pk::b64u(&assertion.authenticator_data),
-            "signature": pk::b64u(&assertion.signature),
-            "userHandle": meta.user_handle.as_deref().map(pk::b64u),
-            "userVerified": uv,
-        }),
-    ))
+    let mut out = json!({
+        "credentialId": pk::b64u(&meta.credential_id),
+        "clientDataJSON": pk::b64u(assertion.client_data_json.as_bytes()),
+        "authenticatorData": pk::b64u(&assertion.authenticator_data),
+        "signature": pk::b64u(&assertion.signature),
+        "userHandle": meta.user_handle.as_deref().map(pk::b64u),
+        "userVerified": uv,
+    });
+    if let Some(prf) = prf_output(&args.prf, None, prf_results.as_ref()) {
+        out["prf"] = prf;
+    }
+    Ok(Response::ok(&req.id, out))
 }
 
 #[cfg(test)]
@@ -1272,6 +1407,72 @@ mod tests {
         assert_eq!(a.challenge, b"0123456789abcdef");
         assert_eq!(a.exclude, vec![vec![0, 1, 2]], "an id that is not base64url is skipped");
         assert_eq!(a.uv, UvPolicy::Required);
+        assert_eq!(a.alg, pk::COSE_EDDSA, "the site's first choice");
+        assert_eq!(a.prf, PrfAsk::default(), "no prf asked");
+    }
+
+    #[test]
+    fn create_args_picks_the_algorithm_in_the_sites_order() {
+        let alg = |params: Value| {
+            let mut p = create_payload();
+            p["pubKeyCredParams"] = params;
+            create_args(&p).map(|a| a.alg).map_err(|e| e.0)
+        };
+        assert_eq!(alg(json!([{ "type": "public-key", "alg": -7 }, { "type": "public-key", "alg": -8 }])), Ok(pk::COSE_ES256));
+        assert_eq!(alg(json!([{ "type": "public-key", "alg": -257 }, { "type": "public-key", "alg": -8 }])), Ok(pk::COSE_EDDSA));
+        assert_eq!(alg(json!([{ "type": "other", "alg": -8 }, { "type": "public-key", "alg": -7 }])), Ok(pk::COSE_ES256));
+        assert_eq!(alg(json!([{ "type": "other", "alg": -7 }])), Err(NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn prf_inputs_are_read_and_checked() {
+        let mut p = create_payload();
+        p["prf"] = json!({});
+        let a = create_args(&p).unwrap();
+        assert!(a.prf.requested && a.prf.eval.is_none(), "prf: {{}} asks whether PRF is enabled");
+        p["prf"] = json!({ "eval": { "first": "AQID", "second": "BAUG" } });
+        let a = create_args(&p).unwrap();
+        assert_eq!(a.prf.eval, Some(pk::PrfInputs { first: vec![1, 2, 3], second: Some(vec![4, 5, 6]) }));
+        p["prf"] = json!({ "evalByCredential": { "AAEC": { "first": "AQID" } } });
+        assert_eq!(create_args(&p).err().unwrap().0, codes::BAD_REQUEST, "evalByCredential is for sign-ins");
+        p["prf"] = json!({ "eval": { "first": pk::b64u(&vec![0u8; pk::MAX_PRF_INPUT_LEN + 1]) } });
+        assert_eq!(create_args(&p).err().unwrap().0, NOT_SUPPORTED, "the browser takes it");
+
+        let base = json!({ "origin": "https://example.com", "challenge": "AQID" });
+        let get = |prf: Value| {
+            let mut p = base.clone();
+            p["prf"] = prf;
+            get_args(&p).map(|a| a.prf).map_err(|e| e.0)
+        };
+        let ask = get(json!({ "eval": { "first": "AQID" }, "evalByCredential": { "AAEC": { "first": "BAUG" } } })).unwrap();
+        assert_eq!(ask.inputs_for(&[0, 1, 2]).unwrap().first, vec![4, 5, 6], "the passkey's own inputs first");
+        assert_eq!(ask.inputs_for(&[9]).unwrap().first, vec![1, 2, 3], "else eval");
+        assert_eq!(get(json!(null)).unwrap(), PrfAsk::default());
+        let too_long = pk::b64u(&vec![0u8; pk::MAX_PRF_INPUT_LEN + 1]);
+        for bad in [
+            json!("x"),
+            json!({ "eval": {} }),
+            json!({ "eval": { "first": "!!" } }),
+            json!({ "eval": { "first": too_long } }),
+            json!({ "eval": { "first": "AQID", "second": 7 } }),
+            json!({ "evalByCredential": { "!!": { "first": "AQID" } } }),
+            json!({ "evalByCredential": [] }),
+        ] {
+            assert_eq!(get(bad.clone()), Err(NOT_SUPPORTED), "{bad}");
+        }
+    }
+
+    #[test]
+    fn prf_output_says_only_what_was_asked() {
+        let none = PrfAsk::default();
+        assert_eq!(prf_output(&none, Some(true), None), None, "not asked: no prf member");
+        let asked = PrfAsk { requested: true, ..Default::default() };
+        assert_eq!(prf_output(&asked, Some(true), None), Some(json!({ "enabled": true })));
+        assert_eq!(prf_output(&asked, None, None), Some(json!({})), "a passkey without PRF");
+        let r = pk::prf_results(&[7u8; 32], &pk::PrfInputs { first: vec![1], second: Some(vec![2]) });
+        let out = prf_output(&asked, None, Some(&r)).unwrap();
+        assert_eq!(out["results"]["first"], json!(pk::b64u(r.first.as_slice())));
+        assert_eq!(out["results"]["second"], json!(pk::b64u(r.second.as_ref().unwrap().as_slice())));
     }
 
     #[test]

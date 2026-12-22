@@ -311,6 +311,7 @@ mod tests {
                 user_display_name: None,
                 algorithm: crate::passkey::COSE_ES256,
                 private_key: crate::passkey::new_es256().0,
+                prf_secret: None,
                 discoverable: true,
                 created_at: None,
                 hidden_at: None,
