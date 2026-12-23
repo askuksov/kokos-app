@@ -1549,7 +1549,6 @@ export function Settings() {
 
   const nmhEnabled = nmhSt?.enabled ?? settings.nmh_enabled;
   const nmhListenerDown = !!nmhSt?.enabled && !nmhSt.running;
-  const isSessionMode = settings.nmh_confirm_mode === "session_domain";
   const nmhBrowserRows = [
     {
       browser: "chrome" as const,
@@ -2503,27 +2502,26 @@ export function Settings() {
             <p className="kv-settings-row-hint">{t("settings.nmhTrustWarning")}</p>
           )}
 
-          {isSessionMode && (
-            <div className="kv-settings-row">
-              <div className="kv-settings-row-text">
-                <span className="kv-settings-row-label">{t("settings.nmhSessionMinutesLabel")}</span>
-                <span className="kv-settings-row-hint">{t("settings.nmhSessionMinutesHint")}</span>
-              </div>
-              <span className="kv-settings-select-wrap">
-                <select
-                  className="kv-settings-select"
-                  aria-label={t("settings.nmhSessionMinutesLabel")}
-                  value={String(settings.nmh_session_minutes)}
-                  onChange={(e) => void update({ nmh_session_minutes: Number(e.target.value) })}
-                >
-                  <option value="1">{t("settings.nmhMinutes1")}</option>
-                  <option value="5">{t("settings.nmhMinutes5")}</option>
-                  <option value="15">{t("settings.nmhMinutes15")}</option>
-                  <option value="60">{t("settings.nmhMinutes60")}</option>
-                </select>
-              </span>
+          {/* Every mode: it is also the passkey verification window. */}
+          <div className="kv-settings-row">
+            <div className="kv-settings-row-text">
+              <span className="kv-settings-row-label">{t("settings.nmhSessionMinutesLabel")}</span>
+              <span className="kv-settings-row-hint">{t("settings.nmhSessionMinutesHint")}</span>
             </div>
-          )}
+            <span className="kv-settings-select-wrap">
+              <select
+                className="kv-settings-select"
+                aria-label={t("settings.nmhSessionMinutesLabel")}
+                value={String(settings.nmh_session_minutes)}
+                onChange={(e) => void update({ nmh_session_minutes: Number(e.target.value) })}
+              >
+                <option value="1">{t("settings.nmhMinutes1")}</option>
+                <option value="5">{t("settings.nmhMinutes5")}</option>
+                <option value="15">{t("settings.nmhMinutes15")}</option>
+                <option value="60">{t("settings.nmhMinutes60")}</option>
+              </select>
+            </span>
+          </div>
 
           {grantGroups.length > 0 && (
             <>

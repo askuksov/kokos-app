@@ -555,7 +555,8 @@ content script → extension background → `kokos-nmh` → app
   passkey answers (or the user picked it in the page), and only for a vault
   that verifies the user without the prompt (`granted_pick`): Touch ID /
   Windows Hello still runs, and a site that requires verification from a
-  vault without it gets the password prompt every time. The user still picks
+  vault without it always gets the prompt (with the password field unless its
+  verification window is open, below). The user still picks
   Kokos in the page; a grant release is audited
   (`extension_passkey_granted`). When the page aborts a request, navigates away or
   its tab closes, the extension takes the request back (`passkey_cancel`, on a
@@ -577,7 +578,8 @@ content script → extension background → `kokos-nmh` → app
   `passkey_restored`, `passkey_renamed`), so a page cannot flood the activity
   log. Nothing is
   deleted or signed: a hidden passkey stays in the vault (`hidden_at`) and the
-  user can show it again; a malformed accepted list is refused whole. The UV flag is set only after Touch ID / Windows Hello (when the vault
+  user can show it again; a malformed accepted list is refused whole.
+- **User verification.** The UV flag is set only after Touch ID / Windows Hello (when the vault
   has it) or the vault password typed in the prompt and checked by the backend
   (`vault::PasswordCheck`); the WebView cannot claim it. A click alone is user
   presence (UP) only. Once the password was checked in a passkey prompt and the
@@ -589,7 +591,9 @@ content script → extension background → `kokos-nmh` → app
   for one site never verifies another. The window is never extended by its
   use, is re-checked after the prompt, and ends with every grant on a lock,
   close, integration toggle, confirmation-mode change or new master password /
-  key file (`invalidate_confirms`). Accepted residual: within that window, a
+  key file (`invalidate_confirms`). A window is offered only when it stays
+  open for the whole prompt, so it never ends under an open prompt that
+  skipped the password field. Accepted residual: within that window, a
   person at the unlocked computer who clicks the prompt for that site gets
   UV = 1 (and PRF results) without the password.
 - **Authenticator properties.** ES256 or EdDSA (Ed25519), the first the site
@@ -609,7 +613,7 @@ content script → extension background → `kokos-nmh` → app
   answer with no results; none is created later, so a site never sees a
   passkey's PRF change. The JSON export carries the secret like the private
   key.
-  A passkey on a trashed entry never signs. Passkeys never reach an AI client
+- **Other boundaries.** A passkey on a trashed entry never signs. Passkeys never reach an AI client
   (`mcp_view`: a `has_passkey` flag at most).
 
 ## Risks & mitigations

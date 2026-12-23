@@ -710,8 +710,13 @@ fn vault_views(app: &tauri::AppHandle, policy: UvPolicy, scope: Option<(&str, &s
             let needs_keyfile = states.iter().zip(&keyfile).any(|((sid, _), k)| sid == &id && *k);
             let uv = if readable {
                 match uv_mode(policy, gate_here && crate::gated_unlock::has(&id), needs_keyfile) {
+                    // Only a window that outlasts the prompt: one that ends
+                    // while the user looks at a prompt without a password
+                    // field would deny the request after the click.
                     UvMode::Password
-                        if scope.is_some_and(|(origin, domain)| st.nmh.grants.is_verified(&id, origin, domain, now)) =>
+                        if scope.is_some_and(|(origin, domain)| {
+                            st.nmh.grants.is_verified(&id, origin, domain, now + Duration::from_secs(PROMPT_TIMEOUT_SECS))
+                        }) =>
                     {
                         UvMode::Recent
                     }
