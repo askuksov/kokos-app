@@ -33,8 +33,8 @@ during sign-up):
 3. If the site asks Kokos to verify you, Kokos uses Touch ID or Windows Hello
    when the vault has it turned on; otherwise it asks for the vault password in
    the same window. Once you have typed it, Kokos does not ask for it again on
-   that site for the length of the confirmation session in Settings
-   (5 minutes unless you changed it), or until the vault locks. You still
+   that site for the time set under **Remember a site for** in the extension
+   settings (5 minutes unless you changed it), or until the vault locks. You still
    click **Sign in** in the window each time.
 
 The login now shows a **Passkeys** section and a "passkey" badge in the list.
@@ -82,8 +82,9 @@ covers its passkeys too):
 
 You still pick Kokos in the page every time. With a permission, the app still
 asks when several passkeys could answer, so you can pick one. If the site requires verification
-and the vault has no Touch ID or Windows Hello, the prompt asks for the vault
-password every time. Saving a new passkey always asks.
+and the vault has no Touch ID or Windows Hello, the prompt always appears; it
+asks for the vault password once per confirmation session for that site.
+Saving a new passkey always asks.
 
 ## Manage passkeys
 
@@ -135,7 +136,7 @@ with **Copy to vault** (the passkey then works from both vaults).
   turned off in the extension, use the site's "Sign in with a passkey" button.
 - The vault format changed for passkeys twice: Kokos 0.4.0 and earlier cannot
   open a vault after Kokos 0.5.0 opened it, and Kokos 0.5.0 cannot open one
-  after a later version that hides passkeys opened it. Update Kokos on every
+  after any later version opened it. Update Kokos on every
   device that syncs the vault.
 - Websites show the passkey under a generic name until Kokos is registered in
   the public list of passkey providers.
