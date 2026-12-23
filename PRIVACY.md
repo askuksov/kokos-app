@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: 2026-12-22_
+_Last updated: 2026-12-23_
 
 Kokos Password Manager is a local-first password manager. Your vault is a single
 encrypted file on your own disk. There is no Kokos account, no Kokos server, and
@@ -127,7 +127,10 @@ What the extension reads, and where it goes:
   extension passes that to the app, which hides, shows again or renames its
   own passkeys for that site. After you approve, the signed answer
   comes back; the passkey's private key is never sent to the extension or the
-  site. It leaves the vault only when you copy the login to another vault or
+  site. If the site asks for a key derived from the passkey (the WebAuthn PRF
+  extension, used by sites that encrypt your data with a passkey), the answer
+  also carries that key, made for that site's own input only; the secret it
+  comes from stays in the vault. It leaves the vault only when you copy the login to another vault or
   export it: a Kokos JSON export contains it in plaintext, as the export
   warning says.
 
