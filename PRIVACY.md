@@ -129,10 +129,10 @@ What the extension reads, and where it goes:
   comes back; the passkey's private key is never sent to the extension or the
   site. If the site asks for a key derived from the passkey (the WebAuthn PRF
   extension, used by sites that encrypt your data with a passkey), the answer
-  also carries that key, made for that site's own input only; the secret it
-  comes from stays in the vault. It leaves the vault only when you copy the login to another vault or
-  export it: a Kokos JSON export contains it in plaintext, as the export
-  warning says.
+  also carries that key, made for that site's own input only. The private key
+  and the secret behind that key leave the vault only when you copy the login to
+  another vault or export it: a Kokos JSON export contains both in plaintext, as
+  the export warning says.
 
 The extension stores three lists in the browser's local extension storage: the
 sites you enabled, the sites where you turned off save offers, and the sites
